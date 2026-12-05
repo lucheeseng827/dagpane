@@ -39,8 +39,14 @@ use dagpane_core::Digest;
 /// **Only against another version from the same source.** There is deliberately no ordering
 /// and no way to ask whether one version is newer: a version is an opaque token, and the
 /// only question it answers is "is this the same one I saw last time?".
+///
+/// # Known, or not
+///
+/// [`Version::unknowable`] is the one version that says nothing at all, and it says so:
+/// [`Version::is_known`] is false for it. What lets a scheduler tell an operator that a source
+/// is read whole on every tick because it gave nothing to compare.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Version(Digest);
+pub struct Version(Digest, bool);
 
 impl Version {
     /// Build a version from whatever the source watches: a tag per part, then the parts.
@@ -68,7 +74,7 @@ impl Version {
                 }
             }
         }
-        Version(h.finish())
+        Version(h.finish(), true)
     }
 
     /// A version that never equals another. What a source returns when it has no validator
@@ -80,10 +86,17 @@ impl Version {
     pub fn unknowable() -> Version {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TICK: AtomicU64 = AtomicU64::new(0);
-        Version::of(
+        let made = Version::of(
             b'?',
             &[VersionPart::Num(TICK.fetch_add(1, Ordering::Relaxed))],
-        )
+        );
+        Version(made.0, false)
+    }
+
+    /// Whether this version was built from something the source watches — false only for
+    /// [`Version::unknowable`], which a source returns when it has nothing worth comparing.
+    pub fn is_known(self) -> bool {
+        self.1
     }
 
     /// The token's low 64 bits, for a log line. Never for a comparison — compare the
@@ -154,5 +167,7 @@ mod tests {
             a, b,
             "a source that cannot tell must not claim it is unchanged"
         );
+        assert!(!a.is_known() && !b.is_known());
+        assert!(Version::of(b'f', &[VersionPart::Num(1)]).is_known());
     }
 }

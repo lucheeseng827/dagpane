@@ -858,7 +858,7 @@ fn lex(text: &str) -> Result<Vec<Token>, ExprError> {
                         at,
                         format!(
                             "`{}` is not something an expression can contain",
-                            &text[i..].chars().next().unwrap_or('?')
+                            text[i..].chars().next().unwrap_or('?')
                         ),
                     )
                 })?;

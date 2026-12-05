@@ -393,6 +393,28 @@ and dies with the tab.
 the `/ws` URL as `?s=…` — not the token, and not on the page's own URL. If you log full
 request URLs at the proxy, you are logging which filters people chose.
 
+### Embedding an app in another site's page
+
+`dagpane host` can let an app be framed inside your customers' own pages, with inputs fixed by
+the page — a customer id, say — so each viewer is shown their own rows. It is a second door
+beside the first, and only beside it:
+
+```sh
+dagpane host ./apps \
+  --auth-jwks idp-jwks.json --auth-issuer https://idp.example.com/ \
+  --auth-audience dagpane --auth-apps-claim dagpane_apps \
+  --embed-jwks minter-jwks.json \
+  --embed-issuer https://control.example.com \
+  --embed-audience dagpane-embed
+```
+
+The minting service holds the private key; this process gets its JWKS, as it does a provider's.
+A page framed as `https://<app's host>/?embed=<token>` is served only inside a frame on the
+token's one origin, with `frame-ancestors` naming it; its inputs locked by the token cannot be
+changed, and a lock to a value one of the app's filters steps aside at (`skip_when`) is refused.
+Tokens are short-lived: `--embed-max-lifetime-secs` (900) refuses one good for longer, whoever
+minted it. A page opened without an embed token may be framed by its own origin only.
+
 ### What it does not cover
 
 Stated because the gap is the interesting part, and it is the same list as `SECURITY.md`:
@@ -420,11 +442,12 @@ Three consequences an operator owns:
   request reaches the port — an OAuth2 proxy, an identity-aware proxy, an SSO ingress, or a
   network boundary you actually trust. This is now one of two answers rather than the only
   one, and it remains a perfectly good answer where a proxy already does it.
-* **Sources are shared across every session, and the front door does not change that.** There
-  is no per-viewer filtering and no way to add one from outside. Everyone who gets through
-  sees the same rows, so **do not put rows in the file that some viewers should not see.**
-  Split the data into separate apps and let the apps claim decide, which under `dagpane host`
-  is a directory of manifests rather than a second deployment.
+* **Sources are shared across every session, and the sign-in door does not change that.** A
+  signed-in viewer is not filtered: everyone who gets through it sees the same rows, so **do
+  not put rows in the file that some signed-in viewers should not see.** Split the data into
+  separate apps and let the apps claim decide, which under `dagpane host` is a directory of
+  manifests rather than a second deployment. The one per-viewer filter is an embed's locks
+  (above), and only for an app every pane of which `dagpane check --embed-lock` passes.
 * **No rate limit and no inbound message size limit.** A connection is a sequential loop, so
   one client cannot overlap passes with itself, but nothing bounds how fast it sends or how
   many connections exist. `refresh` costs no recomputation and serialises every pane, which
@@ -618,8 +641,8 @@ dagpane: dropped a connection to sales: a ping went 30.0s unanswered, so its cli
 ```
 
 An answer is a Pong echoing the ping, which a client can send only once it has read everything
-before it — each ping's payload is offset by a key drawn per connection, so it cannot be
-answered by counting. Nothing else a client sends proves it reads, and a Pong nobody asked for
+before it — each ping carries its number and its HMAC-SHA256 under a key drawn per connection,
+so it cannot be answered by counting, nor worked out from a ping the client did read. Nothing else a client sends proves it reads, and a Pong nobody asked for
 counts for nothing. An answer that lands while the server is busy — writing a large frame to
 that client, running a pass, waiting for a free worker — counts too: whatever has arrived is
 read before anyone is dropped. A desktop browser answers in its network layer with no
@@ -772,7 +795,7 @@ binary, no feature flags at run time.
 ```
 dagpane check   <manifest>                  # exit 0 ok, 1 on any error
 dagpane graph   <manifest> [--format text|mermaid|json]
-dagpane explain <manifest> [--set NAME=VALUE ...] [--change-column CELL.COLUMN] [--json]
+dagpane explain <manifest> [--set NAME=VALUE ...] [--change-column CELL.COLUMN | --replace-source CELL=FILE] [--json]
 dagpane refresh <manifest> [--force] [--watch SECONDS] [--json]
 dagpane export  <manifest> [--out dist] [--wasm PATH]   # static files; an installed dagpane needs --wasm
 dagpane run     <manifest> [--port 8787] [--host 127.0.0.1] [--auth-* ...]
@@ -783,7 +806,7 @@ dagpane serve   <manifest> [--port 8787] [--bind 0.0.0.0] [--auth-* ...]
                            [--origin URL ...] [--drain-seconds 5]
                            [--heartbeat-seconds 25] [--write-timeout-seconds 30]
                            [--ping-timeout-seconds 30]
-dagpane host    <dir>      [--port 8787] [--bind 127.0.0.1] [--auth-* ...]
+dagpane host    <dir>      [--port 8787] [--bind 127.0.0.1] [--auth-* ...] [--embed-* ...]
                            [--domain DOMAIN ...]
                            [--budget-mb 512] [--idle-minutes 60]
                            [--admin-port 9787] [--admin-bind 0.0.0.0]
@@ -837,6 +860,16 @@ that cost, the way `--set` reports what turning a control costs. Given alongside
 controls settle in their own pass first and the column change is the one measured — which is
 how you ask what a data change costs at a threshold other than the manifest's default.
 
+`explain --replace-source CELL=FILE` reads FILE in place of a csv or file source's own file,
+through the path a scheduled refresh takes — its declaration, then the shape the app was
+checked against — and reports what it cost: nothing for the same data, a pass and a patch for
+new rows, and "not applied" with the reason for a file a refresh would refuse — a column the
+app holds gone or retyped. A column added upstream is dropped and named, and a reorder of
+columns absorbed, as a refresh does. It is how to price an upstream change before
+it lands on a running server. FILE is relative to the current directory, not the manifest. A
+refusal exits 0, since it is the answer; a gate asserts on `interaction.replaced_source.outcome`
+in `--json`.
+
 Everything else is the manifest, which is **trusted input from whoever deploys the app** — a
 `csv =` path resolves against the manifest's own directory and is not otherwise constrained.
 Treat a manifest like a program, because it is one: whoever can write it decides what the app
@@ -857,7 +890,7 @@ cell that does not exist, duplicate names and cycles — before the process serv
 
 There are two kinds of change, and they take two different paths: **new rows** in a source
 the app already reads, which a running server can follow on its own, and **a new app** —
-a manifest, or data whose columns changed — which is a deploy.
+a manifest, or data that lost or retyped a column the app holds — which is a deploy.
 
 ### New rows: `refresh_secs`, followed by the server
 
@@ -887,11 +920,23 @@ kind of root:
   yesterday's numbers again is read — its version moved — then digested, found equal, and
   dropped: no viewer runs a pass and no frame is sent. A viewer whose panes the new rows do
   not move is sent nothing either.
-* **A refresh changes rows, never their shape.** New rows whose columns differ from the ones
-  the app holds — one gone, renamed, reordered, or read as another type — are **refused**,
-  and the app keeps the rows it had. Every cell was checked against those columns when the
-  manifest compiled, and changing them is what a deploy, with `dagpane check` in front of it,
-  is for. This closes, for scheduled refreshes, the gap the promotion gate below leaves open.
+* **A refresh changes rows, never their shape.** New rows are put in the shape the app holds
+  — its columns, by name, in its order — so a column added upstream is dropped and named in
+  the refresh's line, and a reorder of columns is absorbed. New rows that lost a column the app
+  holds (or renamed it), or have it as a type it cannot be read as, are **refused**, and the
+  app keeps the rows it had. Every cell was checked against those columns when the manifest
+  compiled, and changing them is what a deploy, with `dagpane check` in front of it, is for.
+  This closes, for scheduled refreshes, the gap the promotion gate below leaves open. A
+  column blanked upstream — no value in any row, so read as another type — is refused too,
+  rather than read as nulls: an export bug is a breakage to keep the old rows through. (A
+  `[[source.column]]` declaration is more lenient, by design: a blank declared column is read
+  as nulls of its declared type.) A refusal reaches the page as *refresh failing … sent rows
+  missing a column this page reads*.
+* **Two settings that work and can be wrong in the stale direction are said.** `dagpane check`
+  warns about a `sql` source on a schedule with no `watch`: its version is the row count
+  alone, so an `UPDATE` that keeps the count is never read. And a server logs, once per source,
+  an `http` source whose server sends neither an `ETag` nor a `Last-Modified`: it is read whole
+  on every tick, never stale and possibly expensive.
 * **A source that cannot be read keeps its rows** and is tried again at the next interval.
   One API being down does not blank a dashboard with four sources.
 
@@ -901,7 +946,8 @@ quietly stopped refreshing is the failure most worth being loud about:
 
 ```
 dagpane: refreshed sales — sales reloaded 900 rows (9ec1083a213284ba → 2b117267d30067ab); 3 viewer(s) moved onto it
-dagpane: refresh of sales: sales — csv file sales.csv answered, but: its columns changed from [region: text, amount: float] to [region: text, value: float]; this app was checked against the first, and a refresh changes rows, never their shape — redeploy to change it; keeping the rows it had
+dagpane: refreshed sales — sales reloaded 900 rows (2b117267d30067ab → 77c0a1d5e9f3b402); dropped 1 undeclared column(s): channel; 3 viewer(s) moved onto it
+dagpane: refresh of sales: sales — csv file sales.csv answered, but: its columns no longer hold the ones this app was checked against, [region: text, amount: float]: column `amount` is missing — held float; the source has 2 columns: region: text, value: float; a refresh may add or reorder columns, but not take away or retype one the app holds — redeploy to change it; keeping the rows it had
 ```
 
 Things worth knowing before relying on it:
@@ -959,7 +1005,7 @@ header with no rows under it.
 **`dagpane refresh` is the gate for that loop**, and it runs in its own process against the
 manifest rather than against a running server. It asks each source the same staleness
 question a schedule does, re-reads only what moved, and reports what that cost. A source that
-could not be read — or whose columns changed — is a **non-zero exit**, because the thing that
+could not be read — or that lost or retyped a column the app holds — is a **non-zero exit**, because the thing that
 runs this is a cron job and a cron job that cannot tell a failed refresh from a successful one
 is one nobody notices has stopped.
 

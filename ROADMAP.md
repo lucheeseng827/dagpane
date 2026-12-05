@@ -868,6 +868,73 @@ not on review.
 
 ---
 
+## 8. A source that keeps changing
+
+**Started.** 0.2.0 made `refresh_secs` real, and every count this
+project publishes is still about a *control* moving. What a page costs when the *data* under it
+moves was checked for two cases — changed, and not changed — and real sources change in more
+ways than that.
+
+**What is known, and how firmly.** `crates/app/tests/churn.rs` rewrites a 20,000-row source
+under an open seven-cell, seven-pane page (`examples/apps/21-orders-churn.toml`) in a dozen
+ways and asserts what each costs, so these are measured and pinned: a count that moves fails
+CI.
+
+* **Already cheap.** Identical bytes re-exported; a column no cell reads restamped on every
+  row; the column a top-N ranks by rescaled on every row — each reran **0 of 7 cells**. One
+  late correction reran the one to four cells that read that column and no others.
+* **Not cheap.** One appended row that changed nothing on the page reran **7 of 7** and sent
+  none: a row count is part of every cell's key (ADR-0006 §3). The same rows written in
+  another order reran 7 and sent 5: a digest is order-sensitive, and a float sum taken in
+  another order differs in its last bits.
+* **Stopped the page following its data.** A column added upstream was a change of shape, the
+  refresh was refused (ADR-0011 §3), the app kept the rows it had — and nothing on the page
+  said why. Since the boxes below, an added column is dropped and named, and a column gone or
+  retyped is refused with the page saying so.
+* **And in every case that was read**, the whole source was read, parsed and weighed again,
+  including the ones where no cell ran.
+
+**Trigger: met**, by the schedule shipping. The first eight boxes are what the next release is
+cut on; the last two are not.
+
+- [x] **The probe, in the tree.** A test asserting each count over a bundled app, so the list
+      above becomes a table with a command beside it and CI fails when a count moves.
+      `crates/app/tests/churn.rs` over `examples/apps/21-orders-churn.toml`.
+- [x] **`dagpane explain --replace-source CELL=FILE`** — what swapping a source's rows costs,
+      in a terminal, through the same path a scheduled refresh takes. The data-side
+      counterpart of `--change-column`: a real file, not a synthetic nudge.
+- [x] **Freshness on the page.** When each source was last read, and — when a refresh was
+      refused or the source could not be reached — that the page is showing older rows, and
+      why. ADR-0011 listed this as not built. A refusal is its own code, `refused`, over the
+      socket (`freshness.rs`) and on the page in Chromium (`reconnect.mjs`).
+- [x] **`order_by` on a source**, so an export whose row order is not stable digests the same
+      from one read to the next. Opt-in: it is a sort per read. A reversed or interleaved
+      rewrite of the 20,000 orders now runs no cell and sends no pane (`churn.rs`), and
+      `dagpane check` warns when the key ties rows.
+- [x] **A new column is not a new shape.** New rows are projected onto the columns the app
+      was checked against; a column added upstream is ignored and reported, a reorder is
+      absorbed, and a column that is gone or retyped is refused as it is now. An added column,
+      or two swapped, now costs no cell and no pane (`churn.rs`); ADR-0011 §3 is amended.
+- [x] **A warning where a version check can be wrong**: a `sql` source on a schedule with no
+      `watch`, and an `http` source whose server sends no validator. `dagpane check` says the
+      first and a server logs the second, once per source.
+- [x] **A workshop under `examples/`**: one app, one script that changes its data the ways an
+      upstream team does, and for each the command, the counts and what the open page did —
+      the append included, as the limit it is. `examples/workshop/`, seven acts; every count
+      in its README is walked by `examples/tools/verify.py` in CI.
+- [x] **Appends, measured and decided.** What a tail costs at 20 thousand, 200 thousand and a
+      million rows, and an ADR choosing among chunked column digests, folding only the tail
+      into mergeable aggregates, and reading only the tail.
+      Measured in `BENCHMARKS.md` (read and pass about half each, weigh 6%); ADR-0013 reads the
+      tail first, folds it only behind the oracle, and declines chunked digests.
+- [ ] **Appends, built** — whatever that ADR chose. Not started, and not before the decision:
+      a cell whose value depends on its previous value is a change to what a pass *is*, and
+      the differential oracle has to be able to check it first.
+- [ ] **Parquet row groups that did not move are not decoded again.** Not started. Trigger: a
+      scheduled source large enough that the read, not the pass, is what a viewer waits for.
+
+---
+
 ## What is deliberately not on this list
 
 * **A notebook mode.** An editing surface is a different product with a different failure

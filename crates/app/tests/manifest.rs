@@ -1040,3 +1040,117 @@ fn a_renderer_may_not_be_a_url_however_it_is_spelled() {
         assert!(!msg.contains("could not be read"), "{bad}: {msg}");
     }
 }
+
+/// Each pane knows which `[[source]]`s reach it, through any number of cells — what a page
+/// labels its freshness with. A join reads both of its sources; a pane showing a control's own
+/// value reads none, and has no age to label.
+#[test]
+fn a_pane_knows_which_sources_reach_it() {
+    let dir = std::env::temp_dir().join(format!("dagpane-lineage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sales.csv"), "region,amount\nnorth,10\nsouth,20\n").unwrap();
+    std::fs::write(dir.join("targets.csv"), "region,goal\nnorth,15\nsouth,25\n").unwrap();
+    let manifest = manifest::parse(
+        r#"
+[app]
+title = "Lineage"
+
+[[source]]
+name = "sales"
+csv = "sales.csv"
+
+[[source]]
+name = "targets"
+csv = "targets.csv"
+
+[[input]]
+name = "floor"
+slider = { min = 0.0, max = 100.0, step = 1.0, default = 0.0 }
+
+[[cell]]
+name = "big"
+from = "sales"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "floor" }
+
+[[cell]]
+name = "against"
+from = "big"
+[[cell.step]]
+join = { with = "targets", on = "region", how = "inner" }
+
+[[cell]]
+name = "goals"
+from = "targets"
+
+[[cell]]
+name = "shown_floor"
+from = "floor"
+
+[[pane]]
+cell = "big"
+table = {}
+
+[[pane]]
+cell = "against"
+table = {}
+
+[[pane]]
+cell = "goals"
+table = {}
+
+[[pane]]
+cell = "shown_floor"
+metric = { label = "Floor" }
+"#,
+    )
+    .unwrap();
+    let app = compile(&manifest, &dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let sources: BTreeMap<&str, Vec<&str>> = app
+        .panes
+        .iter()
+        .map(|p| {
+            (
+                p.id.as_str(),
+                p.sources.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(sources["big"], ["sales"]);
+    assert_eq!(sources["against"], ["sales", "targets"]);
+    assert_eq!(sources["goals"], ["targets"]);
+    assert!(sources["shown_floor"].is_empty(), "{sources:?}");
+    // On the wire: present where there is something to say, absent where there is not.
+    let floor = serde_json::to_string(&app.panes[3]).unwrap();
+    assert!(!floor.contains("sources"), "{floor}");
+    let against = serde_json::to_string(&app.panes[1]).unwrap();
+    assert!(
+        against.contains(r#""sources":["sales","targets"]"#),
+        "{against}"
+    );
+}
+
+/// A `sql` source on a schedule with no `watch` is versioned by its row count alone, so an
+/// `UPDATE` that keeps the count is never read: `check` is told, by name. With a `watch`, or with
+/// no schedule, there is nothing to say.
+#[test]
+fn a_scheduled_sql_source_with_nothing_to_watch_is_a_caution() {
+    let with = |extra: &str, schedule: &str| {
+        manifest::parse(&format!(
+            "[app]\ntitle = \"t\"\n\n[[source]]\nname = \"orders\"\n{schedule}\
+             sql = {{ dsn = \"postgres://ro@db/shop\", query = \"select 1 as n\"{extra} }}\n"
+        ))
+        .unwrap()
+    };
+    let said = manifest::cautions(&with("", "refresh_secs = 60\n"));
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("source `orders` is re-read"),
+        "{said:?}"
+    );
+    assert!(said[0].contains("watch = \"updated_at\""), "{said:?}");
+    let watched = with(", watch = \"updated_at\"", "refresh_secs = 60\n");
+    assert!(manifest::cautions(&watched).is_empty());
+    assert!(manifest::cautions(&with("", "")).is_empty());
+}

@@ -3,13 +3,14 @@
 ## The short version
 
 ```console
-$ cargo test --workspace                       # everything. 609 tests on this checkout
+$ cargo test --workspace                       # default features: 746 tests on this checkout
 $ cargo test -p dagpane-core                   # the whole reactive semantics, no browser
 $ cargo test -p dagpane-serve --test socket    # the real wire, over a real socket
 $ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
+$ cargo test -p dagpane-connect --features http,sql,bucket,parquet   # + the sources' feature-gated tests
 ```
 
-All four have to pass. The second is the one that decides whether a change is correct — it
+All five have to pass. The second is the one that decides whether a change is correct — it
 is a complete test of the engine on a machine with no network, no browser and no async
 runtime, and it is that way on purpose. The third is the one people forget, and it is the
 only place the client's JSON, the widget checks and the patch diff are exercised together

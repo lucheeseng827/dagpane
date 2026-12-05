@@ -11,6 +11,44 @@ it, and a cell whose inputs still hold the same values serves the value it alrea
 computed. What that saves is not an estimate — every pass returns a record of itself, and
 `dagpane explain` prints it.
 
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/lucheeseng827/dagpane?sort=semver&label=release)](https://github.com/lucheeseng827/dagpane/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/lucheeseng827/dagpane/ci.yml?label=ci)](https://github.com/lucheeseng827/dagpane/actions/workflows/ci.yml)
+[![Images](https://img.shields.io/github/actions/workflow/status/lucheeseng827/dagpane/docker.yml?label=images)](https://github.com/lucheeseng827/dagpane/actions/workflows/docker.yml)
+[![Docker pulls](https://img.shields.io/docker/pulls/mancube/dagpane)](https://hub.docker.com/r/mancube/dagpane)
+[![Image size](https://img.shields.io/docker/image-size/mancube/dagpane?sort=semver&label=image)](https://hub.docker.com/r/mancube/dagpane)
+[![Platforms](https://img.shields.io/badge/platform-linux%2Famd64-informational)](https://hub.docker.com/r/mancube/dagpane)
+
+**Status: released.** The current release is **0.3.0**. Each tagged release publishes the
+`mancube/dagpane` image — `linux/amd64`, `scratch` plus one static musl binary — tagged with
+its version and `latest`, built and pushed by this repository from the tagged source
+([below](#in-a-container)).
+
+## See it in action
+
+The bundled Sales explorer (`dagpane run examples/sales.toml`), the app every count in this
+README is measured on. The stats bar above the panes shows the same counts `dagpane explain`
+prints: cells looked at, run, changed and never touched, and panes sent.
+
+| First render — 8 of 11 cells evaluated, all 7 panes sent | After the controls move — minimum order 400, region south: only the panes that changed repaint |
+|---|---|
+| [![dagpane run examples/sales.toml at first render: Revenue and All-time revenue both $131,255.70, 600 Orders, 3 Channels, a Revenue by region bar chart, a Channels present table, a Largest orders table, and the stats bar reading first render, 11 cells, looked at 8, ran 8, changed 8, never touched 3, panes sent 7, 5.22 ms.](docs/images/sales-explorer-default.png)](docs/images/sales-explorer-default.png) | [![The same app after moving the minimum order value slider to 400 and setting Region to south: Revenue recalculates to $19,251.50 across 35 Orders, the bar chart narrows to one bar, and the largest-orders table shows only south rows.](docs/images/sales-explorer-filtered.png)](docs/images/sales-explorer-filtered.png) |
+
+*Real captures of a local build of `dagpane run examples/sales.toml` at first render and after
+moving the controls. Not mockups; also not from a `0.2.0` build. See the note below.*
+
+> **WIP — not from a release.** Added 2026-09-28, from a local build of this workspace as it
+> stood that day. Every transcript in this file is the output of `dagpane 0.2.0` — the two
+> `check` errors wrapped, and the `explain` runs under *Columns, not tables* and *Worked
+> examples* cut to the lines the text discusses — and the bundled app's counts are also
+> checked by CI (`.github/workflows/ci.yml`'s `claim` job); these two images have not been through that
+> discipline yet — they have not been diffed against a `0.2.0` build, and no CI job re-renders
+> them. Here so the README stops saying nothing about what the UI looks like, not offered as a
+> verified, permanent asset. The product site, https://dagpane.mancube.net, carries the same
+> two screenshots under the same caveat, in its *Run the pass yourself* section.
+
+## How it works
+
 <img src="docs/images/dagpane-architecture.svg" alt="dagpane architecture: a manifest and its data sources compile into the app model, which declares a graph to the pure reactive core; the core's evaluated trace reaches a viewer either as a served WebSocket session behind an optional auth gate, or as the same engine exported and compiled to WebAssembly, running with no server at all.">
 
 *The system in one picture: `core` is the pure, I/O-free engine — a declared graph, a
@@ -77,29 +115,6 @@ One static binary. No Python, no Node, no package manager, no build step for the
 
 ---
 
-## What it looks like
-
-<p align="center">
-  <img src="docs/images/sales-explorer-default.png" alt="dagpane run examples/sales.toml at first render: Revenue and All-time revenue both $131,255.70, 600 Orders, 3 Channels, a Revenue by region bar chart, a Channels present table, a Largest orders table, and the stats bar reading first render, 11 cells, looked at 8, ran 8, changed 8, never touched 3, panes sent 7, 5.22 ms." width="49%">
-  <img src="docs/images/sales-explorer-filtered.png" alt="The same app after moving the minimum order value slider to 400 and setting Region to south: Revenue recalculates to $19,251.50 across 35 Orders, the bar chart narrows to one bar, and the largest-orders table shows only south rows." width="49%">
-</p>
-
-*Real captures of a local build of `dagpane run examples/sales.toml` — the Sales explorer
-example this whole README is measured on — at first render and after moving the controls.
-Not mockups; also not from a `0.2.0` build. See the note below.*
-
-> **WIP — not from a release.** Added 2026-09-28, from a local build of this workspace as it
-> stood that day. Every transcript in this file is the output of `dagpane 0.2.0` — the two
-> `check` errors wrapped, and the `explain` runs under *Columns, not tables* and *Worked
-> examples* cut to the lines the text discusses — and the bundled app's counts are also
-> checked by CI (`.github/workflows/ci.yml`'s `claim` job); these two images have not been through that
-> discipline yet — they have not been diffed against a `0.2.0` build, and no CI job re-renders
-> them. Here so the README stops saying nothing about what the UI looks like, not offered as a
-> verified, permanent asset. The product site, https://dagpane.mancube.net, carries the same
-> two screenshots under the same caveat, in its *Run the pass yourself* section.
-
----
-
 ## Start here
 
 ```console
@@ -161,12 +176,12 @@ from anywhere else needs `--wasm` and the path to one.
 ## In a container
 
 ```sh
-docker pull mancube/dagpane:0.2.0
+docker pull mancube/dagpane:0.3.0
 
 # run these from the directory holding your app manifest and its data
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.2.0 check /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.3.0 check /app/your-app.toml
 docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
-  mancube/dagpane:0.2.0 serve /app/your-app.toml --origin http://localhost:8787
+  mancube/dagpane:0.3.0 serve /app/your-app.toml --origin http://localhost:8787
 ```
 
 `scratch` plus one static musl binary: no shell, no package manager, no libc. The app is
@@ -184,7 +199,7 @@ this in full.
 they arrived in 0.2.0 — so it serves only as `run --host 0.0.0.0`, which allows only the
 origin `http(s)://0.0.0.0:8787`. A browser at `http://localhost:8787` gets the page and a
 refused socket: dead controls, and nothing in the log, unless a proxy in front allowlists
-`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.2.0 and replace
+`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.3.0 and replace
 `run --host 0.0.0.0` with the `serve … --origin` line above.
 
 `linux/amd64` only. The build pins the `x86_64-unknown-linux-musl` target, and an `arm64`
@@ -541,14 +556,42 @@ in production, so they are stated here too:
 * **A dropped socket comes back on its own.** The page retries with a capped, jittered
   backoff and returns to the view it left, because it carries its own control values. The
   server pings every 25 s so that a viewer who is only *reading* is not reaped by a proxy's
-  idle timeout. A refusal is the one close that is not retried.
+  idle timeout. A refusal is the one close that is not retried. A viewer whose connection
+  stops reading — a slow link, a suspended laptop — is not sent every refresh in between: each
+  refresh carries a read receipt, and what lands before it is answered arrives as one merged
+  update.
+* **One customer, only their rows: `dagpane check --embed-lock <input>`.** A page embedded for
+  a customer fixes an input to their value — `region`, say — and every pane must then be kept
+  to it. Being downstream of `region` is not enough: a pane with a second way in from a source
+  that never passes an `eq` filter on `region` shows every customer's rows. The check follows
+  the declared edges and fails on both cases, naming the pane and the way in:
+
+  ```console
+  $ dagpane check examples/sales.toml --embed-lock region
+    note: `filtered` skips its filter on `region` when it is "all" — a lock of `region` to "all" would skip it too, and may show its holder rows that filter keeps out; `embed::admits` refuses such a lock, for whatever issues tokens to call
+  dagpane: examples/sales.toml: an embed lock does not protect every pane
+
+  error: pane `all_time_revenue` is not downstream of locked input `region`
+    all_time_revenue ← sales   (no path through `region`)
+    an embed that locks `region` would show this pane the same to every holder
+  ```
+
+  A pane with a way around prints both paths — `revenue ← filtered_sales ← region (through the
+  lock)` and `revenue ← sales (bypasses it)`. A join entering after the filter goes around it.
+  So does a value computed from every row, like a total a derived column divides by. The
+  check trusts that the filter is on the right column. `dagpane_app::embed` has the rule.
+  A value a filter steps aside at — the "all" of a dropdown — is a fact about tokens rather
+  than structure, so the check passes and names it. `dagpane_app::embed::admits` is what
+  refuses a lock to it: the call a token issuer must make when it mints, and a runtime again
+  when a locked session opens. Nothing in this repository issues tokens yet, so nothing calls
+  it yet.
 * **Replicas of one app each hold that app's data.** Nothing is shared across them — N
   replicas is N × the sources. `dagpane host` is the one that amortises, and it amortises
   across *apps* in one process. Neither has been measured; ROADMAP §7.
 
 ## How it is checked
 
-609 tests. The one that decides whether any of the above is true is
+746 tests. The one that decides whether any of the above is true is
 `crates/core/tests/oracle.rs`.
 
 Every other test asserts a *count*, and a count asserted on a graph the author drew is a
@@ -650,7 +693,8 @@ says. `ARCHITECTURE.md` §2 has the whole graph.
 
 ```sh
 cargo build --release                 # the `dagpane` binary
-cargo test --workspace                # everything, 609 tests
+cargo test --workspace                # default features: 746 tests
+cargo test -p dagpane-connect --features http,sql,bucket,parquet   # the sources' feature-gated tests too
 cargo test -p dagpane-core            # the reactive semantics, no browser needed
 cargo test -p dagpane-serve --test socket   # the real wire, over a real socket
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
@@ -659,6 +703,20 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 MSRV 1.85 for the workspace, and 1.82 for `dagpane-core` on its own — serde is the engine's
 only direct runtime dependency, and nothing it pulls in needs a newer toolchain. CI checks
 both rather than claiming them.
+
+## Which tool for which job
+
+dagpane is one of three tools that each do one job and meet at files and HTTP:
+
+| If you want to… | Use |
+|---|---|
+| land JSON your systems emit as Parquet or Iceberg tables, appended or upserted | **shapeshift** |
+| open a table or file, query or profile it, and keep an answer as a new table | **Lakeleto** |
+| show it as a live dashboard, shared or embedded in your app | **dagpane** |
+
+Each works on its own; none needs the others installed. dagpane reads data where it lives and
+never writes tables: to explore or profile a file, use Lakeleto; to keep the history of events
+you push to a dashboard, land them with shapeshift.
 
 ## Licence
 

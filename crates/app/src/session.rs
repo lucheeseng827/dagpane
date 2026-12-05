@@ -85,6 +85,9 @@ pub struct AppSession {
     /// the server, or the server would believe it had sent something it never saw — which is
     /// the exact bookkeeping error that would make the stats block lie.
     on_screen: HashMap<String, Digest>,
+    /// The inputs this session was opened with their values fixed — an embed's locks — and
+    /// the values, which it will not change: see [`AppSession::resume_locked`].
+    locked: BTreeMap<String, Value>,
 }
 
 impl AppSession {
@@ -159,13 +162,59 @@ impl AppSession {
         side: Option<Placement>,
         values: &BTreeMap<String, Value>,
     ) -> (AppSession, Trace, Vec<Dropped>) {
+        AppSession::start(app, side, &BTreeMap::new(), values)
+            .expect("a session opened with no locks has no lock to refuse")
+    }
+
+    /// A session whose `locks` fix the values of inputs for as long as it lasts — an embed's —
+    /// starting where the viewer left off on the rest.
+    ///
+    /// Each lock is admitted first by [`crate::embed::admits`], which refuses a value one of
+    /// the app's filters steps aside at, and then as a `Set` of it would be. Any refusal opens
+    /// no session, so a holder is never shown the app with a lock missing. The locks are
+    /// applied before anything the viewer brought back, and from then on the session will not
+    /// change them: a [`AppSession::set`] that names one is refused whole, and a resumed value
+    /// for one is dropped and reported.
+    ///
+    /// The whole graph, as [`AppSession::resume`]: the server's session, not a page's half.
+    ///
+    /// # Errors
+    ///
+    /// Why a lock was refused, naming it.
+    pub fn resume_locked(
+        app: Arc<App>,
+        values: &BTreeMap<String, Value>,
+        locks: &BTreeMap<String, Value>,
+    ) -> Result<(AppSession, Trace, Vec<Dropped>), String> {
+        AppSession::start(app, None, locks, values)
+    }
+
+    /// The one way a session starts: `locks` fixed, then `values` resumed, then one pass.
+    fn start(
+        app: Arc<App>,
+        side: Option<Placement>,
+        locks: &BTreeMap<String, Value>,
+        values: &BTreeMap<String, Value>,
+    ) -> Result<(AppSession, Trace, Vec<Dropped>), String> {
         let session = Session::new(AppSession::graph_for(&app, side));
         let mut me = AppSession {
             app,
             side,
             session,
             on_screen: HashMap::new(),
+            locked: BTreeMap::new(),
         };
+
+        for (name, value) in locks {
+            crate::embed::admits(&me.app, name, value).map_err(|e| e.to_string())?;
+            me.admits(name, value)?;
+            me.session
+                .set(name, value.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        // Only now: a lock is set through the same gate as anything else, which it would
+        // refuse once locked.
+        me.locked = locks.clone();
 
         let mut dropped = Vec::new();
         for (name, value) in values {
@@ -189,7 +238,7 @@ impl AppSession {
         // One pass, with the restored values already staged: `refresh` computes every cell
         // once, from the state the viewer left rather than from the app's defaults.
         let trace = me.session.refresh();
-        (me, trace, dropped)
+        Ok((me, trace, dropped))
     }
 
     /// Whether this input may take this value: the widget's own bounds, then the cell's.
@@ -198,6 +247,12 @@ impl AppSession {
     /// differ in what they do about a failure — all-or-nothing against report-and-continue —
     /// and must not differ in what counts as one.
     fn admits(&self, name: &str, value: &Value) -> Result<(), String> {
+        if self.locked.contains_key(name) {
+            return Err(format!(
+                "`{name}` is locked: this view was opened with its value fixed, and it cannot \
+                 be changed"
+            ));
+        }
         // `Widget::accepts` answers "could this control have produced this value"; the core
         // session answers "is this a source cell of a compatible type". Neither implies the
         // other — `App`'s fields are public, so a widget can name a computed or unknown cell.
@@ -241,6 +296,12 @@ impl AppSession {
     /// Which side this session runs, or `None` for the whole graph undivided.
     pub fn side(&self) -> Option<Placement> {
         self.side
+    }
+
+    /// The inputs this session was opened with their values fixed, and the values — see
+    /// [`AppSession::resume_locked`]. Empty for every other session.
+    pub fn locked(&self) -> &BTreeMap<String, Value> {
+        &self.locked
     }
 
     /// Whether this session owns the pane — that is, whether the cut placed its cell here.
@@ -518,6 +579,9 @@ impl AppSession {
             renderers: self.app.renderers.iter().map(|r| r.path.clone()).collect(),
             stats,
             dropped,
+            locked: self.locked.clone(),
+            // Whoever keeps the sources current fills this in; a session has no clock.
+            freshness: Vec::new(),
         }
     }
 }

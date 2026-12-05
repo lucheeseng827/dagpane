@@ -39,25 +39,54 @@
 #![deny(missing_debug_implementations)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "bucket")]
+pub mod bucket;
 pub mod csv;
 pub mod file;
 #[cfg(feature = "http")]
 pub mod http;
+mod label;
 pub mod memory;
+#[cfg(feature = "http")]
+pub mod network;
+#[cfg(feature = "parquet")]
+pub mod parquet;
+pub mod push;
 #[cfg(feature = "sql")]
 pub mod sql;
 
 mod error;
+#[cfg(any(feature = "parquet", feature = "bucket"))]
+mod text;
 mod version;
 
+#[cfg(feature = "bucket")]
+pub use bucket::BucketSource;
 pub use error::SourceError;
 pub use file::FileSource;
 #[cfg(feature = "http")]
 pub use http::HttpSource;
+pub use label::{Label, Loaded};
 pub use memory::{BytesSource, SchemaSource};
+#[cfg(feature = "http")]
+pub use network::{Credential, Resolve, ResolveError};
+pub use push::{Appended, PushRefused, PushWindow};
 #[cfg(feature = "sql")]
 pub use sql::SqlSource;
 pub use version::Version;
+
+/// Bytes a bounded source accepts unless told otherwise: an HTTP body, a Parquet file, and what
+/// a Parquet file decodes to.
+///
+/// One figure for all of them so that the same mart, read from a file or fetched over HTTP, is
+/// held to one limit.
+pub const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Rows a bounded source accepts unless told otherwise. Checked against a Parquet footer before
+/// any row is read. About a hundred thousand rows is comfortably interactive, and a dashboard
+/// reads the aggregated table; a million is room for a wide daily mart and still refuses a raw
+/// event table pointed at a dashboard by mistake.
+pub const DEFAULT_MAX_ROWS: u64 = 1_000_000;
 
 use std::fmt;
 use std::sync::Arc;
@@ -104,6 +133,24 @@ pub trait Source: Send + Sync + fmt::Debug {
     /// mid-read.
     fn load(&self, into: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, SourceError>;
 
+    /// [`Source::load`], and what the rows said about themselves **in the same read**: which
+    /// table, which version, made when (see [`Label`]). A refresh calls this one, so the label a
+    /// page shows is always the label of the rows it holds.
+    ///
+    /// The default is the load and no label, which is right for every source whose rows say
+    /// nothing about themselves. A source that reads a label overrides this, and has `load`
+    /// return its frame.
+    ///
+    /// # Errors
+    ///
+    /// As [`Source::load`]. A label that cannot be read is no label, never an error.
+    fn load_labelled(&self, into: Box<dyn FrameBuilder>) -> Result<Loaded, SourceError> {
+        Ok(Loaded {
+            frame: self.load(into)?,
+            label: None,
+        })
+    }
+
     /// The cheap staleness check. See [`Version`] for what an equal one does and does not
     /// mean.
     ///
@@ -113,6 +160,17 @@ pub trait Source: Send + Sync + fmt::Debug {
     /// unreachable returns an error here rather than a made-up version — a refresh that
     /// cannot ask must report that it could not ask, and never that nothing changed.
     fn version(&self) -> Result<Version, SourceError>;
+
+    /// This source, reading the file at `path` instead of its own and in every other way the
+    /// same: its format, the columns it reads, its bounds, what a CSV is told. `None` for a
+    /// source that is not a file (`http`, `sql`, a bucket), which has no file to swap.
+    ///
+    /// What `dagpane explain --replace-source` reads: a file the upstream might write, read
+    /// exactly the way this source would read it.
+    fn at_path(&self, path: &std::path::Path) -> Option<Arc<dyn Source>> {
+        let _ = path;
+        None
+    }
 }
 
 /// A boxed source. What a compiled app holds, one per `[[source]]`.

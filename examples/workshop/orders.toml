@@ -1,0 +1,123 @@
+# The workshop's page: the orders an upstream team keeps rewriting, read every two seconds.
+#
+# Seven cells read `live/orders.csv` through different columns, so each act in README.md lands
+# on a different few of them. `python3 upstream.py reset` makes the file; the README has the rest.
+
+[app]
+title = "Orders, as the upstream team changes them"
+subtitle = "The workshop: run upstream.py beside this page, one act at a time"
+
+[[source]]
+name = "orders"
+csv = "live/orders.csv"
+refresh_secs = 2
+# Act 5: uncomment the next line, then stop the page and run it again.
+# order_by = ["order_id"]
+
+[[input]]
+name = "min_amount"
+label = "Order floor"
+slider = { min = 0.0, max = 2000.0, step = 50.0, default = 400.0 }
+
+# Read `amount` (through the floor).
+[[cell]]
+name = "order_count"
+from = "orders"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "min_amount" }
+[[cell.step]]
+group_by = { agg = [{ agg = "count", as = "n" }] }
+[[cell.step]]
+scalar = { column = "n" }
+
+[[cell]]
+name = "revenue"
+from = "orders"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "min_amount" }
+[[cell.step]]
+group_by = { agg = [{ column = "amount", agg = "sum", as = "total" }] }
+[[cell.step]]
+scalar = { column = "total" }
+
+# Read `amount` and `region`.
+[[cell]]
+name = "region_totals"
+from = "orders"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "min_amount" }
+[[cell.step]]
+group_by = { by = ["region"], agg = [{ column = "amount", agg = "sum", as = "revenue" }] }
+[[cell.step]]
+sort = { column = "region" }
+
+# Read `status`, and nothing else does.
+[[cell]]
+name = "pending_count"
+from = "orders"
+[[cell.step]]
+filter = { column = "status", op = "eq", value = "pending" }
+[[cell.step]]
+group_by = { agg = [{ agg = "count", as = "n" }] }
+[[cell.step]]
+scalar = { column = "n" }
+
+# Read `fee`, each for one region: a fee fixed on an `east` row reruns both and changes neither.
+[[cell]]
+name = "fees_north"
+from = "orders"
+[[cell.step]]
+filter = { column = "region", op = "eq", value = "north" }
+[[cell.step]]
+group_by = { agg = [{ column = "fee", agg = "sum", as = "fees" }] }
+[[cell.step]]
+scalar = { column = "fees" }
+
+[[cell]]
+name = "fees_south"
+from = "orders"
+[[cell.step]]
+filter = { column = "region", op = "eq", value = "south" }
+[[cell.step]]
+group_by = { agg = [{ column = "fee", agg = "sum", as = "fees" }] }
+[[cell.step]]
+scalar = { column = "fees" }
+
+# Read `score` only to rank: rescale it and the ten that come back are the same ten.
+[[cell]]
+name = "top_orders"
+from = "orders"
+[[cell.step]]
+sort = { column = "score", descending = true }
+[[cell.step]]
+limit = 10
+[[cell.step]]
+select = ["order_id", "region", "amount"]
+
+[[pane]]
+cell = "order_count"
+metric = { label = "Orders over the floor" }
+
+[[pane]]
+cell = "revenue"
+metric = { label = "Revenue over the floor" }
+
+[[pane]]
+cell = "region_totals"
+bar = { label_column = "region", value_column = "revenue" }
+
+[[pane]]
+cell = "pending_count"
+metric = { label = "Pending" }
+
+[[pane]]
+cell = "fees_north"
+metric = { label = "Fees, north" }
+
+[[pane]]
+cell = "fees_south"
+metric = { label = "Fees, south" }
+
+[[pane]]
+cell = "top_orders"
+table = {}

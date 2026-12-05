@@ -159,6 +159,25 @@ impl MemAppSource {
         );
     }
 
+    /// Stop routing `host` anywhere: a request for it is [`HostError::UnknownHost`] from now on,
+    /// as for a name never published. The app it routed at keeps its bytes while another name
+    /// still routes at it, and loses them with its last, so a [`AppSource::fetch`] of its key is
+    /// [`HostError::NotFound`]. Returns whether `host` was routed.
+    ///
+    /// A [`crate::Host`] asks this source at every open, so the next open of `host` is refused.
+    /// What it compiled before stays resident until it is evicted, and a session already open on
+    /// it keeps what it holds until it closes.
+    pub fn withdraw(&self, host: &str) -> bool {
+        let mut inner = self.inner.write().expect("MemAppSource lock");
+        let Some(app_id) = inner.routes.remove(&normalise_host(host)) else {
+            return false;
+        };
+        if !inner.routes.values().any(|routed| *routed == app_id) {
+            inner.published.remove(&app_id);
+        }
+        true
+    }
+
     /// How many times the host has asked for manifest bytes.
     pub fn fetches(&self) -> u64 {
         self.fetches.load(Ordering::Relaxed)

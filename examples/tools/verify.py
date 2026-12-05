@@ -24,8 +24,10 @@ Exits non-zero on the first failure, so it can be a CI step.
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 APPS = ROOT / "apps"
@@ -65,11 +67,79 @@ INTERACTIONS = {
     # in one process whatever the placement says, so these counts are the undivided ones —
     # which is the point. If a `place` line ever started changing them, this row would move.
     "20-placed.toml": ["min_amount=400"],
+    "21-orders-churn.toml": ["min_amount=800"],
     # The app every number in the top-level README is measured on. Included so a change to
     # the engine that breaks the headline example fails here too.
     "../sales.toml": ["min_amount=400"],
 }
 
+
+# The workshop's acts, in order, each with the counts `examples/workshop/README.md` prints: what
+# `explain --replace-source` reports for the file the act writes, against the live file as the
+# acts before it left it. (act, manifest, outcome, cells run, panes sent, columns ignored, apply).
+# `ordered.toml` is `orders.toml` with act 5's one line uncommented; `undo` puts back the file the
+# act before it replaced, as the README's reader does after watching the page refuse it.
+WORKSHOP = [
+    ("reexport", "orders.toml", "same", 0, 0, [], True),
+    ("restamp", "orders.toml", "applied", 0, 0, [], True),
+    ("fix-order", "orders.toml", "applied", 1, 1, [], True),
+    ("rescale", "orders.toml", "applied", 0, 0, [], True),
+    ("unordered", "orders.toml", "applied", 7, 5, [], False),
+    ("unordered", "ordered.toml", "same", 0, 0, [], True),
+    ("add-column", "ordered.toml", "same", 0, 0, ["channel"], True),
+    ("drop-column", "ordered.toml", "not_applied", 0, 0, None, True),
+    ("undo", None, None, None, None, None, True),
+    ("new-day", "ordered.toml", "applied", 7, 6, [], True),
+]
+
+
+def workshop():
+    """Walk the workshop's acts in a copy of it and check each count its README prints."""
+    print("\ndagpane: the workshop, act by act\n")
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "data").mkdir()
+        shutil.copyfile(ROOT / "data" / "orders.csv", tmp / "data" / "orders.csv")
+        shutil.copytree(ROOT / "workshop", tmp / "workshop", ignore=shutil.ignore_patterns("live"))
+        here = tmp / "workshop"
+        manifest = (here / "orders.toml").read_text()
+        line = '# order_by = ["order_id"]'
+        if line not in manifest:
+            return [f"workshop: orders.toml no longer has act 5's line `{line}`"]
+        (here / "ordered.toml").write_text(manifest.replace(line, line[2:]))
+
+        def upstream(*args):
+            subprocess.run([sys.executable, str(here / "upstream.py"), *args], check=True,
+                           capture_output=True)
+
+        upstream("reset")
+        for act, app, outcome, ran, sent, ignored, apply in WORKSHOP:
+            if act == "undo":
+                upstream("undo")
+                continue
+            upstream(act, "--to", str(here / "next.csv"))
+            out = run(["explain", str(here / app), "--replace-source",
+                       f"orders={here / 'next.csv'}", "--json"])
+            if out is None:
+                failures.append(f"workshop {act}: explain failed")
+                continue
+            i = json.loads(out)["interaction"]
+            got_outcome = i["replaced_source"]["outcome"]
+            got_ran = sum(1 for s in i["trace"]["steps"] if s["outcome"] == "evaluated")
+            got_sent = len(i["panes_sent"])
+            got_ignored = i["replaced_source"].get("ignored")
+            print(f"  {act:<12} {app:<13} {got_outcome:<12} ran {got_ran}  sent {got_sent}"
+                  + (f"  ignored {', '.join(got_ignored)}" if got_ignored else ""))
+            want = (outcome, ran, sent, ignored)
+            if (got_outcome, got_ran, got_sent, got_ignored) != want:
+                failures.append(
+                    f"workshop {act} on {app}: README says {want}, "
+                    f"explain says {(got_outcome, got_ran, got_sent, got_ignored)}"
+                )
+            if apply:
+                upstream(act)
+    return failures
 
 def run(args):
     """Run `dagpane` with `args`; return stdout, or None having printed why it failed."""
@@ -127,13 +197,16 @@ def main():
         if panes_sent == 0:
             failures.append(f"{label}: no pane changed — `{sets[0]}` is wired to nothing")
 
+    failures += workshop()
+
     print()
     if failures:
         print("FAILED")
         for f in failures:
             print(f"  - {f}")
         return 1
-    print(f"ok — {len(INTERACTIONS)} apps compile, and every one of them skipped work.")
+    print(f"ok — {len(INTERACTIONS)} apps compile, and every one of them skipped work; the "
+          f"workshop's {len(WORKSHOP) - 1} counts are the ones its README prints.")
     return 0
 
 

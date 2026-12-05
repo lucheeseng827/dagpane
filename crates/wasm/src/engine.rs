@@ -113,13 +113,18 @@ impl Engine {
                 .as_deref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| format!("{}.csv", spec.name));
+            // Told what the server's reader was told: a column declared `text` is read as
+            // written here too, or a page would refuse the CSV the server accepted.
             bound.insert(
                 spec.name.clone(),
-                Arc::new(dagpane_app::BytesSource::new(
-                    named,
-                    dagpane_app::FileFormat::Csv,
-                    text.as_str(),
-                )),
+                Arc::new(
+                    dagpane_app::BytesSource::new(
+                        named,
+                        dagpane_app::FileFormat::Csv,
+                        text.as_str(),
+                    )
+                    .with_text_columns(manifest::declared_text(&spec.column)),
+                ),
             );
         }
 

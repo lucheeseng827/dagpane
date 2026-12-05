@@ -124,6 +124,33 @@ pub enum ServerMessage {
         /// before this field existed.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dropped: Vec<crate::resume::Dropped>,
+        /// The inputs this view was opened with their values fixed — an embed's locks — and
+        /// the values. The page shows each at its value and offers no way to change it; the
+        /// server refuses a `Set` on one all the same, because the page is not trusted.
+        ///
+        /// Omitted from the encoding when empty, which is every session but an embed's, so the
+        /// ordinary opening frame is byte-identical to the one before this field existed.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        locked: std::collections::BTreeMap<String, dagpane_core::Value>,
+        /// Where each source of the app stands as the connection opens: the version being
+        /// served, when it was read, and whether the last attempt to read it worked.
+        ///
+        /// **The floor under [`ServerMessage::SourceStatus`].** That message is sent on a
+        /// change only, so a viewer who connects while a source is already failing has no
+        /// change left to receive; without this they would be shown the last good value with
+        /// no word that it is no longer being kept current. The opening frame says what the
+        /// last `SourceStatus` said, for every source.
+        ///
+        /// Filled in by whoever keeps the sources current — `dagpane-serve`, which owns the
+        /// clock — and omitted from the encoding when empty. It is empty for a page computing
+        /// alone, and for an app none of whose sources has a `refresh_secs`: nothing keeps such
+        /// an app current, so there is nothing to say. An app with one scheduled source lists
+        /// all of them, its unscheduled ones as read once.
+        ///
+        /// Named as [`ServerMessage::Reloaded`]'s field is, because it is the same thing: there
+        /// `sources` already names the cells a refresh started from.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        freshness: Vec<SourceFreshness>,
     },
     /// The panes whose value changed, and what it cost.
     Patch {
@@ -163,6 +190,16 @@ pub enum ServerMessage {
         frontier: Vec<BoundaryValue>,
         /// What the pass cost, in this viewer's session.
         stats: PassStats,
+        /// Where each of `sources` now stands — the version of the new rows and when they were
+        /// read — so the panes this frame repaints are labelled with the age of what they now
+        /// show. A viewer whose panes the new rows did not move is sent no `reloaded`; their
+        /// view rests on the new rows all the same, and a [`ServerMessage::SourceStatus`] says
+        /// so.
+        ///
+        /// Filled in by whoever keeps the sources current, and omitted from the encoding when
+        /// empty.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        freshness: Vec<SourceFreshness>,
     },
     /// Every pane's current view, in answer to a `Refresh`.
     ///
@@ -188,6 +225,143 @@ pub enum ServerMessage {
         /// Why, in words meant for the person at the browser. Nothing was applied.
         message: String,
     },
+    /// A source's standing changed: it started failing, failed for a different reason, or
+    /// recovered — or the view moved onto new rows of it that changed none of its panes.
+    ///
+    /// Sent **on a change only** — a source failing for an hour costs two of these, one when it
+    /// starts and one when it stops — and unasked, so it carries no `seq`. It carries no panes
+    /// and starts no pass: nothing recomputes, and the page only relabels. A failed read
+    /// produces no new rows, so without this a page would go on showing the last good value
+    /// with nothing to say it is no longer being kept current.
+    ///
+    /// The age is **the view's**: when the rows it rests on were read. New rows that repaint
+    /// panes carry their age on the [`ServerMessage::Reloaded`] that repaints them; new rows that
+    /// repaint nothing still move the view onto them, and this says how old they are, so every
+    /// viewer of an app is labelled with the same age.
+    SourceStatus(SourceFreshness),
+}
+
+/// Where one source stands: the version being served, when it was read, and whether the last
+/// attempt to read it again worked.
+///
+/// What [`ServerMessage::SourceStatus`] carries, and what the opening frame carries for every
+/// source. A pane downstream of a source takes its label from this — [`crate::Pane::sources`]
+/// says which — and a pane downstream of two takes the older.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceFreshness {
+    /// The source cell's name.
+    pub source: String,
+    /// The version of the rows being served, as text: an opaque token, compared for equality
+    /// and nothing else. `None` when the source has never been read, which is the one case
+    /// with no value to show — its panes say why they are empty rather than showing a zero.
+    pub version: Option<String>,
+    /// When this process read the rows being served, in milliseconds since the Unix epoch
+    /// (below 2^53, so a page's `JSON.parse` keeps it exact). `None` when it has never read
+    /// them, or did not record when it did.
+    ///
+    /// The read that **first** returned them. A later read that returns the same rows does not
+    /// move it — such a read changes nothing a viewer sees and is not announced — so this is
+    /// how old the numbers on the page are, not how recently somebody checked them.
+    pub as_of_unix_ms: Option<u64>,
+    /// How often the source is read again, from the manifest's `refresh_secs`. `None` for a
+    /// source read once.
+    pub every_secs: Option<u64>,
+    /// Whether the last attempt to read it worked.
+    pub state: SourceState,
+    /// What the rows being served say about themselves — which table, which version, made
+    /// when — when the source carries that: a Lakeleto export's headers, or the footer of a
+    /// Parquet file Lakeleto wrote. Read in the same read as the rows, so it is always theirs.
+    ///
+    /// Absent for a source whose rows say nothing of themselves, and from what an embedded page
+    /// is sent: a table's name is the dashboard's author's to show on somebody else's page, not
+    /// this server's. A client must not require it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<SourceLabel>,
+}
+
+/// What a source's rows say about themselves, as a page is shown it. See
+/// [`SourceFreshness::label`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLabel {
+    /// The table, as its writer named it: `marts/revenue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// Its version, when it is versioned: a mart's `v20261130T040000Z`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Whether that version was withdrawn, and is read by its name all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub withdrawn: bool,
+    /// When the table was made, in milliseconds since the Unix epoch — not when it was read,
+    /// which is [`SourceFreshness::as_of_unix_ms`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made_unix_ms: Option<u64>,
+}
+
+impl From<&dagpane_connect::Label> for SourceLabel {
+    fn from(label: &dagpane_connect::Label) -> SourceLabel {
+        SourceLabel {
+            table: label.table.clone(),
+            version: label.version.clone(),
+            withdrawn: label.withdrawn,
+            made_unix_ms: label.made_unix_ms,
+        }
+    }
+}
+
+/// Whether the last attempt to read a source worked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SourceState {
+    /// It did, or nothing has tried since the rows being served were read.
+    Ok,
+    /// It did not, and has not since `since_unix_ms`. The rows being served are the last
+    /// good ones, kept: a failing read never takes a value away.
+    Failing {
+        /// When the first failure of this run of failures happened, in milliseconds since
+        /// the Unix epoch.
+        since_unix_ms: u64,
+        /// Why, as a code.
+        reason: FailureReason,
+    },
+}
+
+/// Why a source could not be read, **as a code and nothing else.**
+///
+/// A closed set on purpose. The full error names a URL, a host, a path, a query or a
+/// database's own words, and a read of a pulled source never passes through anything that
+/// redacts them — so a reason formatted from that error would put them on the wire, and for an
+/// embedded dashboard onto somebody else's page. A code has no field to put them in. The whole
+/// error goes where the operator reads it; only the code reaches a browser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    /// It could not be reached: refused, reset, timed out, not resolved, not there.
+    Unreachable,
+    /// It answered, and the answer could not be read as the rows it declares.
+    Unreadable,
+    /// It is configured in a way that cannot work, or that it may not be read from. Retrying
+    /// will not fix it.
+    Misconfigured,
+    /// It was read, and its rows were refused: a column the app reads is gone, or is another
+    /// type. Fixed by a redeploy, or by the source putting the column back.
+    Refused,
+    /// It was read, and its rows would not fit in the memory this host gives an app.
+    OverBudget,
+    /// Reading it failed inside this process, not at the source.
+    Internal,
+}
+
+impl FailureReason {
+    /// The code for a source's own error.
+    pub fn of(error: &dagpane_connect::SourceError) -> FailureReason {
+        match error {
+            dagpane_connect::SourceError::Unreachable { .. } => FailureReason::Unreachable,
+            dagpane_connect::SourceError::Unreadable { .. } => FailureReason::Unreadable,
+            dagpane_connect::SourceError::Misconfigured { .. } => FailureReason::Misconfigured,
+            dagpane_connect::SourceError::Refused { .. } => FailureReason::Refused,
+        }
+    }
 }
 
 /// One boundary cell crossing the cut, on the wire.
@@ -394,5 +568,105 @@ mod tests {
     #[test]
     fn an_unknown_message_type_is_rejected_rather_than_guessed() {
         assert!(serde_json::from_str::<ClientMessage>(r#"{"type":"nudge"}"#).is_err());
+    }
+
+    /// A status is its source, its version, its age and a code — and the code is all a
+    /// failure puts on the wire. The error it came from names a host, a path and a password;
+    /// none of them reaches the frame, because nothing in the frame could hold them.
+    #[test]
+    fn a_failing_source_is_a_code_on_the_wire_and_never_its_error() {
+        let error = dagpane_connect::SourceError::Unreachable {
+            source: "https://reports.internal.example/export.csv?token=hunter2".to_string(),
+            reason: "connection refused by 10.0.0.7:443 for user admin:hunter2".to_string(),
+        };
+        let status = ServerMessage::SourceStatus(SourceFreshness {
+            source: "orders".to_string(),
+            version: Some("00000000000000aa".to_string()),
+            as_of_unix_ms: Some(1_763_400_000_000),
+            every_secs: Some(300),
+            state: SourceState::Failing {
+                since_unix_ms: 1_763_400_300_000,
+                reason: FailureReason::of(&error),
+            },
+            label: None,
+        });
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"source_status","source":"orders","version":"00000000000000aa","as_of_unix_ms":1763400000000,"every_secs":300,"state":{"kind":"failing","since_unix_ms":1763400300000,"reason":"unreachable"}}"#
+        );
+        for leak in ["reports.internal", "hunter2", "10.0.0.7", "admin"] {
+            assert!(!json.contains(leak), "{leak} reached the wire: {json}");
+        }
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(&json).unwrap(),
+            status
+        );
+
+        // Never read: no version and no age, said as nulls rather than left out.
+        let never = serde_json::to_string(&SourceFreshness {
+            source: "orders".to_string(),
+            version: None,
+            as_of_unix_ms: None,
+            every_secs: Some(300),
+            state: SourceState::Ok,
+            label: None,
+        })
+        .unwrap();
+        assert_eq!(
+            never,
+            r#"{"source":"orders","version":null,"as_of_unix_ms":null,"every_secs":300,"state":{"kind":"ok"}}"#
+        );
+    }
+
+    /// A label is left out when there is none — so a source whose rows say nothing of
+    /// themselves sends the bytes it always sent — and a page that predates labels reads a
+    /// frame with one as it read every frame before.
+    #[test]
+    fn a_label_rides_beside_the_freshness_and_is_left_out_when_there_is_none() {
+        let label = dagpane_connect::Label {
+            table: Some("marts/revenue".to_string()),
+            version: Some("v20261130T040000Z".to_string()),
+            withdrawn: true,
+            made_unix_ms: Some(1_764_475_200_000),
+        };
+        let labelled = SourceFreshness {
+            source: "revenue".to_string(),
+            version: Some("00000000000000aa".to_string()),
+            as_of_unix_ms: Some(1_764_475_260_000),
+            every_secs: Some(300),
+            state: SourceState::Ok,
+            label: Some(SourceLabel::from(&label)),
+        };
+        let json = serde_json::to_string(&labelled).unwrap();
+        assert!(
+            json.ends_with(
+                r#""label":{"table":"marts/revenue","version":"v20261130T040000Z","withdrawn":true,"made_unix_ms":1764475200000}}"#
+            ),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<SourceFreshness>(&json).unwrap(),
+            labelled
+        );
+
+        // What is unknown is left out of the label too, and `withdrawn` only when it is so.
+        let table_only = SourceLabel::from(&dagpane_connect::Label {
+            table: Some("orders".to_string()),
+            ..dagpane_connect::Label::default()
+        });
+        assert_eq!(
+            serde_json::to_string(&table_only).unwrap(),
+            r#"{"table":"orders"}"#
+        );
+
+        // A frame from before labels, read by this build: no label, not an error.
+        let older = r#"{"source":"orders","version":null,"as_of_unix_ms":null,"every_secs":300,"state":{"kind":"ok"}}"#;
+        assert_eq!(
+            serde_json::from_str::<SourceFreshness>(older)
+                .unwrap()
+                .label,
+            None
+        );
     }
 }

@@ -19,7 +19,10 @@
 #![deny(missing_debug_implementations)]
 #![deny(missing_docs)]
 
+pub mod declared;
+pub mod embed;
 pub mod manifest;
+pub mod order;
 pub mod refresh;
 pub mod resume;
 pub mod sql;
@@ -39,7 +42,8 @@ pub use dagpane_connect::csv;
 /// The source vocabulary, re-exported so a caller of this crate needs one dependency and not
 /// two. `dagpane-connect` is where these are defined and where a new source is added.
 pub use dagpane_connect::{
-    file::FileFormat, BytesSource, SchemaSource, Source, SourceError, Version,
+    file::FileFormat, Appended, BytesSource, Label, Loaded, PushRefused, PushWindow, SchemaSource,
+    Source, SourceError, Version,
 };
 
 pub use manifest::{
@@ -51,7 +55,8 @@ pub use session::AppSession;
 pub use view::{render, CustomData, Pane, PaneKind, View};
 pub use widget::{Widget, WidgetKind};
 pub use wire::{
-    BoundaryValue, ClientHalf, ClientMessage, ColumnSpec, PaneUpdate, PassStats, ServerMessage,
+    BoundaryValue, ClientHalf, ClientMessage, ColumnSpec, FailureReason, PaneUpdate, PassStats,
+    ServerMessage, SourceFreshness, SourceLabel, SourceState,
 };
 
 use std::sync::Arc;
@@ -114,6 +119,10 @@ pub struct App {
     /// particular come from frames this process already holds, so deriving them per viewer
     /// would be paying repeatedly for an answer that cannot change.
     pub client_half: Option<ClientHalf>,
+    /// What each cell reads, and which reads an equality filter on a parameter restricts — what
+    /// [`embed::check`] needs to say whether a locked input protects every pane. Recorded once,
+    /// when the app compiled; empty for an app built by hand, which the check refuses.
+    pub flow: Arc<embed::Flow>,
 }
 
 /// One `[[source]]` cell and the thing that fills it.
@@ -126,9 +135,36 @@ pub struct BoundSource {
     /// The version that was current when the app was compiled. What a refresh compares
     /// against on its first tick.
     pub loaded_version: dagpane_connect::Version,
+    /// What the rows this app holds said about themselves, in the read that brought them —
+    /// which table, which version, made when. `None` for a source whose rows say nothing of
+    /// themselves, and for one compiled without rows.
+    pub loaded_label: Option<dagpane_connect::Label>,
     /// How often a scheduled refresh should re-read it, from the manifest. Nothing in this
     /// crate owns a clock, so nothing in this crate acts on it — `dagpane-serve` does.
     pub refresh_secs: Option<u64>,
+    /// Its `[[source.column]]` declaration, which every read of it is held to. `None` for a
+    /// source that declares nothing.
+    pub declared: Option<declared::Declared>,
+    /// The columns the rows this app holds had beyond the declaration, and dropped. Empty for a
+    /// source that declares nothing.
+    pub undeclared: Vec<String>,
+    /// Its `order_by`: the columns every read of it is sorted by before anything weighs it —
+    /// see [`order`]. Empty for a source read in the order its rows arrive.
+    pub order_by: Vec<String>,
+    /// Why the app holds **no rows** for this source: its first read failed, and it was
+    /// compiled without them, to be read on its schedule. `None` for a source whose rows the
+    /// app holds, which is every source but one compiled this way.
+    ///
+    /// Only a source that declares its columns and has a `refresh_secs` is compiled like this.
+    /// The declaration is what the app is checked against in place of rows that never came,
+    /// and the schedule is what will read it again; without both, a first read that fails
+    /// fails the compile, as it always has. Its cell holds null until then, so nothing below
+    /// it shows a value — and its panes say why, rather than showing a zero.
+    pub unread: Option<SourceError>,
+    /// The window a `push` source is — what whoever ingests appends batches to. `None` for a
+    /// source that is read rather than written to. Shared by every app over new rows of this
+    /// one, so a batch appended through any of them lands in the same window.
+    pub push: Option<Arc<dagpane_connect::PushWindow>>,
 }
 
 impl App {
@@ -136,6 +172,15 @@ impl App {
     /// a source loaded from a CSV is set by the host, not by a user.
     pub fn widget(&self, cell: &str) -> Option<&Widget> {
         self.widgets.iter().find(|w| w.cell == cell)
+    }
+
+    /// The window `source` is, when it is a `push` source: what an ingest path appends batches
+    /// to. The schedule that keeps the app current reads it like any other source.
+    pub fn push(&self, source: &str) -> Option<&Arc<dagpane_connect::PushWindow>> {
+        self.sources
+            .iter()
+            .find(|b| b.cell == source)
+            .and_then(|b| b.push.as_ref())
     }
 
     /// Panes showing a given cell. More than one is legal — the same number as a metric and
@@ -194,6 +239,42 @@ impl App {
                         .get(&bound.cell)
                         .copied()
                         .unwrap_or(bound.loaded_version),
+                    // And what they said about themselves, beside it.
+                    loaded_label: reading
+                        .sources
+                        .iter()
+                        .find_map(|(cell, outcome)| match outcome {
+                            refresh::SourceRefresh::Reloaded { label, .. }
+                                if *cell == bound.cell =>
+                            {
+                                Some(label.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| bound.loaded_label.clone()),
+                    // And what those rows dropped, if they are new.
+                    undeclared: reading
+                        .sources
+                        .iter()
+                        .find_map(|(cell, outcome)| match outcome {
+                            refresh::SourceRefresh::Reloaded { undeclared, .. }
+                                if *cell == bound.cell =>
+                            {
+                                Some(undeclared.clone())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| bound.undeclared.clone()),
+                    // Rows read for a source that had none mean it has them now.
+                    unread: if reading
+                        .sources
+                        .iter()
+                        .any(|(cell, outcome)| *cell == bound.cell && outcome.reloaded())
+                    {
+                        None
+                    } else {
+                        bound.unread.clone()
+                    },
                     ..bound.clone()
                 })
                 .collect(),
@@ -202,6 +283,8 @@ impl App {
             // The page's boot block describes the sources' columns, which a refresh is not
             // allowed to change — see `refresh::read` — so it is the same block.
             client_half: self.client_half.clone(),
+            // New rows, the same edges.
+            flow: Arc::clone(&self.flow),
         }))
     }
 }

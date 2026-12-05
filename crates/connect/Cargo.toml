@@ -1,7 +1,7 @@
 # Explicit fields, no `workspace = true` inheritance — same reason as the other crates.
 [package]
 name = "dagpane-connect"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
@@ -24,15 +24,52 @@ default = []
 http = ["dep:ureq"]
 # Read-only Postgres. `postgres` (the synchronous rust-postgres client) for the same reason.
 sql = ["dep:postgres"]
+# Parquet files and Parquet bodies, Snappy and zstd only (decision D2 in the repository's
+# docs/data-to-decision-D2-dagpane-parquet.md). Not a network client, so it is not under the
+# rule above — but still off here and turned on by the binaries that ship it, so a library
+# user who wants CSV alone does not compile arrow and two codecs.
+parquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:bytes", "dep:serde_json"]
+# An S3-compatible bucket prefix: `newest`, `all` or one `key`, versioned by its listing. A
+# network client, so off like `http`, which it builds on. Parquet objects need `parquet` too.
+bucket = ["http", "dep:hmac", "dep:sha2", "dep:quick-xml"]
 
 [dependencies]
-dagpane-core = { path = "../core", version = "0.2.0" }
+dagpane-core = { path = "../core", version = "0.3.0" }
 
 # rustls, no native-tls: one TLS story, no system OpenSSL to find at build time or at run
 # time in a `scratch` image. `json` is off — a source hands back rows, and parsing them is
 # this crate's own job.
-ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+# `~3.4`, not `3`: `network.rs` implements ureq's resolver through its `unversioned` API, which
+# ureq does not hold to semver, so a minor release may change it. A downstream lock may take a
+# patch release and nothing newer until this crate has been built against it.
+ureq = { version = "~3.4", default-features = false, features = ["rustls"], optional = true }
 postgres = { version = "0.19", optional = true }
+
+# The arrow line dagpane-frame-arrow is on (58), so one Parquet/Arrow version in the tree.
+# `arrow` for the record-batch reader; `snap` and `zstd` because those are the codecs the
+# suite writes — Lakeleto Snappy, shapeshift Snappy or zstd — and any other codec is refused
+# by name before a page is read. No `async`, no object-store client: a file or a body.
+parquet = { version = "58", default-features = false, features = ["arrow", "snap", "zstd"], optional = true }
+arrow-array = { version = "58", optional = true }
+arrow-schema = { version = "58", optional = true }
+bytes = { version = "1", optional = true }
+# Only to read Lakeleto's `lakeleto.provenance` footer entry, which is a JSON object.
+serde_json = { version = "1", optional = true }
+# A bucket prefix (USER-JOURNEY B5) is S3's API over the same blocking client as `http`: requests
+# signed here with SigV4 (HMAC-SHA256, nothing more), and a listing parsed as XML. No SDK and no
+# async runtime: three request shapes — list, HEAD, ranged GET — do not need one.
+hmac = { version = "0.13", optional = true }
+sha2 = { version = "0.11", optional = true }
+quick-xml = { version = "0.39", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Tests write their own Parquet fixtures, including the codecs and encodings the reader must
+# refuse (gzip, DELTA_BYTE_ARRAY) — so the writer side here has more than the reader ships.
+# `flate2-rust_backened` (sic, the crate's spelling) is gzip's pure-Rust backend, for the gzip
+# fixture only.
+parquet = { version = "58", default-features = false, features = ["arrow", "snap", "zstd", "flate2", "flate2-rust_backened"] }
+arrow-array = "58"
+arrow-schema = "58"
+# The Arrow backend, to measure what a load actually holds.
+dagpane-frame-arrow = { path = "../frame-arrow", version = "0.3.0" }

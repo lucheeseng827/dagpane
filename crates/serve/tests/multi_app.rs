@@ -511,3 +511,68 @@ async fn under_localhost_the_origin_must_name_the_port_too() {
         403
     );
 }
+
+#[tokio::test]
+async fn a_metered_host_counts_who_viewed_each_app_in_a_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = write_csv(dir.path());
+    let source = Arc::new(MemAppSource::new());
+    source.publish(
+        "acme.test",
+        &AppId::parse("acme").unwrap(),
+        manifest("Acme", &csv),
+        dir.path(),
+    );
+    let host = Arc::new(Host::new(
+        source,
+        Budget::new(64 << 20, Duration::from_secs(3600)),
+    ));
+    let usage = Arc::new(dagpane_serve::Usage::new());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let metered = Arc::clone(&usage);
+    tokio::spawn(async move {
+        let _ = dagpane_serve::serve_host_metered(host, listener, None, metered).await;
+    });
+
+    // Two connections with no front door: nobody in particular, so each is a viewer. A refused
+    // name is viewing nothing.
+    let mut first = connect(addr, "acme.test", None).await.unwrap();
+    let mut second = connect(addr, "acme.test", None).await.unwrap();
+    next_json(&mut first).await;
+    next_json(&mut second).await;
+    assert_eq!(upgrade_status(addr, "nobody.test", None).await, 404);
+    // Taken as if a minute had passed: the minute both opened in, ended. Both are in it,
+    // whichever minute of the wall clock each opened in, as long as one began after it.
+    let base = std::time::SystemTime::now();
+    let reports = usage.take_at(base + Duration::from_secs(60));
+    let seen: u64 = reports
+        .iter()
+        .flat_map(|r| &r.apps)
+        .map(|v| {
+            assert_eq!(v.app, "acme.test");
+            v.viewers
+        })
+        .sum();
+    assert!(seen >= 2, "{reports:?}");
+
+    // One leaves: a later minute counts only who is still there.
+    drop(second);
+    let mut left = false;
+    for later in 2..200u64 {
+        let reports = usage.take_at(base + Duration::from_secs(60 * later));
+        if reports.iter().any(|r| {
+            r.apps
+                == [dagpane_serve::Viewed {
+                    app: "acme.test".to_string(),
+                    viewers: 1,
+                }]
+        }) {
+            left = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(left, "the closed connection is still counted");
+    drop(first);
+}

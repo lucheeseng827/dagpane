@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use crate::reads::Provenance;
 use dagpane_connect::file::FileFormat;
-use dagpane_connect::{FileSource, Source};
+use dagpane_connect::{FileSource, PushWindow, Source, SourceError, Version};
 use dagpane_core::expr::{Expr, Scope, Ty};
 use dagpane_core::frame::Frame;
 use dagpane_core::graph::Inputs;
@@ -32,6 +32,7 @@ use dagpane_core::transform::{self, Agg, AggSpec, Comparison, Filter, GroupBy, H
 use dagpane_core::{CellError, ColumnType, Compute, Cut, Graph, Placement, Value};
 use serde::{Deserialize, Serialize};
 
+use crate::declared::Declared;
 use crate::view::{Pane, PaneKind};
 use crate::widget::{Widget, WidgetKind};
 use crate::{App, BoundSource};
@@ -105,7 +106,8 @@ pub struct SourceSpec {
     /// behave the same whichever directory it is started from.
     #[serde(default)]
     pub csv: Option<PathBuf>,
-    /// `file = { path = "…", format = "csv" }`. `format` defaults to the extension's.
+    /// `file = { path = "…", format = "csv" }` or `format = "parquet"`. `format` defaults to
+    /// the extension's.
     #[serde(default)]
     pub file: Option<FileSpec>,
     /// `http = { url = "https://…" }`. Needs the `http` feature at build time; a manifest
@@ -116,6 +118,15 @@ pub struct SourceSpec {
     /// feature, same as above.
     #[serde(default)]
     pub sql: Option<SqlSpec>,
+    /// `bucket = { uri = "s3://lake/marts/orders/", match = "*.parquet", ready = "_SUCCESS" }`:
+    /// the objects under a prefix of an S3-compatible store. Needs the `bucket` feature.
+    #[serde(default)]
+    pub bucket: Option<BucketSpec>,
+    /// `push = { window = "24h", max_rows = 100000, coalesce = "5s" }`: rows an application
+    /// sends in batches, held in a bounded window — see [`dagpane_connect::push`]. Declares its
+    /// columns, since there is no file to read them from.
+    #[serde(default)]
+    pub push: Option<PushSpec>,
     /// How often a scheduled refresh should re-read this source, in seconds.
     ///
     /// Acted on by `dagpane-serve`, which owns the process's clock: while anybody is viewing the
@@ -125,6 +136,33 @@ pub struct SourceSpec {
     /// running a command by hand means.
     #[serde(default)]
     pub refresh_secs: Option<u64>,
+    /// `[[source.column]]` entries: the columns this source's rows must have, by name and type.
+    ///
+    /// With any, they are the source's schema — see [`crate::declared`]. The app is compiled
+    /// against the declared columns, in the declared order; a read missing one, or holding one
+    /// as another type, is refused by name — `dagpane check` fails, and a refresh keeps the
+    /// rows the app had — and a column the read has that is not declared is dropped and
+    /// reported. With none, the source is read as it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column: Vec<DeclaredColumn>,
+    /// `order_by = ["order_id"]`: sort every read of this source by these columns, ascending
+    /// and stably, before anything weighs its rows — so the same rows exported in another
+    /// order are the same data to the app, and nothing reruns. See [`crate::order`]. Opt-in,
+    /// since it is a sort per read; a pushed source keeps the order its batches arrive in and
+    /// cannot name one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order_by: Vec<String>,
+}
+
+/// `[[source.column]]`: one declared column.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredColumn {
+    /// The column's name, as the source's rows name it.
+    pub name: String,
+    /// `int`, `float`, `text` or `bool`.
+    #[serde(rename = "type")]
+    pub ty: ColumnType,
 }
 
 /// `file = { path = "…", format = "csv" }`.
@@ -133,21 +171,234 @@ pub struct SourceSpec {
 pub struct FileSpec {
     /// Relative to the manifest's own directory.
     pub path: PathBuf,
-    /// Which reader. Omitted means the path's extension decides, and an extension this build
-    /// does not read is an error rather than a guess.
+    /// Which reader: `csv` or `parquet`. Omitted means the path's extension decides, and an
+    /// extension this build does not read is an error rather than a guess.
     #[serde(default)]
     pub format: Option<String>,
+    /// The most rows a Parquet file may hold, checked before a row is read. Omitted means
+    /// `dagpane_connect::DEFAULT_MAX_ROWS`. A CSV is not bounded by it, so naming it for one is
+    /// an error.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// The most bytes a Parquet file may take: what is read of it — the whole file, or with
+    /// `columns` its footer and those columns' chunks — and what reading it holds. Omitted
+    /// means `dagpane_connect::DEFAULT_MAX_BYTES`. As `max_rows`, Parquet only.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    /// The columns of a Parquet file to read, by the names the file gives them, in the order
+    /// the source's table should hold them. Omitted means every column. The others are never
+    /// read off disk, never decoded, never counted against `max_bytes`, and never a reason to
+    /// refuse the file. Parquet only: a CSV is parsed whole.
+    #[serde(default)]
+    pub columns: Option<Vec<String>>,
 }
 
-/// `http = { url = "https://…" }`.
+/// `http = { url = "https://…", bearer_env = "DATA_TOKEN" }`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpSpec {
     /// The URL. `http` or `https`; a local path is a `file` source.
     pub url: String,
+    /// What the body is: `csv` (the default) or `parquet`. Named, never guessed from the URL —
+    /// one export endpoint answers both at one path.
+    #[serde(default)]
+    pub format: Option<String>,
     /// Seconds to wait for the whole exchange. Omitted means the source's own default.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// The **name** of an environment variable holding a bearer token, sent as
+    /// `Authorization: Bearer …` with every request. The token itself never goes in the
+    /// manifest or the URL; it is read from the variable at each request, so a rotated token is
+    /// picked up by the next refresh. Refused over plain `http://` to anything but this machine.
+    #[serde(default)]
+    pub bearer_env: Option<String>,
+    /// The most rows a Parquet body may hold. Parquet only, like a file's.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// The most bytes of body accepted — and for Parquet, the most reading it may hold.
+    /// Omitted means `dagpane_connect::DEFAULT_MAX_BYTES`.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    /// The columns of a Parquet body to read, as a file's. The body is still fetched whole.
+    #[serde(default)]
+    pub columns: Option<Vec<String>>,
+}
+
+/// `push = { window = "24h", max_rows = 100000, coalesce = "5s" }`: a pushed source's bounds.
+///
+/// `window` and `max_rows` are both required. A live source with no bound is a page that gets
+/// slower every hour until somebody files a ticket, so neither has a default to forget.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushSpec {
+    /// How long a batch stays, by when it arrived: `"90s"`, `"15m"`, `"24h"`, `"7d"` — and
+    /// never longer than seven days: a window is what a live page shows, not a history.
+    pub window: String,
+    /// The most rows the window holds. A batch that would go over is refused, naming the
+    /// source.
+    pub max_rows: usize,
+    /// How often viewers are brought up to date with what has landed, while anybody is
+    /// viewing: `"5s"` when not given. Batches that land while nobody is viewing wait, and the
+    /// first viewer back opens on them.
+    #[serde(default)]
+    pub coalesce: Option<String>,
+}
+
+/// A span written as a whole number and a unit: `s`, `m`, `h` or `d`.
+fn span(text: &str) -> Result<std::time::Duration, String> {
+    let text = text.trim();
+    let not_a_span = || {
+        format!(
+            "{text:?} is not a span: a whole number above zero and one of s, m, h or d, like \"24h\""
+        )
+    };
+    // By suffix, never by byte offset: an author's `"24時"` ends in a character three bytes
+    // long, and is refused here rather than split inside it.
+    let (number, seconds) = [("s", 1u64), ("m", 60), ("h", 60 * 60), ("d", 24 * 60 * 60)]
+        .into_iter()
+        .find_map(|(unit, seconds)| text.strip_suffix(unit).map(|n| (n, seconds)))
+        .ok_or_else(not_a_span)?;
+    match number.parse::<u64>() {
+        Ok(n) if n > 0 => n
+            .checked_mul(seconds)
+            .map(std::time::Duration::from_secs)
+            .ok_or_else(|| format!("{text:?} is longer than a span can be")),
+        _ => Err(not_a_span()),
+    }
+}
+
+/// The longest `coalesce` a pushed source may have. A source brought up to date less often than
+/// daily is not live, and the bound keeps every schedule's next deadline one the clock can name.
+const LONGEST_COALESCE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The longest `window` a pushed source may have. A window is what a live page shows; keeping
+/// events longer is keeping their history, and history belongs in a table a lake keeps — land
+/// the events with a writer such as shapeshift and read the table — not in a page's memory.
+const LONGEST_WINDOW: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The window a `push` source is, from its spec: declared columns, and both bounds.
+fn push_window(
+    spec: &SourceSpec,
+    push: &PushSpec,
+    declaration: Option<&Declared>,
+) -> Result<(Arc<PushWindow>, u64), ManifestError> {
+    let refused = |reason: String| ManifestError::Source {
+        name: spec.name.clone(),
+        reason,
+    };
+    exactly_one(
+        &format!("source {}", spec.name),
+        &[
+            ("csv", spec.csv.is_some()),
+            ("file", spec.file.is_some()),
+            ("http", spec.http.is_some()),
+            ("sql", spec.sql.is_some()),
+            ("bucket", spec.bucket.is_some()),
+            ("push", true),
+        ],
+        "csv, file, http, sql, bucket, push",
+    )?;
+    let Some(declared) = declaration else {
+        return Err(refused(
+            "a pushed source declares its columns with `[[source.column]]`: there is no file to \
+             read them from, and every batch is held to them"
+                .to_string(),
+        ));
+    };
+    if spec.refresh_secs.is_some() {
+        return Err(refused(
+            "a pushed source is brought up to date every `coalesce`; `refresh_secs` does not \
+             apply to it"
+                .to_string(),
+        ));
+    }
+    if push.max_rows == 0 {
+        return Err(refused(
+            "`max_rows` is 0, so no batch could ever land".to_string(),
+        ));
+    }
+    let window = span(&push.window).map_err(|e| refused(format!("`window`: {e}")))?;
+    if window > LONGEST_WINDOW {
+        return Err(refused(format!(
+            "`window` is {:?}, and a pushed source holds at most seven days (\"7d\"): a window is \
+             what a live page shows, and a longer history belongs in a table, landed by a writer \
+             and read as a file source",
+            push.window
+        )));
+    }
+    let coalesce = match &push.coalesce {
+        Some(text) => span(text).map_err(|e| refused(format!("`coalesce`: {e}")))?,
+        None => std::time::Duration::from_secs(5),
+    };
+    if coalesce > LONGEST_COALESCE {
+        return Err(refused(format!(
+            "`coalesce` is {:?}, and a pushed source is brought up to date at least daily; one \
+             read less often than that is a pulled source with a `refresh_secs`",
+            push.coalesce.as_deref().unwrap_or_default()
+        )));
+    }
+    Ok((
+        Arc::new(PushWindow::new(
+            spec.name.clone(),
+            declared.columns().to_vec(),
+            push.max_rows,
+            window,
+        )),
+        coalesce.as_secs().max(1),
+    ))
+}
+
+/// `bucket = { uri = "s3://…/prefix/", select = "newest", match = "*.parquet" }`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BucketSpec {
+    /// `s3://bucket/prefix/` — or, with `select = "key"`, `s3://bucket/the/one/key`.
+    pub uri: String,
+    /// `newest` (the default): the newest object matching `match`. `all`: every one, in key
+    /// order, of one shape. `key`: the one object the URI names.
+    #[serde(default)]
+    pub select: Option<String>,
+    /// Which objects, by the last part of their key: `*.parquet`, `part-?????.csv`. Omitted,
+    /// every object whose name does not start with `_` or `.`.
+    #[serde(default, rename = "match")]
+    pub pattern: Option<String>,
+    /// A marker under the prefix — `_SUCCESS` — that must be present and no older than what is
+    /// read, or the listing is not yet a version: a poll mid-publish waits for the next one.
+    #[serde(default)]
+    pub ready: Option<String>,
+    /// `csv` or `parquet`. Omitted, each object's extension decides.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// The store's region, for signing. `us-east-1` by default.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// A store other than AWS's — MinIO, R2 — as an origin: `https://host:port`.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Seconds one request may take. Omitted means the source's own default.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// The **name** of the environment variable holding the access key ID. Named with
+    /// `secret_key_env`, or neither: with neither, requests go unsigned, for a public bucket.
+    #[serde(default)]
+    pub access_key_env: Option<String>,
+    /// The **name** of the environment variable holding the secret access key.
+    #[serde(default)]
+    pub secret_key_env: Option<String>,
+    /// The **name** of the environment variable holding a session token, for temporary
+    /// credentials.
+    #[serde(default)]
+    pub session_token_env: Option<String>,
+    /// The most rows the objects read may hold, as for a Parquet file.
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    /// The most bytes read of the objects selected, and held once they are.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    /// The columns of a Parquet object to read, as for a file: each object's footer and those
+    /// columns' chunks are what is fetched.
+    #[serde(default)]
+    pub columns: Option<Vec<String>>,
 }
 
 /// `sql = { dsn = "…", query = "select …" }`.
@@ -652,7 +903,8 @@ pub struct BarSpec {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LineSpec {
-    /// The column holding each point's x. Must be numeric at run time.
+    /// The column holding each point's x. Numeric, or text holding ISO-8601 dates or
+    /// timestamps (`2026-11-09`, `2026-11`, `2026-11-09T12:00:00Z`), which are spaced by time.
     pub x_column: String,
     /// The column holding each point's y. Must be numeric at run time.
     pub y_column: String,
@@ -1112,6 +1364,32 @@ pub fn parse(text: &str) -> Result<Manifest, ManifestError> {
     toml::from_str(text).map_err(|e| ManifestError::Parse(e.to_string()))
 }
 
+/// What `dagpane check` warns about in a manifest that compiles: a setting that works, and can be
+/// wrong in the direction nobody sees.
+///
+/// One today: a `sql` source on a schedule with no `watch`. Its version is the query's row count
+/// alone, so an `UPDATE` that changes values and not the count is never read, and the page goes on
+/// showing the old numbers as if they were current — the stale direction a version may not be
+/// wrong in (see `dagpane_connect::Version`). One sentence per source, naming it.
+pub fn cautions(manifest: &Manifest) -> Vec<String> {
+    manifest
+        .source
+        .iter()
+        .filter(|spec| {
+            spec.refresh_secs.is_some() && spec.sql.as_ref().is_some_and(|sql| sql.watch.is_none())
+        })
+        .map(|spec| {
+            format!(
+                "source `{}` is re-read on its schedule only when its row count moves: an UPDATE \
+                 that changes values and not the count is never seen, and the page goes on \
+                 showing the old numbers. Name a column every change moves in its `sql`, as \
+                 `watch = \"updated_at\"`.",
+                spec.name
+            )
+        })
+        .collect()
+}
+
 /// Read and compile a manifest from disk. Paths inside it resolve against its own directory.
 ///
 /// # Errors
@@ -1189,9 +1467,20 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
 
     let mut bound: Vec<BoundSource> = Vec::with_capacity(manifest.source.len());
     for spec in &manifest.source {
-        let source = match sources {
-            Sources::Directory(base_dir) => compile_source(spec, base_dir)?,
-            Sources::Bound { sources, .. } => {
+        // Checked before anything is read: a declaration that names a column twice is the
+        // manifest's mistake, whatever the data holds.
+        let declaration = declaration(spec)?;
+        order_by_holds(spec, declaration.as_ref())?;
+        // A pushed source is the same window wherever the app is compiled: it is written to,
+        // not read from anywhere a host could supply.
+        let pushed = match &spec.push {
+            Some(push) => Some(push_window(spec, push, declaration.as_ref())?),
+            None => None,
+        };
+        let source = match (&pushed, sources) {
+            (Some((window, _)), _) => Arc::clone(window) as Arc<dyn Source>,
+            (None, Sources::Directory(base_dir)) => compile_source(spec, base_dir)?,
+            (None, Sources::Bound { sources, .. }) => {
                 Arc::clone(sources.get(&spec.name).ok_or_else(|| {
                     ManifestError::Source {
                         name: spec.name.clone(),
@@ -1204,17 +1493,80 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
         };
         // The reader fills the backend's arrays directly. Nothing here builds a
         // representation for it to convert, which is the whole point of the builder seam.
-        let frame = source
-            .load(source_builder())
-            .map_err(|e| ManifestError::Source {
+        // The version is asked BEFORE the rows. A source that moves between the two then has a
+        // version older than its rows, and the first refresh reads it once more than it needed
+        // to; asked after, it could have one newer than its rows, and every refresh would find
+        // nothing changed and leave them stale until the source next moved. A version that
+        // cannot be read is reported only once the load has had its say, so a source that is
+        // not there is still the load's to describe.
+        let version = source.version();
+        // Labelled in the same read: what the rows say about themselves is theirs, never the
+        // answer to a second request that might have found other rows.
+        let (frame, label) = match source.load_labelled(source_builder()) {
+            Ok(loaded) => (loaded.frame, loaded.label),
+            // A first read that failed, of a source that can do without it: compiled with no
+            // rows, against its declaration, for its schedule to read. See
+            // `BoundSource::unread` for which sources, and why only those.
+            Err(error) => match &declaration {
+                Some(declaring)
+                    if spec.refresh_secs.is_some()
+                        && !matches!(error, SourceError::Misconfigured { .. }) =>
+                {
+                    produces.insert(
+                        spec.name.clone(),
+                        Produces::Frame(declaring.columns().to_vec()),
+                    );
+                    builder.source(&spec.name, Value::Null);
+                    declared.insert(spec.name.clone());
+                    bound.push(BoundSource {
+                        cell: spec.name.clone(),
+                        source,
+                        // Equal to no version a source reports, so its first scheduled check
+                        // always reads it.
+                        loaded_version: Version::unknowable(),
+                        loaded_label: None,
+                        refresh_secs: spec.refresh_secs,
+                        declared: declaration,
+                        undeclared: Vec::new(),
+                        order_by: spec.order_by.clone(),
+                        unread: Some(error),
+                        push: None,
+                    });
+                    continue;
+                }
+                _ => {
+                    return Err(ManifestError::Source {
+                        name: spec.name.clone(),
+                        reason: error.to_string(),
+                    })
+                }
+            },
+        };
+        // Held to its declaration before anything is checked against it, so the cells below
+        // are checked against the columns the source declares — the ones every later read
+        // will be held to as well.
+        let (frame, undeclared) = match &declaration {
+            None => (frame, Vec::new()),
+            Some(declaration) => {
+                let conformed =
+                    declaration
+                        .conform(frame)
+                        .map_err(|reason| ManifestError::Source {
+                            name: spec.name.clone(),
+                            reason: format!("what it read is not what it declares: {reason}"),
+                        })?;
+                (conformed.frame, conformed.undeclared)
+            }
+        };
+        // Sorted after the declaration, so the key is one of the columns every later read is
+        // held to, and before anything weighs the rows.
+        let frame = crate::order::sorted(frame, &spec.order_by).map_err(|reason| {
+            ManifestError::Source {
                 name: spec.name.clone(),
-                reason: e.to_string(),
-            })?;
-        // Taken AFTER the load, deliberately. A version read first and a load read second
-        // would record the version of a file that was rewritten between the two, and every
-        // later refresh would compare against it and decide nothing had changed. Reading it
-        // second can only over-report a change, which costs one reload.
-        let version = source.version().map_err(|e| ManifestError::Source {
+                reason,
+            }
+        })?;
+        let version = version.map_err(|e| ManifestError::Source {
             name: spec.name.clone(),
             reason: e.to_string(),
         })?;
@@ -1225,7 +1577,17 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
             cell: spec.name.clone(),
             source,
             loaded_version: version,
-            refresh_secs: spec.refresh_secs,
+            loaded_label: label,
+            // A pushed source is checked every `coalesce`, while anybody is viewing.
+            refresh_secs: pushed
+                .as_ref()
+                .map(|(_, every)| *every)
+                .or(spec.refresh_secs),
+            declared: declaration,
+            undeclared,
+            order_by: spec.order_by.clone(),
+            unread: None,
+            push: pushed.map(|(window, _)| window),
         });
     }
 
@@ -1242,8 +1604,10 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
         widgets.push(widget);
     }
 
+    let mut flow = crate::embed::Flow::compiled();
     for cell in &manifest.cell {
         let (from, steps) = plan(cell, &produces)?;
+        flow.record(&cell.name, &from, &steps);
         let (pipeline, inputs, output) =
             compile_cell(&cell.name, &from, &steps, &declared, &produces)?;
         builder.cell_with(&cell.name, inputs, std::sync::Arc::new(pipeline));
@@ -1289,6 +1653,25 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
         }
         panes.push(pane);
     }
+    // Which sources each pane reads, from the graph's own edges: every cell a source's rows
+    // reach is in that source's closure. Data sources only — a control is a source of the
+    // graph too, but its value has no age to label.
+    for spec in &manifest.source {
+        let Some(id) = graph.id(&spec.name) else {
+            continue;
+        };
+        let reached: BTreeSet<&str> = graph
+            .closure(&[id])
+            .into_iter()
+            .map(|cell| graph.name(cell))
+            .collect();
+        for pane in panes
+            .iter_mut()
+            .filter(|p| reached.contains(p.cell.as_str()))
+        {
+            pane.sources.push(spec.name.clone());
+        }
+    }
 
     // Once, here — never per session. See `App::split`.
     let split = cut.is_split().then(|| Arc::new(graph.split(&cut)));
@@ -1318,6 +1701,7 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
         split,
         client_half,
         cut,
+        flow: Arc::new(flow),
     })
 }
 
@@ -1456,6 +1840,19 @@ pub struct Renderer {
     pub source: String,
 }
 
+/// A `[[source]]`'s `[[source.column]]` entries, if it has any.
+fn declaration(spec: &SourceSpec) -> Result<Option<Declared>, ManifestError> {
+    if spec.column.is_empty() {
+        return Ok(None);
+    }
+    Declared::new(spec.column.iter().map(|c| (c.name.clone(), c.ty)).collect())
+        .map(Some)
+        .map_err(|reason| ManifestError::Source {
+            name: spec.name.clone(),
+            reason,
+        })
+}
+
 /// One `[[source]]` entry into the thing that reads it.
 ///
 /// Exactly one of `csv`, `file`, `http` and `sql`, checked by the same [`exactly_one`] that
@@ -1470,8 +1867,9 @@ fn compile_source(spec: &SourceSpec, base_dir: &Path) -> Result<Arc<dyn Source>,
             ("file", spec.file.is_some()),
             ("http", spec.http.is_some()),
             ("sql", spec.sql.is_some()),
+            ("bucket", spec.bucket.is_some()),
         ],
-        "csv, file, http, sql",
+        "csv, file, http, sql, bucket",
     )?;
 
     let misconfigured = |reason: String| ManifestError::Source {
@@ -1480,23 +1878,65 @@ fn compile_source(spec: &SourceSpec, base_dir: &Path) -> Result<Arc<dyn Source>,
     };
 
     if let Some(path) = &spec.csv {
-        return Ok(Arc::new(FileSource::new(
-            base_dir.join(path),
-            FileFormat::Csv,
-        )));
+        return Ok(Arc::new(
+            FileSource::new(base_dir.join(path), FileFormat::Csv)
+                .with_text_columns(declared_text(&spec.column)),
+        ));
     }
 
     if let Some(file) = &spec.file {
         let path = base_dir.join(&file.path);
-        return match file.format.as_deref() {
-            None => FileSource::of_path(path)
-                .map(|s| Arc::new(s) as Arc<dyn Source>)
-                .map_err(|e| misconfigured(e.to_string())),
-            Some("csv") => Ok(Arc::new(FileSource::new(path, FileFormat::Csv))),
-            Some(other) => Err(misconfigured(format!(
-                "`format = {other:?}` is not a format this build reads; it reads csv"
-            ))),
+        let source = match file.format.as_deref() {
+            None => FileSource::of_path(path).map_err(|e| misconfigured(e.to_string()))?,
+            Some(name) => match FileFormat::of_name(name) {
+                Some(format) => FileSource::new(path, format),
+                None => {
+                    return Err(misconfigured(format!(
+                        "`format = {name:?}` is not a file format dagpane reads; it reads csv \
+                         and parquet"
+                    )))
+                }
+            },
         };
+        // Refused here, when the app is compiled, rather than at the first refresh — the person
+        // reading the message is usually holding a binary somebody else built.
+        if let Some(reason) = source.format().not_compiled_reason() {
+            return Err(misconfigured(reason));
+        }
+        let source = if file.max_rows.is_some() || file.max_bytes.is_some() {
+            if source.format() != FileFormat::Parquet {
+                return Err(misconfigured(
+                    "`max_rows` and `max_bytes` bound a Parquet file; a CSV is read whole and \
+                     is not held to them, so naming them here would promise a bound nothing keeps"
+                        .to_string(),
+                ));
+            }
+            let max_rows = positive("max_rows", file.max_rows, dagpane_connect::DEFAULT_MAX_ROWS)
+                .map_err(misconfigured)?;
+            let max_bytes = positive(
+                "max_bytes",
+                file.max_bytes,
+                dagpane_connect::DEFAULT_MAX_BYTES,
+            )
+            .map_err(misconfigured)?;
+            source.with_limits(max_rows, max_bytes)
+        } else {
+            source
+        };
+        let source = match read_columns(
+            file.columns.as_deref(),
+            &spec.column,
+            source.format(),
+            "file",
+        )
+        .map_err(misconfigured)?
+        {
+            Some(names) => source.with_columns(names),
+            None => source,
+        };
+        return Ok(Arc::new(
+            source.with_text_columns(declared_text(&spec.column)),
+        ));
     }
 
     if let Some(http) = &spec.http {
@@ -1507,16 +1947,243 @@ fn compile_source(spec: &SourceSpec, base_dir: &Path) -> Result<Arc<dyn Source>,
         return build_sql_source(spec, sql).map_err(misconfigured);
     }
 
+    if let Some(bucket) = &spec.bucket {
+        return build_bucket_source(bucket, &spec.column).map_err(misconfigured);
+    }
+
     unreachable!("exactly_one accepted a source with no kind set")
 }
 
 #[cfg(feature = "http")]
-fn build_http_source(_spec: &SourceSpec, http: &HttpSpec) -> Result<Arc<dyn Source>, String> {
+fn build_http_source(spec: &SourceSpec, http: &HttpSpec) -> Result<Arc<dyn Source>, String> {
     let mut source = dagpane_connect::HttpSource::new(&http.url).map_err(|e| e.to_string())?;
+    if let Some(name) = &http.format {
+        let format = FileFormat::of_name(name).ok_or_else(|| {
+            format!("`format = {name:?}` is not a format dagpane reads; it reads csv and parquet")
+        })?;
+        source = source.with_format(format).map_err(|e| e.to_string())?;
+    }
     if let Some(secs) = http.timeout_secs {
         source = source.with_timeout(std::time::Duration::from_secs(secs));
     }
-    Ok(Arc::new(source))
+    if let Some(var) = &http.bearer_env {
+        source = source.with_bearer_env(var).map_err(|e| e.to_string())?;
+    }
+    if http.max_rows.is_some() {
+        if source.format() != FileFormat::Parquet {
+            return Err(
+                "`max_rows` bounds a Parquet body; a CSV body is held to `max_bytes` \
+                 alone, so naming it here would promise a bound nothing keeps"
+                    .to_string(),
+            );
+        }
+        source = source.with_max_rows(positive(
+            "max_rows",
+            http.max_rows,
+            dagpane_connect::DEFAULT_MAX_ROWS,
+        )?);
+    }
+    if http.max_bytes.is_some() {
+        source = source.with_max_bytes(positive(
+            "max_bytes",
+            http.max_bytes,
+            dagpane_connect::DEFAULT_MAX_BYTES,
+        )?);
+    }
+    if let Some(names) = read_columns(
+        http.columns.as_deref(),
+        &spec.column,
+        source.format(),
+        "body",
+    )? {
+        source = source.with_columns(names);
+    }
+    Ok(Arc::new(
+        source.with_text_columns(declared_text(&spec.column)),
+    ))
+}
+
+#[cfg(feature = "bucket")]
+fn build_bucket_source(
+    spec: &BucketSpec,
+    declared: &[DeclaredColumn],
+) -> Result<Arc<dyn Source>, String> {
+    use dagpane_connect::bucket::{BucketSource, CredentialsEnv, Select};
+
+    let mut source = BucketSource::new(&spec.uri).map_err(|e| e.to_string())?;
+    let select = match spec.select.as_deref() {
+        None => Select::Newest,
+        Some(name) => Select::of_name(name).ok_or_else(|| {
+            format!("`select = {name:?}` is not a selection; it is `newest`, `all` or `key`")
+        })?,
+    };
+    if select == Select::Key && (spec.pattern.is_some() || spec.ready.is_some()) {
+        return Err(
+            "`match` and `ready` choose among a prefix's objects, and `select = \"key\"` \
+                    reads the one object its URI names"
+                .to_string(),
+        );
+    }
+    source = source.with_select(select).map_err(|e| e.to_string())?;
+    if let Some(pattern) = &spec.pattern {
+        source = source.with_match(pattern);
+    }
+    if let Some(marker) = &spec.ready {
+        source = source.with_ready(marker);
+    }
+    let format = match spec.format.as_deref() {
+        None => None,
+        Some(name) => {
+            let format = FileFormat::of_name(name).ok_or_else(|| {
+                format!(
+                    "`format = {name:?}` is not a format dagpane reads; it reads csv and parquet"
+                )
+            })?;
+            if let Some(reason) = format.not_compiled_reason() {
+                return Err(reason);
+            }
+            source = source.with_format(format);
+            Some(format)
+        }
+    };
+    if let Some(region) = &spec.region {
+        source = source.with_region(region);
+    }
+    if let Some(endpoint) = &spec.endpoint {
+        source = source.with_endpoint(endpoint).map_err(|e| e.to_string())?;
+    }
+    if let Some(secs) = spec.timeout_secs {
+        source = source.with_timeout(std::time::Duration::from_secs(secs));
+    }
+    match (&spec.access_key_env, &spec.secret_key_env) {
+        (Some(access_key), Some(secret_key)) => {
+            source = source
+                .with_credentials_env(CredentialsEnv {
+                    access_key: access_key.clone(),
+                    secret_key: secret_key.clone(),
+                    session_token: spec.session_token_env.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+        }
+        (None, None) if spec.session_token_env.is_none() => {}
+        _ => {
+            return Err(
+                "`access_key_env` and `secret_key_env` are named together, or neither \
+                        is named and requests go unsigned"
+                    .to_string(),
+            )
+        }
+    }
+    source = source.with_limits(
+        positive("max_rows", spec.max_rows, dagpane_connect::DEFAULT_MAX_ROWS)?,
+        positive(
+            "max_bytes",
+            spec.max_bytes,
+            dagpane_connect::DEFAULT_MAX_BYTES,
+        )?,
+    );
+    // Checked as Parquet's unless the source says its objects are CSV: an object's extension
+    // is only known once it is listed.
+    let as_read = format.unwrap_or(FileFormat::Parquet);
+    // Columns named are a promise about every object; columns declared only choose what a
+    // Parquet object reads, so a CSV object under the same prefix is still read whole.
+    match read_columns(spec.columns.as_deref(), declared, as_read, "object")? {
+        Some(names) if spec.columns.is_some() => source = source.with_columns(names),
+        Some(names) => source = source.with_parquet_columns(names),
+        None => {}
+    }
+    Ok(Arc::new(source.with_text_columns(declared_text(declared))))
+}
+
+/// A bucket source against a binary built without the feature: refused when the app compiles,
+/// naming the feature, as `http` is.
+#[cfg(not(feature = "bucket"))]
+fn build_bucket_source(
+    spec: &BucketSpec,
+    _declared: &[DeclaredColumn],
+) -> Result<Arc<dyn Source>, String> {
+    Err(format!(
+        "this build cannot read {}: it was compiled without the `bucket` feature \
+         (`cargo build --features bucket`)",
+        spec.uri
+    ))
+}
+
+/// The columns a Parquet source names, checked for what can be checked without the file: that
+/// it is Parquet, that the list names something, and that it names nothing twice. A name the
+/// file does not have is refused when the file is read — which, for an app, is when it compiles.
+fn checked_columns(
+    names: Option<&[String]>,
+    format: FileFormat,
+    what: &str,
+) -> Result<Option<Vec<String>>, String> {
+    let Some(names) = names else {
+        return Ok(None);
+    };
+    if format != FileFormat::Parquet {
+        return Err(format!(
+            "`columns` names what a Parquet {what} reads; a CSV {what} is parsed whole, so \
+             naming them here would promise a narrowing nothing does"
+        ));
+    }
+    if names.is_empty() {
+        return Err("`columns = []` would read nothing; leave it out to read every column".into());
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !seen.insert(name.as_str()) {
+            return Err(format!("`columns` names `{name}` twice"));
+        }
+    }
+    Ok(Some(names.to_vec()))
+}
+
+/// The columns declared `text`, which a CSV reads as written rather than inferring a number
+/// from — `01234` stays `01234`.
+pub fn declared_text(declared: &[DeclaredColumn]) -> Vec<String> {
+    declared
+        .iter()
+        .filter(|c| c.ty == ColumnType::Text)
+        .map(|c| c.name.clone())
+        .collect()
+}
+
+/// What a Parquet source reads: the columns it names, or — when it names none and declares some
+/// — the ones it declares, so a column it does not declare is never read off disk and never a
+/// reason to refuse the file. Named columns must include every declared one: a declared column
+/// left unread would be refused as missing from every read.
+fn read_columns(
+    names: Option<&[String]>,
+    declared: &[DeclaredColumn],
+    format: FileFormat,
+    what: &str,
+) -> Result<Option<Vec<String>>, String> {
+    if let Some(names) = checked_columns(names, format, what)? {
+        if let Some(left) = declared.iter().find(|d| !names.contains(&d.name)) {
+            return Err(format!(
+                "`{}` is declared, and `columns` leaves it out; name every declared column in \
+                 `columns`, or leave `columns` out to read the declared ones",
+                left.name
+            ));
+        }
+        return Ok(Some(names));
+    }
+    if format == FileFormat::Parquet && !declared.is_empty() {
+        return Ok(Some(declared.iter().map(|d| d.name.clone()).collect()));
+    }
+    Ok(None)
+}
+
+/// A limit the manifest names, or the default when it names none. Zero is refused: a source
+/// that may hold nothing is a typo, not a setting.
+fn positive(field: &str, value: Option<u64>, default: u64) -> Result<u64, String> {
+    match value {
+        None => Ok(default),
+        Some(0) => Err(format!(
+            "`{field} = 0` would refuse every load; leave it out for the default of {default}"
+        )),
+        Some(n) => Ok(n),
+    }
 }
 
 /// The same manifest against a binary built without the feature.
@@ -1550,6 +2217,42 @@ fn build_sql_source(_spec: &SourceSpec, _sql: &SqlSpec) -> Result<Arc<dyn Source
          (`cargo build --features sql`)"
             .to_string(),
     )
+}
+
+/// An `order_by` the source can keep: not on a pushed window, whose order is its batches',
+/// no column twice, and, for a source that declares its columns, only declared ones — the
+/// columns every read of it is held to, so the key is in every frame it will ever hand over.
+fn order_by_holds(spec: &SourceSpec, declaration: Option<&Declared>) -> Result<(), ManifestError> {
+    let refused = |reason: String| {
+        Err(ManifestError::Source {
+            name: spec.name.clone(),
+            reason,
+        })
+    };
+    if spec.order_by.is_empty() {
+        return Ok(());
+    }
+    if spec.push.is_some() {
+        return refused(
+            "a pushed source cannot name `order_by`: its rows are a window of batches in the \
+             order they arrived; sort in a cell instead"
+                .to_string(),
+        );
+    }
+    let mut seen = BTreeSet::new();
+    for name in &spec.order_by {
+        if !seen.insert(name.as_str()) {
+            return refused(format!("`order_by` names `{name}` twice"));
+        }
+        if let Some(declared) = declaration {
+            if !declared.columns().iter().any(|(column, _)| column == name) {
+                return refused(format!(
+                    "`order_by` names `{name}`, which is not one of its declared columns"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn exactly_one(at: &str, set: &[(&str, bool)], allowed: &'static str) -> Result<(), ManifestError> {
@@ -2266,6 +2969,8 @@ fn compile_pane(spec: &PaneSpec) -> Result<Pane, ManifestError> {
         id,
         cell: spec.cell.clone(),
         title: spec.title.clone(),
+        // Filled in once the graph exists: see `compile_with`.
+        sources: Vec::new(),
         kind,
     })
 }

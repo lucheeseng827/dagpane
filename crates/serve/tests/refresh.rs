@@ -206,10 +206,13 @@ async fn a_change_repaints_every_viewer_at_their_own_filter_and_no_change_repain
     tokio::time::sleep(Duration::from_millis(300)).await;
     write(dir.path(), 160);
 
+    let mut fresh = serde_json::Value::Null;
     for (socket, floor) in [(&mut all, 0.0), (&mut big, 300.0)] {
         let frame = next_within(socket, Duration::from_secs(5))
             .await
             .expect("a viewer was not told the data moved");
+        fresh = frame["freshness"][0].clone();
+        assert_eq!(fresh["source"], "sales", "{frame}");
         assert_eq!(frame["type"], "reloaded", "{frame}");
         assert!(
             frame.get("seq").is_none(),
@@ -231,11 +234,24 @@ async fn a_change_repaints_every_viewer_at_their_own_filter_and_no_change_repain
             "the refresh visited every cell: {stats}"
         );
     }
-    // Nothing this viewer can see moved, so nothing was sent to them.
+    // Nothing this viewer's panes show moved, so nothing is repainted. Their view rests on the
+    // new rows all the same, so one frame — no panes, no pass — says how old those are, and
+    // every viewer of the app is labelled with the same age.
+    let frame = next_within(&mut none, Duration::from_millis(1500))
+        .await
+        .expect("the view's new age was not sent");
+    assert_eq!(frame["type"], "source_status", "{frame}");
+    assert!(
+        frame.get("panes").is_none(),
+        "a viewer whose panes did not move was repainted: {frame}"
+    );
+    assert_eq!(frame["state"], serde_json::json!({ "kind": "ok" }));
+    assert_eq!(frame["version"], fresh["version"], "{frame}");
+    assert_eq!(frame["as_of_unix_ms"], fresh["as_of_unix_ms"], "{frame}");
     assert_eq!(
         next_within(&mut none, Duration::from_millis(1500)).await,
         None,
-        "a viewer whose panes did not move was sent a frame"
+        "the view's new age was said more than once"
     );
 
     // The same rows again: the file is read — its version moved — and nobody hears about it.
@@ -293,13 +309,24 @@ async fn rows_with_new_columns_are_refused_and_nobody_is_repainted() {
         csv(160).replacen("region,amount", "region,revenue", 1),
     )
     .unwrap();
+    // Refused, and the viewer is told so — a code and no panes, so nothing is repainted with
+    // rows the app was never checked against — once, however many ticks go on refusing it.
+    let frame = next_within(&mut viewer, Duration::from_millis(2500))
+        .await
+        .expect("a refused read was not announced");
+    assert_eq!(frame["type"], "source_status", "{frame}");
+    assert!(
+        frame.get("panes").is_none(),
+        "rows the app was never checked against reached a viewer: {frame}"
+    );
+    assert_eq!(frame["state"]["kind"], "failing", "{frame}");
     assert_eq!(
-        next_within(&mut viewer, Duration::from_millis(2500)).await,
+        next_within(&mut viewer, Duration::from_millis(1500)).await,
         None,
-        "rows the app was never checked against reached a viewer"
+        "a refusal that went on was announced again"
     );
 
-    // Put right, the next tick reads it.
+    // Put right, the next tick reads it: repainted, then answering again.
     write(dir.path(), 160);
     let frame = next_within(&mut viewer, Duration::from_secs(5))
         .await
@@ -307,6 +334,14 @@ async fn rows_with_new_columns_are_refused_and_nobody_is_repainted() {
     assert_eq!(
         number(&pane(&frame, "total").unwrap()),
         expected_total(160, 0.0)
+    );
+    let status = next_within(&mut viewer, Duration::from_secs(2))
+        .await
+        .expect("the recovery was not announced");
+    assert_eq!(
+        status["state"],
+        serde_json::json!({ "kind": "ok" }),
+        "{status}"
     );
 }
 

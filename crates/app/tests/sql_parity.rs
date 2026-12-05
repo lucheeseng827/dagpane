@@ -49,7 +49,9 @@ fn dsn() -> Option<String> {
 /// The rows both halves of the test read. Deliberately awkward: a null in a numeric column,
 /// a null in a text column, a negative, a zero, a float that is not representable exactly,
 /// and two regions whose names order differently from their totals.
-const ROWS: &[(i64, Option<&str>, Option<f64>, Option<bool>)] = &[
+type Row = (i64, Option<&'static str>, Option<f64>, Option<bool>);
+
+const ROWS: &[Row] = &[
     (1, Some("north"), Some(10.5), Some(true)),
     (2, Some("south"), Some(-2.25), Some(false)),
     (3, Some("north"), None, None),

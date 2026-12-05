@@ -37,6 +37,18 @@ pub enum SourceError {
         /// What about it cannot work.
         reason: String,
     },
+    /// The source was read, and its rows were **refused**: they lost, or changed the type of, a
+    /// column the app was checked against or declares. The app keeps the rows it had.
+    ///
+    /// Distinct from [`SourceError::Unreadable`] because the source is fine — the answer
+    /// parsed — and what is wrong is that it is no longer the data the app was built for, which
+    /// a redeploy fixes and the source's owner may have done on purpose. A page says which.
+    Refused {
+        /// The source, redacted.
+        source: String,
+        /// Which column, and what the app holds instead.
+        reason: String,
+    },
 }
 
 impl SourceError {
@@ -53,7 +65,8 @@ impl SourceError {
         match self {
             SourceError::Unreachable { source, .. }
             | SourceError::Unreadable { source, .. }
-            | SourceError::Misconfigured { source, .. } => source,
+            | SourceError::Misconfigured { source, .. }
+            | SourceError::Refused { source, .. } => source,
         }
     }
 }
@@ -69,6 +82,9 @@ impl fmt::Display for SourceError {
             }
             SourceError::Misconfigured { source, reason } => {
                 write!(f, "{source} cannot work as configured: {reason}")
+            }
+            SourceError::Refused { source, reason } => {
+                write!(f, "{source} answered, but its rows were refused: {reason}")
             }
         }
     }

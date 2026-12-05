@@ -5,11 +5,12 @@ below was printed by `dagpane explain` on the manifest beside it — none of the
 and you can reprint all of them in about a second.
 
 ```
-apps/        nineteen manifests, grouped by who asks the question, and 20-placed
+apps/        nineteen manifests, grouped by who asks the question, 20-placed and 21-orders-churn
 data/        the CSVs they read, regenerated from one seeded script
 tools/       the generator, and the gate that keeps all of them honest
 notebook/    Jupyter -> a panel other people can open
 bucket/      object storage -> a panel that follows it
+workshop/    twenty minutes: a page whose data an upstream team keeps rewriting, act by act
 ```
 
 ---
@@ -450,3 +451,13 @@ and the second is how the `skip_when` trap above was caught.
 
 It exits non-zero, so it is a CI step. `dagpane explain --json` gives a shell the same
 structure the notebook gets, so the same assertions run in either place.
+
+`verify.py` moves a control. What it costs when the **data** moves under an open page is
+`21-orders-churn`'s job: `crates/app/tests/churn.rs` rewrites `data/orders.csv` each way an
+upstream team does (an identical re-export, a restamped column no cell reads, one late fix, an
+appended row, the same rows in another order, a column added) and asserts the cells that ran
+and the panes sent for each, so a count that moves fails CI:
+
+```console
+$ cargo test -p dagpane-app --test churn -- --nocapture
+```

@@ -45,6 +45,7 @@
 pub mod lifecycle;
 mod pings;
 mod refresh;
+pub mod usage;
 
 use std::collections::{BTreeMap, HashSet};
 use std::future::{Future, IntoFuture};
@@ -55,18 +56,22 @@ use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, RawQuery, State};
-use axum::http::{header::HOST, header::ORIGIN, HeaderMap, StatusCode};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, ORIGIN, REFERER, REFERRER_POLICY,
+};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use dagpane_app::resume::{self, Dropped};
-use dagpane_app::{App, AppSession, ClientMessage, PassStats, ServerMessage};
-use dagpane_auth::{bearer, AuthError, Jwks, Policy};
+use dagpane_app::{App, AppSession, ClientMessage, PassStats, ServerMessage, SourceFreshness};
+use dagpane_auth::{bearer, embedded, AuthError, EmbedPolicy, Embedded, Jwks, Policy};
 use dagpane_host::{normalise_host, Domain, Host, HostError, SessionLease};
 use pings::Pings;
 use refresh::{Feed, Generation, Opening, Schedules, Scope};
 
 pub use lifecycle::{Fleet, Health, Identity, Lifecycle};
+pub use usage::{Report, Usage, UsageSink, Viewed};
 
 /// The bundled client: one file, no build step, no package manager, and nothing third-party
 /// fetched at run time.
@@ -127,6 +132,30 @@ pub struct Auth {
     /// `None` means a token arrives some other way — an OAuth2 proxy in front, a portal that
     /// hands one over — and the page says so instead of offering a sign-in that cannot work.
     pub login: Option<Login>,
+    /// Embed tokens, when apps here may be framed inside other sites' pages — see [`Embed`].
+    /// Hosting only: `dagpane host` reads it, a single app served by `run` does not.
+    ///
+    /// **Part of the front door and not beside it, on purpose.** An embed's locks keep its
+    /// viewer to their own rows only if the app cannot be opened some other way without them.
+    /// A host with embeds and no sign-in would open the same app to anybody, unlocked, so there
+    /// is no way to configure the one without the other.
+    pub embed: Option<Embed>,
+}
+
+/// What a host checks an embed token against: the keys of the service that mints them, and
+/// what a token must satisfy. See `dagpane_auth::EmbedPolicy`.
+///
+/// A page opened with `?embed=<token>` is served framed by the token's origin alone — its
+/// `Content-Security-Policy` names it as the only `frame-ancestors` — and is refused when the
+/// request says it is anything but a frame on that origin. Its socket opens with the token's
+/// locks fixed for the life of the session, each admitted by `dagpane_app::embed::admits`
+/// first, so a lock its issuer should not have minted is refused here whoever minted it.
+#[derive(Debug)]
+pub struct Embed {
+    /// The minting service's public keys, from a file the operator supplies.
+    pub jwks: Jwks,
+    /// What an embed token has to satisfy.
+    pub policy: EmbedPolicy,
 }
 
 /// The public half of an OIDC client registration: what a browser needs to run PKCE.
@@ -760,6 +789,11 @@ const SUBPROTOCOL: &str = "dagpane";
 /// same token cannot open.
 pub const TOKEN_EXPIRED: u16 = 4401;
 
+/// The close code for an embedded connection whose locks the app refused as its session opened
+/// — RFC 6455's policy violation. Admitted before the upgrade, so it comes only from an app that
+/// changed in between.
+pub const LOCK_REFUSED: u16 = 1008;
+
 /// Serve every app a [`Host`] can resolve, on one port, routed by the `Host` header.
 ///
 /// The multi-app front door. Each request's header decides which app it gets; the host
@@ -808,6 +842,8 @@ struct HostState {
     refused: Mutex<HashSet<String>>,
     /// The sockets this router has upgraded, so that stopping can close them.
     connections: Connections,
+    /// Who is viewing what, when a hosted plane meters it: see [`serve_host_metered`].
+    usage: Option<Arc<Usage>>,
 }
 
 /// How many distinct refused domains a hosting process logs before it stops logging them.
@@ -833,7 +869,7 @@ pub async fn serve_host_on_with(
     auth: Option<Arc<Auth>>,
 ) -> std::io::Result<()> {
     let connections = Connections::new();
-    let router = host_router(host, auth, Liveness::default(), connections.clone());
+    let router = host_router(host, auth, Liveness::default(), connections.clone(), None);
     let stopping = connections.clone();
     let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
         lifecycle::stop_signal().await;
@@ -850,6 +886,7 @@ fn host_router(
     auth: Option<Arc<Auth>>,
     liveness: Liveness,
     connections: Connections,
+    usage: Option<Arc<Usage>>,
 ) -> Router {
     Router::new()
         .route("/", get(host_page))
@@ -862,7 +899,33 @@ fn host_router(
             liveness,
             refused: Mutex::new(HashSet::new()),
             connections,
+            usage,
         }))
+}
+
+/// [`serve_host_on_with`], counting who views each app a minute at a time into `usage` — what a
+/// hosted plane bills viewer-hours from. See [`usage`] for who one viewer is, and
+/// [`usage::report`] for handing each minute's count on.
+pub async fn serve_host_metered(
+    host: Arc<Host>,
+    listener: tokio::net::TcpListener,
+    auth: Option<Arc<Auth>>,
+    usage: Arc<Usage>,
+) -> std::io::Result<()> {
+    let connections = Connections::new();
+    let router = host_router(
+        host,
+        auth,
+        Liveness::default(),
+        connections.clone(),
+        Some(usage),
+    );
+    let stopping = connections.clone();
+    let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
+        lifecycle::stop_signal().await;
+        stopping.go_away();
+    });
+    connections.serve(serving.into_future(), || {}).await
 }
 
 /// Serve a fleet as one replica of however many, with probes on a listener of their own.
@@ -890,7 +953,7 @@ pub async fn serve_host_replica(
     lifecycle: Arc<Lifecycle>,
 ) -> std::io::Result<()> {
     let connections = Connections::new();
-    let router = host_router(host, auth, liveness, connections.clone());
+    let router = host_router(host, auth, liveness, connections.clone(), None);
     let probe_deadline = connections.clone();
 
     let serving = {
@@ -1067,12 +1130,185 @@ fn requested_host(headers: &HeaderMap) -> String {
 ///
 /// Serving the client shell to a name with no app behind it would give a viewer a page whose
 /// socket then fails with no explanation. The refusal belongs at the first request.
-async fn host_page(headers: HeaderMap, State(state): State<Arc<HostState>>) -> Response {
+async fn host_page(
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+    State(state): State<Arc<HostState>>,
+) -> Response {
     let name = requested_host(&headers);
-    match state.host.open(&name) {
-        Ok(_) => Html(CLIENT).into_response(),
-        Err(e) => host_error(&state, &name, &e),
+    let Some(token) = embed_query(query.as_deref()) else {
+        return match state.host.open(&name) {
+            // A page opened without an embed token is not meant to be inside anybody else's: it
+            // may be framed by its own origin and by no other.
+            Ok(_) => (
+                [(
+                    CONTENT_SECURITY_POLICY,
+                    "frame-ancestors 'self'".to_string(),
+                )],
+                Html(CLIENT),
+            )
+                .into_response(),
+            Err(e) => host_error(&state, &name, &e),
+        };
+    };
+    // The token, and where the page is being framed, before the app is opened: as at the
+    // socket, a request that cannot be let in spends no compile and learns nothing of which
+    // apps exist. The locks need the app, so they come after.
+    let admitted = embed_admit(state.auth.as_deref(), &name, token)
+        .and_then(|embedded| framed_from(&embedded, &headers).map(|()| embedded))
+        .and_then(|embedded| match state.host.open(&name) {
+            Ok(app) => locks_of(&app, &name, &embedded).map(|_| embedded),
+            Err(e) => Err(Box::new(host_error(&state, &name, &e))),
+        });
+    match admitted {
+        // Framed by the token's origin and no other; the token in this page's address is not
+        // handed on to anything it loads; and the page, which answers one token, is not kept.
+        Ok(embedded) => (
+            [
+                (
+                    CONTENT_SECURITY_POLICY,
+                    format!("frame-ancestors {}", embedded.origin),
+                ),
+                (REFERRER_POLICY, "no-referrer".to_string()),
+                (CACHE_CONTROL, "no-store".to_string()),
+            ],
+            Html(CLIENT),
+        )
+            .into_response(),
+        Err(refusal) => *refusal,
     }
+}
+
+/// The app name a request's host routes to: its first label, as the front door checks it.
+fn app_name_of(host: &str) -> &str {
+    host.split('.').next().unwrap_or(host)
+}
+
+/// The embed token a page's query carries as `embed=<token>`, if it carries one.
+fn embed_query(query: Option<&str>) -> Option<&str> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("embed="))
+        .filter(|token| !token.is_empty())
+}
+
+/// An embed token's admission to the app served at `app_name` — the **whole** host name, not its
+/// first label: a fleet serves many tenants' apps of one label, from one minting key, and a token
+/// for one of them must open no other. Or the refusal to answer with: `401` with no embeds
+/// configured or a token that does not verify, `403` for a token for another app. The detail
+/// goes to stderr and the body says only [`AuthError::public`], as at the sign-in door.
+fn embed_admit(
+    auth: Option<&Auth>,
+    app_name: &str,
+    token: &str,
+) -> Result<Embedded, Box<Response>> {
+    let Some(embed) = auth.and_then(|auth| auth.embed.as_ref()) else {
+        eprintln!("dagpane: refused an embed of {app_name:?}: this host takes no embed tokens");
+        return Err(Box::new(
+            (StatusCode::UNAUTHORIZED, "this app takes no embed tokens").into_response(),
+        ));
+    };
+    embed
+        .policy
+        .admit(&embed.jwks, token, app_name, SystemTime::now())
+        .map_err(|e| {
+            eprintln!("dagpane: refused an embed of {app_name:?}: {e}");
+            let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::UNAUTHORIZED);
+            Box::new((status, e.public()).into_response())
+        })
+}
+
+/// Whether the page request is what an embed's page request is: a frame, on the token's own
+/// origin — as far as the request says. A browser says what a request is for in
+/// `Sec-Fetch-Dest`, and what page asked for it in `Referer`; either, present and saying
+/// anything else, is refused `403`. Absent, they prove nothing either way — a page can ask for
+/// no `Referer` — and the `frame-ancestors` the page is answered with is what holds then: the
+/// browser will not draw it inside any other origin's page.
+fn framed_from(embedded: &Embedded, headers: &HeaderMap) -> Result<(), Box<Response>> {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let refuse = |why: String| {
+        eprintln!("dagpane: refused an embed of {:?}: {why}", embedded.app);
+        Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                "this embed opens only inside a frame on the site it was made for",
+            )
+                .into_response(),
+        )
+    };
+    if let Some(dest) = header("sec-fetch-dest") {
+        if dest != "iframe" && dest != "frame" {
+            return Err(refuse(format!("it was opened as {dest:?}, not in a frame")));
+        }
+    }
+    if let Some(referer) = header(REFERER.as_str()) {
+        if origin_of(referer) != Some(embedded.origin.as_str()) {
+            return Err(refuse(format!(
+                "it was opened from {:?}, not {}",
+                origin_of(referer).unwrap_or("an address with no origin"),
+                embedded.origin
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The origin of an absolute URL: its scheme and authority, without the path.
+fn origin_of(url: &str) -> Option<&str> {
+    let after = url.find("://")? + 3;
+    let end = url[after..]
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |i| after + i);
+    Some(&url[..end])
+}
+
+/// An embed token's locks as the values `app` takes, each admitted by
+/// `dagpane_app::embed::admits` and by its control — or the refusal, `403`. Checked before a
+/// socket is upgraded, so a lock the app does not admit is refused as an answer rather than a
+/// connection that opens and closes; [`AppSession::resume_locked`] checks again when the session
+/// opens. The log names the lock and not its value, which is the viewer's own.
+fn locks_of(
+    app: &App,
+    app_name: &str,
+    embedded: &Embedded,
+) -> Result<BTreeMap<String, dagpane_core::Value>, Box<Response>> {
+    let refuse = |lock: &str, why: &str| {
+        eprintln!("dagpane: refused an embed of {app_name:?}: its lock on `{lock}` {why}");
+        Box::new(
+            (
+                StatusCode::FORBIDDEN,
+                "this embed fixes an input this app does not let it fix",
+            )
+                .into_response(),
+        )
+    };
+    let mut locks = BTreeMap::new();
+    for (lock, raw) in &embedded.locks {
+        let value: dagpane_core::Value = serde_json::from_value(raw.clone())
+            .map_err(|_| refuse(lock, "is not a value as the wire writes one"))?;
+        dagpane_app::embed::admits(app, lock, &value).map_err(|refused| {
+            refuse(
+                lock,
+                match refused {
+                    dagpane_app::embed::LockRefused::Unrecorded => {
+                        "cannot be admitted: the app was not compiled from a manifest"
+                    }
+                    dagpane_app::embed::LockRefused::NotAnInput { .. } => {
+                        "names no input of the app"
+                    }
+                    dagpane_app::embed::LockRefused::Skipped { .. } => {
+                        "is to a value a filter on it steps aside at"
+                    }
+                },
+            )
+        })?;
+        app.widget(lock)
+            .ok_or_else(|| refuse(lock, "names no input of the app"))?
+            .accepts(&value)
+            .map_err(|_| refuse(lock, "is to a value its control could not produce"))?;
+        locks.insert(lock.clone(), value);
+    }
+    Ok(locks)
 }
 
 /// Why a request could not be served, in terms a person reading a browser tab can act on.
@@ -1159,11 +1395,34 @@ async fn host_socket(
 
     // The front door BEFORE the app is opened. Compiling somebody else's app for a caller
     // who may not see it would hand them a timing signal about which apps exist, and would
-    // let an unauthenticated request spend a core on a manifest.
-    let app_name = name.split('.').next().unwrap_or(&name).to_string();
-    let viewer = match admit(state.auth.as_deref(), &app_name, &headers) {
-        Ok(viewer) => viewer,
-        Err(refusal) => return *refusal,
+    // let an unauthenticated request spend a core on a manifest. What the door checks a token
+    // against is its access's to say: the app's id, or the whole name for zones.
+    let app_name = state
+        .auth
+        .as_deref()
+        .map_or(app_name_of(&name), |auth| auth.policy.access.app_at(&name))
+        .to_string();
+    // An embed token, when one rides in the subprotocol, and the sign-in door otherwise. An
+    // embed token is never also read as a sign-in token, nor the other way round.
+    let protocols = headers
+        .get(axum::http::header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok());
+    let (viewer, embed) = match embedded(protocols) {
+        Some(token) => match embed_admit(state.auth.as_deref(), &name, token) {
+            Ok(embedded) => (Some(embedded.viewer()), Some(embedded)),
+            Err(refusal) => return *refusal,
+        },
+        None => match admit(state.auth.as_deref(), &app_name, &headers) {
+            Ok(viewer) => (viewer, None),
+            Err(refusal) => return *refusal,
+        },
+    };
+    // Whom the connection is counted as, when this process meters viewing: an embed by its
+    // token's `sub`, never by the stand-in subject its viewer is given when there is none.
+    let who = match (&embed, &viewer) {
+        (Some(embedded), _) => usage::Who::embedded(&embedded.subject),
+        (None, Some(viewer)) => usage::Who::signed(&viewer.subject),
+        (None, None) => usage::Who::Anonymous,
     };
 
     // A lease with the app: the host hands the session out and cannot see it afterwards, so
@@ -1173,8 +1432,15 @@ async fn host_socket(
         Ok(opened) => opened,
         Err(e) => return host_error(&state, &name, &e),
     };
+    let locks = match &embed {
+        Some(embedded) => match locks_of(&app, &name, embedded) {
+            Ok(locks) => locks,
+            Err(refusal) => return *refusal,
+        },
+        None => BTreeMap::new(),
+    };
     let scope = Scope::Admission(lease.key().clone(), lease.admission());
-    let feed = state.schedules.subscribe(scope.clone(), &app, viewer);
+    let feed = state.schedules.subscribe(scope.clone(), &app, viewer).await;
     let (values, unreadable) = parse_resume(query.as_deref());
     let ws = if state.auth.is_some() {
         ws.protocols([SUBPROTOCOL])
@@ -1183,11 +1449,21 @@ async fn host_socket(
     };
     let liveness = state.liveness;
     let member = state.connections.join();
+    let usage = state.usage.clone();
+    let viewing = name.clone();
     ws.on_upgrade(move |socket| async move {
+        // Counted from the upgrade, not the request: a handshake that never completes views
+        // nothing. Dropped when the connection ends, with everything else it held.
+        let _watch = usage.map(|usage| usage.watch(&viewing, who));
         connection(
             socket,
             app,
-            (values, unreadable),
+            Starting {
+                values,
+                unreadable,
+                locks,
+                embedded: embed.is_some(),
+            },
             liveness,
             member,
             Some(lease),
@@ -1446,13 +1722,22 @@ async fn socket(
     let liveness = shared.options.liveness();
     let app = shared.app();
     let scope = shared.scope.clone();
-    let feed = shared.schedules.subscribe(scope.clone(), &app, viewer);
+    let feed = shared
+        .schedules
+        .subscribe(scope.clone(), &app, viewer)
+        .await;
     let member = shared.connections.join();
     ws.on_upgrade(move |socket| async move {
         connection(
             socket,
             app,
-            (values, unreadable),
+            Starting {
+                values,
+                unreadable,
+                // Embeds are a host's: a single app served alone opens no locked sessions.
+                locks: BTreeMap::new(),
+                embedded: false,
+            },
             liveness,
             member,
             // One app and no host to report to. The figure would be the same one; there is just
@@ -1486,10 +1771,26 @@ async fn socket(
 /// close does — [`GOING_AWAY`], so the page knows to come straight back, to whichever replica
 /// is still serving. A message that has arrived but not been read is not answered; the page
 /// carries the viewer's values to its next connection, which renders them in its first pass.
+/// What a connection opens its session with: the values its viewer brought back, why the whole
+/// of them could not be read if it could not, and an embed's locks.
+struct Starting {
+    values: BTreeMap<String, dagpane_core::Value>,
+    unreadable: Option<String>,
+    locks: BTreeMap<String, dagpane_core::Value>,
+    /// Whether the page is an embed on somebody else's site — which is shown no label: see
+    /// [`as_shown`].
+    embedded: bool,
+}
+
 async fn connection(
     socket: WebSocket,
     app: Arc<App>,
-    (values, unreadable): (BTreeMap<String, dagpane_core::Value>, Option<String>),
+    Starting {
+        values,
+        unreadable,
+        locks,
+        embedded,
+    }: Starting,
     liveness: Liveness,
     mut member: Member,
     mut lease: Option<SessionLease>,
@@ -1504,8 +1805,13 @@ async fn connection(
     // Open on the newest rows the app has — unless they arrived after the token this
     // connection was admitted on ran out. See `Feed::opening`.
     let mut app = app;
+    // Where the sources stood when this connection opened, and since then what it has told
+    // its page: the opening frame says it, and a `source_status` follows only what moves.
+    let mut shown: Option<Arc<Vec<SourceFreshness>>> = None;
     if let Some(feed) = feed.as_mut() {
-        match feed.opening(&app, SystemTime::now()) {
+        let (opening, standing) = feed.opening(&app, SystemTime::now());
+        shown = Some(as_shown(&standing, embedded));
+        match opening {
             Opening::Admitted => {}
             Opening::Newer(newest) => {
                 app = Arc::clone(&newest.app);
@@ -1529,7 +1835,20 @@ async fn connection(
     // page-side panes simply missing, which is a worse answer than ignoring the cut. So the
     // switch stays unflipped and `dagpane check` keeps saying so. `ROADMAP.md` §4 has what is
     // left before it can move.
-    let (mut session, first, mut dropped) = AppSession::resume(app, &values);
+    // An embed's locks first, then what the viewer brought back: see `resume_locked`. Refused
+    // only for an app that changed between the upgrade's check and here — a newer one, which
+    // may not admit what the old one did — and then the connection is closed as the policy
+    // violation it is, rather than opened without the lock.
+    let (mut session, first, mut dropped) = match AppSession::resume_locked(app, &values, &locks) {
+        Ok(opened) => opened,
+        Err(why) => {
+            eprintln!("dagpane: closed an embedded connection: a lock was refused: {why}");
+            return wire
+                .close(LOCK_REFUSED, "a lock was refused")
+                .await
+                .map_or_else(Lost::ended, |()| Ended::Done);
+        }
+    };
     // After the first pass, which is when a session first holds anything of its own.
     if let Some(lease) = &lease {
         lease.record(session.session());
@@ -1543,8 +1862,11 @@ async fn connection(
             reason,
         });
     }
-    let init =
+    let mut init =
         session.init_message_with(&first, Some(started.elapsed().as_micros() as u64), dropped);
+    if let (ServerMessage::Init { freshness, .. }, Some(standing)) = (&mut init, &shown) {
+        freshness.clone_from(standing);
+    }
     if let Err(lost) = wire.send(&init).await {
         return lost.ended();
     }
@@ -1581,7 +1903,12 @@ async fn connection(
         // thousands more frames, another second on an idle machine and four on a busy one. The
         // clock is never behind.
         let now = tokio::time::Instant::now();
+        // A receipt whose patience ran out while this loop was busy elsewhere is forgotten here,
+        // not only when its wake fires: the wake is one branch of a `select!` the loop may not
+        // have been waiting in.
+        pings.lapse(now);
         let due = pings.due();
+        let holding = pings.awaiting_receipt(now);
         let event = match (due, next_beat) {
             (Some((at, allowed)), _) if at <= now => Event::Unanswered(allowed),
             (_, Some(at)) if at <= now && !pinged => Event::Beat,
@@ -1593,7 +1920,14 @@ async fn connection(
             _ => tokio::select! {
                 incoming = wire.socket.recv() => Event::Received(incoming),
                 () = until(next_beat) => Event::Beat,
-                Some(generation) = next_generation(&mut feed) => Event::Refreshed(generation),
+                // Not while the last refresh this connection sent is unread: new data waits in
+                // the channel, which keeps only the newest, and arrives as one pass when the
+                // client has caught up — see `Pings::receipt_sent`.
+                Some(generation) = next_generation(&mut feed), if !holding => {
+                    Event::Refreshed(generation)
+                }
+                // With no ping deadline, a receipt holds them back only so long.
+                () = until(pings.patience()), if holding => Event::Lapsed,
                 allowed = overdue(due) => Event::Unanswered(allowed),
                 () = member.going_away() => Event::GoingAway,
             },
@@ -1653,11 +1987,50 @@ async fn connection(
                         return closed.await.map_or_else(Lost::ended, |()| Ended::Done);
                     }
                 }
-                if let Some(message) = reloaded(&mut session, &generation, lease.as_mut()) {
+                // What this page is shown of where the sources stand: see `as_shown`.
+                let standing = as_shown(&generation.standing, embedded);
+                let frame = reloaded(&mut session, &generation, &standing, lease.as_mut());
+                // Whose age the `reloaded` frame carries, so it is not said twice.
+                let carried: Vec<String> = match &frame {
+                    Some(ServerMessage::Reloaded { freshness, .. }) => {
+                        freshness.iter().map(|f| f.source.clone()).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                let mut sent = false;
+                if let Some(message) = frame {
                     if let Err(lost) = wire.send(&message).await {
                         return lost.ended();
                     }
+                    sent = true;
                 }
+                // The rows first, then the labels: a source that recovered on new rows is
+                // repainted and then said to be current, never the other way round.
+                let told = shown.as_deref().map(Vec::as_slice);
+                for status in moved(told, &standing, &carried) {
+                    if let Err(lost) = wire.send(&status).await {
+                        return lost.ended();
+                    }
+                    sent = true;
+                }
+                shown = Some(standing);
+                // A read receipt for what this refresh sent. Until the client answers it, the
+                // next refresh waits: a client that has stopped reading is sent one merged
+                // update when it starts again — the newest view of every pane that moved, each
+                // source's age its own — rather than every frame in between, piled up behind
+                // it. One that never answers meets the ping deadline as any other would or,
+                // with no deadline, is sent the next one once `RECEIPT_PATIENCE` is up.
+                if sent {
+                    let (seq, receipt) = pings.ping();
+                    if let Err(lost) = wire.write(receipt).await {
+                        return lost.ended();
+                    }
+                    pings.receipt_sent(seq, tokio::time::Instant::now(), wire.written);
+                }
+                continue;
+            }
+            Event::Lapsed => {
+                pings.lapse(tokio::time::Instant::now());
                 continue;
             }
             Event::GoingAway => return going_away(&mut wire).await,
@@ -1865,6 +2238,8 @@ enum Event {
     Refreshed(Arc<Generation>),
     /// An unanswered ping ran out of the allowance given here.
     Unanswered(Duration),
+    /// A read receipt with no deadline stopped holding refreshes back.
+    Lapsed,
     /// The server is stopping.
     GoingAway,
 }
@@ -1950,6 +2325,7 @@ async fn close_expired(wire: &mut Wire, subject: &str, scope: &Scope) -> Result<
 fn reloaded(
     session: &mut AppSession,
     generation: &Generation,
+    standing: &[SourceFreshness],
     lease: Option<&mut SessionLease>,
 ) -> Option<ServerMessage> {
     if Arc::ptr_eq(&generation.app, session.app()) {
@@ -1975,12 +2351,76 @@ fn reloaded(
         return None;
     }
     let stats = PassStats::from_trace(&trace).with_micros(micros);
+    let freshness = standing
+        .iter()
+        .filter(|f| trace.roots.contains(&f.source))
+        .cloned()
+        .collect();
     Some(ServerMessage::Reloaded {
         sources: trace.roots,
         panes,
         frontier,
         stats,
+        freshness,
     })
+}
+
+/// A `source_status` frame for each source whose standing differs from what this connection
+/// last told its page, in either of two ways:
+///
+/// * **its state** — it started failing, fails for a new reason, or recovered; and
+/// * **the rows the view rests on** — new rows this connection's session moved onto, whose age
+///   no `reloaded` frame `carried`, because they changed none of its panes. The session is on
+///   them all the same, so the view is as old as they are: one frame relabels it, and nothing
+///   is repainted.
+///
+/// The rows a view rests on include what they say about themselves, so a new label — the same
+/// rows promoted as a new version — is relabelled as new rows are.
+///
+/// Nothing for a source whose standing has not moved, which is what keeps a source failing for
+/// an hour to the two frames that say it started and stopped.
+fn moved(
+    told: Option<&[SourceFreshness]>,
+    now: &[SourceFreshness],
+    carried: &[String],
+) -> Vec<ServerMessage> {
+    now.iter()
+        .filter(|f| {
+            let Some(t) = told.and_then(|told| told.iter().find(|t| t.source == f.source)) else {
+                return true;
+            };
+            t.state != f.state
+                || (!carried.contains(&f.source)
+                    && (t.version != f.version
+                        || t.as_of_unix_ms != f.as_of_unix_ms
+                        || t.label != f.label))
+        })
+        .map(|f| ServerMessage::SourceStatus(f.clone()))
+        .collect()
+}
+
+/// Where the sources stand, as a page is shown it: as they stand, and for an **embed** with no
+/// label.
+///
+/// A label names the table a pane reads — `marts/revenue`, its version, when it was made. On
+/// the host's own pages that is the dashboard telling its viewer what it shows. An embed is
+/// shown on somebody else's site to whoever visits it, and the names of the tables behind it
+/// are the dashboard's author's to put there, not this server's; until a manifest can say it
+/// wants them shown, an embed is shown the age and state of its sources and nothing of their
+/// names.
+fn as_shown(standing: &Arc<Vec<SourceFreshness>>, embedded: bool) -> Arc<Vec<SourceFreshness>> {
+    if !embedded || standing.iter().all(|f| f.label.is_none()) {
+        return Arc::clone(standing);
+    }
+    Arc::new(
+        standing
+            .iter()
+            .map(|f| SourceFreshness {
+                label: None,
+                ..f.clone()
+            })
+            .collect(),
+    )
 }
 
 fn apply(
@@ -2015,6 +2455,99 @@ fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// When a connection says a source's standing moved: on a change of state, carried or not;
+    /// and on new rows only when no `reloaded` frame carried their age.
+    #[test]
+    fn a_status_goes_out_for_a_change_of_state_and_for_new_rows_nothing_else_carried() {
+        use dagpane_app::{FailureReason, SourceState};
+        let failing = SourceState::Failing {
+            since_unix_ms: 5,
+            reason: FailureReason::Unreachable,
+        };
+        let at = |version: &str, as_of: u64, state: &SourceState| SourceFreshness {
+            source: "sales".to_string(),
+            version: Some(version.to_string()),
+            as_of_unix_ms: Some(as_of),
+            every_secs: Some(60),
+            state: state.clone(),
+            label: None,
+        };
+        let ok = SourceState::Ok;
+        // (told, now, carried by a `reloaded` frame, a status goes out)
+        let cases = [
+            (at("a", 1, &ok), at("a", 1, &ok), false, false), // nothing moved
+            (at("a", 1, &ok), at("b", 2, &ok), true, false),  // new rows, their frame said it
+            (at("a", 1, &ok), at("b", 2, &ok), false, true),  // new rows, no frame: relabel
+            (at("a", 1, &ok), at("a", 1, &failing), false, true), // started failing
+            (at("a", 1, &failing), at("a", 1, &failing), false, false), // still failing
+            (at("a", 1, &failing), at("b", 2, &ok), true, true), // recovered on new rows
+        ];
+        for (n, (told, now, carried, sends)) in cases.into_iter().enumerate() {
+            let carried: Vec<String> = if carried {
+                vec!["sales".to_string()]
+            } else {
+                Vec::new()
+            };
+            let sent = moved(Some(&[told]), std::slice::from_ref(&now), &carried);
+            assert_eq!(!sent.is_empty(), sends, "case {n}: {sent:?}");
+            if sends {
+                assert_eq!(sent, vec![ServerMessage::SourceStatus(now)], "case {n}");
+            }
+        }
+        // A source this connection was never told about is told.
+        let sent = moved(Some(&[]), &[at("a", 1, &ok)], &[]);
+        assert_eq!(sent.len(), 1);
+
+        // The same rows under a new label are new rows to the page: told, unless a frame
+        // carried them.
+        let labelled = |version: &str| SourceFreshness {
+            label: Some(dagpane_app::SourceLabel {
+                table: Some("marts/sales".to_string()),
+                version: Some(version.to_string()),
+                withdrawn: false,
+                made_unix_ms: None,
+            }),
+            ..at("a", 1, &ok)
+        };
+        let (was, now) = (labelled("v1"), labelled("v2"));
+        let sent = moved(
+            Some(std::slice::from_ref(&was)),
+            std::slice::from_ref(&now),
+            &[],
+        );
+        assert_eq!(sent, vec![ServerMessage::SourceStatus(now.clone())]);
+        assert!(moved(Some(&[was]), &[now], &["sales".to_string()]).is_empty());
+    }
+
+    /// An embed is shown where its sources stand and nothing of what they are called; the host's
+    /// own page is shown the standing itself, not a copy.
+    #[test]
+    fn an_embed_is_shown_the_standing_without_its_labels() {
+        let standing = Arc::new(vec![SourceFreshness {
+            source: "sales".to_string(),
+            version: Some("a".to_string()),
+            as_of_unix_ms: Some(1),
+            every_secs: Some(60),
+            state: dagpane_app::SourceState::Ok,
+            label: Some(dagpane_app::SourceLabel {
+                table: Some("marts/sales".to_string()),
+                version: None,
+                withdrawn: false,
+                made_unix_ms: None,
+            }),
+        }]);
+        assert!(Arc::ptr_eq(&as_shown(&standing, false), &standing));
+        let embedded = as_shown(&standing, true);
+        assert_eq!(embedded[0].label, None);
+        assert_eq!(
+            SourceFreshness {
+                label: None,
+                ..standing[0].clone()
+            },
+            embedded[0]
+        );
+    }
 
     #[test]
     fn a_refused_name_is_keyed_by_its_domain_and_the_log_stops_at_the_cap() {

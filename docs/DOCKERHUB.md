@@ -37,18 +37,18 @@ value it computes.
 Run these from the directory holding your app manifest and its data.
 
 ```sh
-docker pull mancube/dagpane:0.2.0
+docker pull mancube/dagpane:0.3.0
 
 # what version is in here
-docker run --rm mancube/dagpane:0.2.0 --version
+docker run --rm mancube/dagpane:0.3.0 --version
 
 # check an app without running it, and print the graph it would build
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.2.0 check /app/your-app.toml
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.2.0 graph /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.3.0 check /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.3.0 graph /app/your-app.toml
 
 # serve it to a browser on this machine
 docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
-  mancube/dagpane:0.2.0 serve /app/your-app.toml --origin http://localhost:8787
+  mancube/dagpane:0.3.0 serve /app/your-app.toml --origin http://localhost:8787
 ```
 
 `serve` binds every interface, which is what a container needs, and the socket behind the
@@ -121,8 +121,9 @@ interaction, never aggregated into a headline.
 
 | Tag | What it is |
 | --- | --- |
-| `0.2.0` | The current release. Immutable once published. |
-| `0.1.1` | The previous release: no `serve`, no authentication, and it stops gracefully on `SIGINT` only, so `docker stop` waits for `SIGKILL` unless the container was started with `--stop-signal SIGINT`. Immutable. |
+| `0.3.0` | The current release. Immutable once published. |
+| `0.2.0` | The previous release: `serve`, the built-in front door and graceful `SIGTERM`, without 0.3.0's `order_by`, column projection on refresh or `refused` freshness code. Immutable. |
+| `0.1.1` | An older release: no `serve`, no authentication, and it stops gracefully on `SIGINT` only, so `docker stop` waits for `SIGKILL` unless the container was started with `--stop-signal SIGINT`. Immutable. |
 | `latest` | The most recent non-prerelease. Moves. Pin the version for anything that matters. |
 
 There is no `0.1.0` image. That release's build failed on a static-linking assertion that

@@ -20,6 +20,539 @@ anywhere and no number here supports it.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-05
+
+A page whose data keeps changing.
+
+0.2.0 served an app to other people and followed its sources on a schedule; what it did not
+do well was the thing a schedule exists for — data that changes under an open page. A
+reordered export reran every cell, a column added upstream stopped the page following its
+data with nothing to say so, and nobody could price a change before it landed. 0.3.0 is
+ROADMAP item 8: `explain --replace-source` prices an upstream rewrite in a terminal;
+`order_by` makes a reorder free; a column added upstream is dropped and named instead of
+refused; a refusal is its own code and the page says what it is showing and why; `check` and
+the server say where a version check can be wrong; `examples/workshop/` walks all of it in
+seven acts, every count asserted in CI; and appends — still the known limit — are measured,
+with ADR-0013 deciding what is built next. Everything else below is the work since 0.2.0.
+
+### Changed
+
+- **A new column is not a new shape.** A refresh used to refuse new rows whose columns differed
+  from the app's in any way, so an upstream team adding one column stopped the page following
+  its data — silently, until a redeploy. New rows are now put in the shape the app holds: its
+  columns by name, in its order, each read as it holds them (`declared::project`, the
+  declaration's rule with the first read's columns standing in). A column added upstream is
+  dropped and named in the refresh's line (`dropped 1 undeclared column(s): channel`) and in
+  `explain --replace-source`; a reorder of columns is absorbed; an `int` column where the app
+  holds `float` (a CSV whose values all came out whole) is read as floats. A column the app
+  holds that is gone, renamed or retyped is still refused, by name, and the app keeps its
+  rows. In `crates/app/tests/churn.rs` an added column, or two swapped, now costs 0 cells and
+  0 panes; a dropped column, or an amount written as text, is refused. ADR-0011 §3 is amended.
+  A Parquet source with `columns = […]` never reads an added column at all, now tested. Unlike
+  a declared column, a held column blanked upstream (no value in any row, so read as another
+  type) is refused rather than read as nulls — an export bug is kept out, not shown as zeros.
+
+- **A refused refresh is said as one, on the wire and on the page.** `SourceError::Refused` is
+  new — the source answered and its rows were refused for their columns — and reaches a page as
+  the failure code `refused`, distinct from `unreadable` (an answer that would not parse). A
+  failing pane now reads "showing the rows from 14:02 · refresh failing since 14:05: sent rows
+  missing a column this page reads, or with one changed" in place of "as of 14:02 · refresh
+  failing": what it shows, since when, and why, in a code's words and never the server's error.
+  Over sockets (`crates/serve/tests/freshness.rs`) a refused refresh sends a status and no pane;
+  in Chromium (`reconnect.mjs`) the page keeps its number, says why, and clears once the source
+  sends rows it can read. A `[[source.column]]` declaration a read breaks, which was reported
+  as `unreadable`, is now `refused` too.
+
+- **Where a version check can be wrong, it is said.** `dagpane check` warns about a `sql` source
+  on a schedule with no `watch` (`manifest::cautions`), before it reads anything, so the warning
+  stands where the database is out of reach. A server logs once per source — again each time
+  an app is opened under `host` — an `http` source whose server sends no `ETag` or
+  `Last-Modified`, read whole every tick. `Version::is_known` tells the second case apart:
+  false only for `Version::unknowable`.
+
+- **`BoundSource` gains a public `order_by` field** (see below), so code that builds one by
+  hand names it — empty for none. `SourceError` gains `Refused`, so a match on it gains an arm.
+
+### Added
+
+- **What an append costs, measured, and ADR-0013.** `crates/app/tests/appends.rs` (ignored; run
+  in release) times a 1- and a 100-row append to app 21's orders at 20 thousand, 200 thousand
+  and a million rows, split into read, weigh and pass. The cost is the file, not the tail —
+  4.2 s at a million rows on one machine, about half read and half pass, 6% weigh — and is in
+  `BENCHMARKS.md`. ADR-0013, accepted with nothing built: read only the tail first (half the
+  cost, no change to a pass); fold the tail into mergeable aggregates only once the
+  differential oracle can check it; chunked digests declined.
+
+- **A workshop: a page whose data keeps changing, in seven acts** (`examples/workshop/`). One
+  manifest over 20,000 orders read every two seconds, and `upstream.py`, the upstream team, with
+  a subcommand per act: re-run the export, restamp an unread column, fix one order, rescale the
+  ranking column, lose the `ORDER BY` (then add `order_by`), add a column and drop one, land a
+  new day. For each, the `explain --replace-source` line that prices it and what the open page
+  does — act 7 included, every cell rerunning for a 100-row tail, as the known limit it is.
+  `examples/tools/verify.py` walks the acts in order in CI and fails if a count in the README
+  moves.
+
+- **`order_by` on a source: the same rows in another order are the same data.** `order_by =
+  ["order_id"]` sorts every read of a source — the compile and each refresh — ascending and
+  stably, nulls last, after its declaration and before anything weighs it, so an export whose
+  row order is not stable no longer reruns every cell and repaints its float totals: in
+  `crates/app/tests/churn.rs` a reversed rewrite of the 20,000 orders costs 7 cells and 5 panes
+  without it, and a reversed or interleaved one 0 and 0 with it. Rows already in order are not
+  copied; a float key is ordered totally, every NaN after every number.
+  `dagpane check` says a source is sorted and warns, with a count, when the key ties rows,
+  since those keep the file's order. Refused on a `push` source, for a column named twice, and
+  on a declared source for a column it does not declare. `dagpane_app::order` holds `sorted`
+  and `ties`.
+
+- **`dagpane explain --replace-source CELL=FILE`: what an upstream rewrite costs, before it lands.**
+  Reads FILE in place of a csv or file source's own file the way a scheduled refresh reads it
+  (the same format, columns read, declaration and shape check) and reports the pass and the
+  patch: nothing for the same data, a pass for new rows, the columns it ignored, and "not
+  applied" with the reason for a file a refresh would refuse (a column the app holds gone or
+  retyped). FILE is relative to the current directory, and one that is not a file fails the
+  command. `--json` carries it as `replaced_source`, with `ignored`. Exclusive with
+  `--change-column`; `--set` settles the controls first, as there. `Source::at_path` (a source
+  reading another file, every other setting kept) and `refresh::read_replaced` are what it
+  stands on.
+
+- **What a page costs when its data changes, measured and pinned.** `examples/apps/21-orders-churn.toml`
+  reads 20,000 orders (`examples/data/orders.csv`, from `generate_data.py`) through seven cells, each
+  through different columns. `crates/app/tests/churn.rs` rewrites the file each way an upstream team
+  does and asserts the cells that ran and the panes sent: an identical re-export, a restamped column
+  no cell reads, and a rescaled ranking column cost nothing; a fee fixed on a row the filters exclude
+  reruns two cells and sends nothing; one appended row reruns all seven and sends nothing; the same
+  rows in another order rerun all seven and send five, since a float sum taken in another order is
+  not bit-for-bit the same (0 and 0 with `order_by`); a column added or two swapped costs nothing,
+  and a dropped column or an amount written as text is refused. A count that moves fails CI.
+
+- **A pane says which table it reads** (the data-to-decision plan's K5). Under its age, the
+  bundled page labels each pane over a labelled source with the table, its version and when it
+  was made — *marts/revenue · v20261130T040000Z · made 30 Nov 04:00* — and marks *(withdrawn)* a
+  version its mart withdrew and that is read by its name.
+  - **Where a label comes from: the rows' own read.** The `lakeleto-provenance` and
+    `lakeleto-mart` headers of the `GET` that brought an `http` source's rows, or the
+    `lakeleto.provenance` footer a Parquet `file` load read. Never a second request, so a label
+    cannot name rows the page does not hold. `Source::load_labelled` returns the rows and their
+    `Label` (`dagpane-connect`); its default calls `load` and labels nothing, so a source of
+    your own needs no change. A label is never a reason to refuse rows: one that does not
+    parse, is longer than 256 characters (a table) or 64 (a version), or holds a control
+    character is left out, and the rows load.
+  - **On the wire: `SourceFreshness::label`** (`SourceLabel`: `table`, `version`, `withdrawn`,
+    `made_unix_ms`), left out when there is none, so an app whose sources say nothing sends the
+    bytes it sent before, and a page that predates it reads it as before. Beside it,
+    `BoundSource::loaded_label` and `SourceRefresh::Reloaded { label, .. }`. **Breaking** for
+    code that builds a `SourceFreshness`, `BoundSource` or `SourceRefresh::Reloaded`, or
+    destructures one without `..`.
+  - **The same rows promoted again move the label.** A mart version promoted with exactly the
+    rows of the one before builds no new rows and repaints nothing, and the page is told
+    (`source_status`) that its panes now read the new version. A read that finds the same rows
+    under the same label still tells nobody anything.
+  - **An embed is told no label.** It is still told, in the same frames, that its rows moved,
+    how old they are and whether a refresh is failing — a promotion of the same rows reaches it
+    as a new age — and nothing of the names of the tables behind it, which are the dashboard
+    author's to show on somebody else's site.
+  - **No link back.** The plan asked for one. A source's address, and the query that reaches it,
+    can hold a token and are the server's to know, so the label names the table and nothing
+    says where it lives.
+  - `dagpane refresh` names the table and version on a reloaded source's line, and `--json`
+    carries `label`.
+- `dagpane-host`: **`MemAppSource::withdraw`, which stops routing a name.** The next open of it
+  is refused as `HostError::UnknownHost`, as for a name never published, and nothing else moves:
+  another app is served as before, and a session already open keeps what it holds until it
+  closes. An app a second name still routes at keeps its bytes; with its last name they go, and
+  a fetch of its key is `HostError::NotFound`. Additive: for a control plane that deletes an app.
+- `dagpane-auth`: **`Access::Zone`, which reads an app's owner from the name it is served at.**
+  The named claim lists zones. A zone `acme` under the parent `example.com` opens every app served
+  one label or more under `acme.example.com` — `sales.default.acme.example.com` — and nothing
+  else: not `sales.default.globex.example.com`, not a name that only ends in the same letters,
+  not the zone's own name. It is for a host serving many owners' apps under one domain, where
+  `Access::Claim` would have to list every app and would read two owners' `sales` as one app.
+  A zone is one label — an owner's — so a claim naming `default.acme` opens nothing, not even
+  what is under it; the claim's other entries still count. There is no wildcard: an entry that
+  is not one lowercase DNS label opens nothing, `"*"` included, and an absent claim opens
+  nothing, as `Access::Claim`'s does. `Policy::check` refuses a zone
+  policy with no claim name or with a parent that is not a domain name. `Access::app_at` says
+  which name a door checks a token against, and `dagpane-serve`'s sign-in door now asks it: the
+  whole host name for zones, and the first label, as before, otherwise. Library only for now:
+  `dagpane host` has no flag for it yet. **A new variant of a public enum:** a `match` on
+  `Access` outside this crate with no wildcard arm needs an arm for it.
+
+- `dagpane-serve`: **viewing, counted a minute at a time, for a hosted plane to bill**
+  (`ee/docs/SAAS-DESIGN.md` §8, C8). `serve_host_metered` serves a fleet as
+  `serve_host_on_with` does and counts into a `Usage` who has each app open: a signed-in subject,
+  an embed token's `sub` — never the same viewer as a signed-in subject of the same name — or,
+  with no subject, each connection on its own. `usage::report` hands a `UsageSink` one `Report` a
+  minute: each app viewed, by the name it was opened at, and its distinct viewers. Aggregated in
+  the process — a count per app per minute, never a row per viewer — and nothing about what a
+  viewer did: a recompute is never counted. Every other entry point is unchanged and meters
+  nothing.
+
+- `dagpane-auth`: `Viewer::names(app)`, whether a token's claim lists an app by name rather than
+  opening it through `"*"` or a policy that admits any app — for a server whose names are
+  tenants, where a grant of all of them is never what a claim should carry.
+- **Embeds: an app framed inside another site's page, its inputs locked by a token**
+  (`SAAS-DESIGN.md` §4, C6). Under `dagpane host` only, and only beside the sign-in door: an
+  app whose embeds lock inputs must not open unlocked to anyone without a token.
+  - `dagpane-app`: `AppSession::resume_locked` opens a session with inputs fixed for as long as
+    it lasts, each admitted by `embed::admits` and by its control first. A `Set` naming a locked
+    input is `Rejected`; the opening frame names the locks and their values in `locked`, which is
+    omitted when empty, so every other session's opening frame is byte-identical.
+  - `dagpane-auth`: `EmbedPolicy` and `Embedded`, verified through the sign-in token's own
+    checks, then held to `app`, one `origin`, a `lock` object and a bounded lifetime.
+  - `dagpane-serve`: `Auth::embed`. A page opened with `?embed=<token>` is refused off its
+    origin (`Referer`, `Sec-Fetch-Dest`) and served with `frame-ancestors` naming it; its socket,
+    offering `dagpane.embed.<token>`, opens with the locks fixed. The page shows locked inputs
+    fixed and never saves them.
+  - `dagpane host --embed-jwks --embed-issuer --embed-audience [--embed-alg ES256]
+    [--embed-max-lifetime-secs 900]`. `run` and `serve` refuse the flags rather than ignore
+    them.
+
+- **`PushWindow::clock`** (`dagpane-connect`): the window's clock, the latest time a batch of
+  its columns was given at, whether the window took it or refused it. A batch appended now is
+  held from this time or later. The control plane takes a batch's time from it, so the time it
+  spools and records a batch at is the time the window holds it from.
+
+- **`Digest::to_hex` and `Digest::from_hex`** (`dagpane-core`): a digest's full 128 bits as 32
+  lowercase hex digits, and back. `Display` stays the short form for a log line. A digest kept
+  to compare later needs every bit, and as text, since no JSON number or database integer
+  holds them. `from_hex` takes exactly one spelling.
+
+- **`push` sources: rows an application sends, held in a bounded window** (`SAAS-DESIGN.md` §9's
+  B2; its Parquet half landed as decision D2).
+  - `push = { window = "24h", max_rows = 100000, coalesce = "5s" }` on a `[[source]]` that
+    declares its columns. Both bounds are required. A batch that would take the window over
+    `max_rows` is refused, naming the source and the cap, and nothing in it is kept. Batches older
+    than `window` leave as later ones arrive, in the order they came. An empty batch is
+    acknowledged and not held. `coalesce` is a day at most.
+  - A batch carries a `batch_id`. The same id with the same rows is dropped as a replay; with
+    different rows it is refused, naming the id. The window keeps each batch's digest beside its
+    id for as long as it holds the batch.
+  - The window is a `Source` like any other (`dagpane_connect::PushWindow`), read on the
+    `coalesce` schedule while anybody is viewing. **No viewers, no work, and no stale first
+    view:** batches that land while nobody is viewing are read before the first viewer back is
+    sent its opening frame, so it opens on them.
+  - `App::push(name)` is the window a program embedding dagpane appends to; every app over new
+    rows of the source shares it. Nothing in `run` or `serve` appends, and `dagpane check` says so.
+    The hosted ingest API that would (`SAAS-DESIGN.md` C5) is not in this repository.
+
+- **A viewer who stops reading is sent one merged update when they read again** (`SAAS-DESIGN.md`
+  §9's B4).
+  - After the frames a refresh sends, the server writes a ping as a read receipt, and takes no
+    further refresh until it is answered.
+  - The channel a connection takes refreshes from keeps only the newest, so the passes that land
+    meanwhile wait. When the client has read that far they arrive as one pass: the newest view of
+    every pane that moved, and each source's age its own. They never come as every frame in
+    between, piled up behind a client that is not reading.
+  - A viewer's own interactions are never held back.
+  - A client that never answers meets the ping deadline as any other would. With no deadline
+    configured, its receipt holds refreshes back for 30 s, and then the next goes out.
+
+- **`dagpane check --embed-lock <input>`: does a locked input keep every pane to its holder's
+  rows?** (`SAAS-DESIGN.md` §9's B3.) An embed token fixes an input to one customer's value.
+  A pane is protected only if every way a source's rows reach it passes through an `eq` filter
+  on that input. This is **dominance**, not reachability: a pane downstream of the lock with
+  a second way in fails, naming both paths.
+  - A row read (`from`, `join`) is restricted only by an `eq` filter on the lock at a later
+    step, so a join after the filter goes around it.
+  - A value read (a filter `param`, a derived column's `$name`) is never restricted. A total
+    over every row has seen them all.
+  - `sql` cells are held to the same rule.
+  - A filter that `skip_when`s at some value gets a note and the check still passes: which
+    values tokens will carry is not in the manifest. **`dagpane_app::embed::admits(app, lock,
+    value)`** refuses a lock to such a value (`LockRefused`), comparing as the filter does, and
+    fails closed on a name that is not an input or an app whose edges were not recorded. It
+    is the call a token issuer must make at mint, and a runtime when a locked session opens;
+    nothing in this repository issues tokens yet, so nothing calls it yet.
+  - The compiler records what each cell reads (`App::flow`), and `dagpane_app::embed::check`
+    is the check. Repeat the flag for each input a token locks.
+
+- **A page says how old its numbers are, and when a source stops answering**
+  (`SAAS-DESIGN.md` §9's B1).
+  - **`source_status`**, a new server message, says a source started failing, failed for a
+    different reason, or recovered — or that the viewer's view moved onto new rows that changed
+    none of its panes, with their age. Sent once per change, so a source failing for an hour for
+    one reason costs two frames. It carries no panes and starts no pass. The opening frame carries the same for
+    every source (`init.freshness`), so a viewer arriving mid-failure is told by it alone —
+    under `host` too, where a schedule nobody watches stops: the next one starts from what the
+    last knew.
+  - **The reason is a code** (`FailureReason`: `unreachable`, `unreadable`, `misconfigured`,
+    `over_budget`, `internal`) and never the error, which names hosts, paths and queries. The
+    full error still goes to the server's log.
+  - **`reloaded` carries `freshness`**: the version and read time of the rows it repaints. The
+    age is the view's, so every viewer of an app is labelled with the same one.
+    **Each pane carries `sources`**, the `[[source]]`s whose rows reach it, derived from the
+    graph.
+  - **The bundled page labels each pane** "as of 14:02" (with the date when it is not today),
+    dims a failing pane's last good value
+    with "refresh failing", and shows "never loaded · could not be reached · retrying every
+    60 s" in place of a value that never arrived.
+  - **A scheduled source that declares its columns can start without its rows.** When its first
+    read fails as unreachable or unreadable, the app compiles against the declaration, its
+    panes say "never loaded", and its schedule reads it until it can (`BoundSource::unread`).
+    Without a declaration or a schedule, or for a source no retry can fix, a failed first read
+    fails the compile as before. `dagpane check` and `dagpane export` fail on such a source,
+    naming it: a check that passed over rows it could not read would pass a deploy whose panes
+    open empty, and a bundle has no schedule to read it later.
+
+- **Where a source's requests go, when its caller decides** (`dagpane_connect::network`, behind
+  `http`). Two seams for a host that fetches URLs other people name; a self-hosted binary uses
+  neither and behaves as before.
+  - **`Resolve`.** `HttpSource::with_resolver` and `BucketSource::with_resolver` find a host's
+    addresses through the caller's resolver and connect only to what it returns: nothing
+    resolves the name a second time, the URL's host still goes in `Host` and the TLS name, and a
+    redirect is resolved through it again. A source with a resolver uses no proxy, which would
+    resolve the name itself. A resolver answers with addresses or a `ResolveError`: `Refused` (an
+    address the caller does not reach) is `SourceError::Misconfigured`, which a schedule does not
+    retry; `Failed` (a lookup that failed or timed out) is `Unreachable`, which it does.
+  - **`Credential`.** `HttpSource::with_bearer` reads its bearer token from the caller's store
+    at each request, so a rotation reaches the next one; it takes the place of `bearer_env`, and
+    the same `https://`-or-loopback rule applies.
+- **Declared source columns** (USER-JOURNEY B6). `[[source.column]]` entries (`name`, and
+  `type` of `int`, `float`, `text` or `bool`) on any source declare the columns its rows must
+  have, and every read is held to them: the one the app compiles against and each refresh's.
+  - **Refused, by name.** A read missing a declared column, or holding one as another type, is
+    refused, naming the column, the declared type and the columns the read has. At compile,
+    `dagpane check` fails; at refresh, the rows the app had keep serving, as for any failed read.
+  - **Added is not refused.** The app is compiled against the declared columns, in the declared
+    order, so a column a producer adds is dropped and reported — by `dagpane check`, and by each
+    refresh, in its line and its JSON (`undeclared`) — and a reordered read is put back in
+    order. Without a declaration a refresh still refuses any change to a source's columns.
+  - **What a CSV infers is not refused.** An `int` column where `float` is declared — whole
+    numbers in that export — is read as floats, and a column with no value in any row as nulls
+    of the declared type.
+  - **The reader is told first.** A CSV reads a column declared `text` as written, so a zip
+    code keeps its leading zero — `file`, `http`, `bucket` and the browser export alike
+    (`CsvOptions` in `dagpane-connect`). A Parquet source that names no `columns` reads only
+    the declared columns, so an undeclared one is never read or refused; one that names
+    `columns` must name every declared column. A bucket's declared columns are softer than
+    `columns`: a CSV object under the prefix is read whole, and a Parquet object with no ETag is
+    fetched whole and decodes only them.
+  - Held in `dagpane-app`, on the rows, so `file`, `http`, `sql`, `bucket` and rows a host
+    supplies meet the same check — after what their readers refuse first: a Parquet column
+    dagpane does not map that `columns` names, and under a bucket's `select = "all"` an object
+    whose columns as read differ from the first object's. An `int` column declared `text` from
+    a source whose types are its own (Parquet, SQL) is refused. Column names from the data are
+    capped in its messages.
+    `crates/app/tests/declared.rs` holds one test per exit criterion.
+
+- **Bucket sources** (USER-JOURNEY B5). `bucket = { uri = "s3://acme-lake/marts/orders_daily/" }`
+  reads the objects under a prefix of an S3-compatible store, behind a `bucket` feature that is
+  off by default like `http`.
+  - **Which objects.** `select = "newest"` (the default), `"all"` (concatenated in key order, of
+    one format and one set of columns and types — a mismatch is refused naming the object and
+    the column), or `"key"` (the one object the URI names, by `HEAD`). `match` picks objects by
+    name with `*` and `?`; without one, names starting `_` or `.` are skipped.
+  - **`ready = "_SUCCESS"`.** The listing is a version only when the marker is present and no
+    older than every object selected; mid-publish, the app does not compile and a refresh keeps
+    what it has, as for a source that is unreachable. It closes a half-published prefix when the
+    publisher removes the marker before it changes the prefix and writes it after the objects. A
+    marker beside a prefix that ends part-way through a name (`m/part-`) is found by `HEAD`.
+  - **Versioned by its listing**: the digest of each selected object's key, ETag, size and time,
+    and the marker's. One `ListObjectsV2` a poll, no object bytes.
+  - **Reads.** Whole objects, or — for a Parquet object with `columns` — its footer and those
+    columns' chunks by ranged `GET`s, through the same reader as a file read by its columns.
+    Ranges up to 1 MiB apart are read with one request — the smallest gaps first, and only as
+    far as the gaps read through still fit `max_bytes` — and the footer is read with one request
+    for the object's last 64 KiB (a quarter of `max_bytes`, the footer's share, when that is
+    less): two columns over ten row groups are two requests, not ten. Those last bytes count
+    against `max_bytes` with the chunks, and a limit under the 8 bytes a Parquet file ends in is
+    refused before any request. A column larger than the gap between two named ones is never
+    read through.
+    Every `GET` sends `If-Match` with the listed ETag, so an object replaced mid-read is refused
+    and retried, not misread. An object a store gives no ETag cannot be read by its `columns` —
+    its ranges cannot be pinned to one version — so that read is refused, and reading it whole
+    means removing `columns`. An object whose `HEAD` gives neither an ETag nor a time has a
+    version that never repeats, so every refresh reads it. `max_bytes` is a running budget across the objects
+    selected — each may read and hold what the ones before it have not — so a small object
+    beside a large one is never starved. A key, a listing and a store's error message are the
+    store's text: every error's reason is capped and kept to one line.
+  - **Credentials** are the names of environment variables (`access_key_env`,
+    `secret_key_env`, `session_token_env`), read at each request; none named means unsigned
+    requests, for a public bucket. Signed with SigV4, written here (`hmac`, `sha2`) and checked
+    against AWS's documented examples; never sent over plain `http` to another machine; never
+    in `describe`, `Debug` or an error.
+  - Tests: B5's exit tests against a stand-in for S3 on localhost (an unmoved prefix keeps its
+    version and reads no object bytes; a new object moves it; an old marker yields none; `all`
+    over two shapes is refused by object and column; `describe` shows the bucket and prefix
+    only), plus listing pagination, `key`, an object replaced mid-read, a Parquet object read by
+    its columns (ranged and `If-Match` throughout), credentials read per request and rotated,
+    and an app compiled over a bucket.
+- **Parquet sources** (decision D2, `docs/data-to-decision-D2-dagpane-parquet.md` at the
+  repository root). `file = { path = "marts/revenue.parquet" }` — or any path with
+  `format = "parquet"` — and `http = { url = "…", format = "parquet" }` read Parquet directly,
+  so a dashboard over a mart no longer needs a running Lakeleto to translate it into CSV.
+  - **Types.** Integers (an unsigned 64-bit value past `i64::MAX` is refused, never wrapped),
+    floats, decimals up to 128 bits (as floats), booleans and strings map as they read. Dates
+    and timestamps become ISO-8601 text, which a line pane's date axis plots. Nested, binary,
+    time-of-day, duration and interval columns are refused with the column named.
+  - **Two codecs.** Snappy and zstd (and none) — what Lakeleto and shapeshift write. Any
+    other codec, and the `DELTA_BYTE_ARRAY` encoding, is refused with the column named, before a
+    page is read.
+  - **Bounded.** A million rows and 256 MiB by default (`dagpane_connect::DEFAULT_MAX_ROWS`,
+    `DEFAULT_MAX_BYTES`; the HTTP body cap is now the same constant). The footer's row count,
+    the file's size and an estimate of what the frame will hold are checked before anything is
+    decoded; the row count is the row groups' sum, and a header that disagrees with it is
+    refused as malformed. Rows are then decoded one row group at a time, in batches sized from
+    the longest dictionary value, and a running total of what the frame holds is checked after
+    every batch. Text is counted the way the Arrow backend stores it: each dictionary a batch
+    hands over once when the column stays dictionary-encoded, every copy when it will not. The
+    total is counted from what decoding produces, not from the footer, so a footer that
+    understates its sizes gets past the estimate and is still stopped.
+  - **Provenance from the footer.** `dagpane_connect::parquet::provenance_file` (and
+    `FileSource::provenance`) read Lakeleto's `lakeleto.provenance` entry — the table's name,
+    when it was made, its row count — without touching a row.
+  - **On in a released binary**: a `parquet` feature on `dagpane-connect` (off there, as the
+    crate's rule requires), on by default in `dagpane-app` and `dagpane-cli`, bringing the
+    Arrow backend with it. It is a file reader with no network reach, so the "no HTTP client, no
+    database driver in a default build" invariant is unchanged. A build without it refuses a
+    `.parquet` source by naming the feature, at compile time — never as an unknown extension,
+    never as CSV.
+  - **Not in the browser build.** `dagpane-wasm` reads CSV: it is handed text, its frames use
+    the plain `Table` backend (a string a cell, so repetitive text is refused far sooner than
+    under Arrow), and zstd's cost in WASM is unmeasured. An in-memory `BytesSource` refuses
+    Parquet and says where it is read.
+  - **Limits in the manifest.** `max_rows` and `max_bytes` on a `file` or `http` source, e.g.
+    `file = { path = "marts/revenue.parquet", max_rows = 2_000_000, max_bytes = 536_870_912 }`.
+    On a CSV `file` both are refused, since a CSV is read whole and nothing keeps them. On an
+    `http` source `max_bytes` caps the body of either format, CSV included, and `max_rows` is
+    Parquet only. Zero is refused as a typo.
+  - **Only the columns named** (USER-JOURNEY A3). `columns = ["day", "region", "revenue"]` on
+    a Parquet `file` or `http` source reads those, in that order. The rest are never decoded,
+    surveyed or counted, so the estimate, the page budget and the batch are the named columns'
+    alone, and a column the reader would refuse — nested, binary, gzip, `DELTA_BYTE_ARRAY`, a
+    page too large for the limit — no longer refuses the file when it is not named. A file
+    refused whole for a column dagpane does not map now says `columns` reads around it. A file
+    is read **by its columns**: the footer first, checked and able to refuse the load on its
+    own, then only the named columns' chunks, and `max_bytes` holds those, so a file far over
+    the limit loads when the columns named are small (an 8 MB file read for one column of it:
+    a 45 KB peak under a 1 MiB limit). An `http` body is still fetched whole and held to
+    `max_bytes`. A name the file does not have is
+    refused when the app compiles, with the nearest name it does have; an empty list, a name
+    given twice, and `columns` on a CSV are refused too. In the library:
+    `FileSource::with_columns`, `HttpSource::with_columns`, and a `columns` argument on
+    `dagpane_connect::parquet::{load_file, load_bytes, schema_file, schema_bytes}` (`None` for
+    every column). Measured in `tests/parquet_memory.rs`: three of a 300-column file's columns
+    load at a 1.06 MB peak under a 16 MiB limit the whole file is refused against.
+  - **Column names in errors are capped.** A refusal that names a column shows at most 64
+    characters of it, with control characters replaced: a name is the file's own text, and a
+    file should not be able to flood a log line or forge another one. The frame keeps the name
+    whole.
+  - Tests: every type with nulls; Snappy, zstd and none reading to one digest; each refusal by
+    name; a 200-column table refused from its footer; one 16 KiB string × 20,000 rows held
+    under 8 MiB as a dictionary; text repeated past the dictionary threshold refused; a chunk
+    that falls back from dictionary to PLAIN; several row groups; footers that lie — a header
+    row count under its row groups', and text sizes understated past the estimate — refused;
+    a Parquet body over HTTP; and
+    `crates/app/tests/parquet_parity.rs`, an app over a Parquet file rendering every pane
+    exactly as the same rows as CSV do, before and after an interaction.
+- **`http` sources can send a bearer token from the environment.**
+  `http = { url = "…", bearer_env = "DATA_TOKEN" }` reads the variable at each request and
+  sends `Authorization: Bearer <value>`, on the `HEAD` a refresh asks first and on the `GET`.
+  - The manifest names the variable and never holds the token, so a manifest can be committed
+    and a URL can be pasted.
+  - A rotated token is picked up by the next refresh, with nothing recompiled.
+  - An unset or empty variable is a `Misconfigured` error naming it, not retried, and no
+    unauthenticated request is sent in its place.
+  - Refused at compile time over `http://` to anything but this machine: a token in clear
+    text across a network is a token given to everyone on the path. Loopback is decided on
+    the URL's text, never by DNS.
+  - A credentialed `http://` request (to this machine, the only plain-http case allowed) goes
+    direct, ignoring `HTTP_PROXY`/`ALL_PROXY`: the proxy would get the token in clear text.
+    Over `https://` the environment's proxy is still used, since it only tunnels.
+  - A redirect never carries the token on (`RedirectAuthHeaders::Never`, set explicitly).
+- **A line pane's `x_column` can hold dates.** A text column whose every value is an ISO-8601
+  date or timestamp (`2026-11-09`, `2026-11`, `2026-11-09T12:00:00Z`, with an optional offset)
+  is plotted against time, so a missing month is a gap in the line rather than two months
+  drawn side by side. One value that is not a date fails the pane and names the row. No date
+  type was added to the engine, and the wire format is unchanged: the pane sends seconds
+  since 1970-01-01 UTC.
+
+### Changed
+
+- **A page `dagpane host` serves may be framed by its own origin and no other**
+  (`Content-Security-Policy: frame-ancestors 'self'`), unless it is opened with an embed token.
+  A host's pages were framable by any site; one that frames them on purpose now does it through
+  an embed token, which names the site.
+- **A pushed source's `window` is at most seven days** (`"7d"`, or `"168h"`, `"10080m"`,
+  `"604800s"`). A manifest with a longer window is refused by name when it is loaded, as a
+  `coalesce` over a day already is. A window is what a live page shows; a longer history belongs
+  in a table that a writer lands and a file or Parquet source reads.
+
+### Fixed
+
+- **A client that read one ping can no longer answer the next without reading it.** A ping's
+  payload was its sequence number plus a key fixed per connection, so after reading one a
+  client could work out every later one by adding one, and answer a ping deadline or a read
+  receipt it had not read. Each ping now carries its number and its HMAC-SHA256 (`ring`, already
+  in the tree) under a key drawn per connection from the operating system's random source, and
+  an answer whose tag does not verify answers nothing. The payload is 40 bytes.
+
+- **A source that changed while it was being read is read again.** A forced refresh, and the
+  compile, asked a source its version *after* loading its rows. A write landing between the
+  two stored a version newer than the rows, and every later refresh found nothing changed: the
+  pane kept the old rows until the source moved again. Both now ask first, as an ordinary
+  refresh always did, so such a write costs one extra read instead.
+
+- **A Parquet source admits every allocation before it is made.** The parquet crate trusts
+  what it parses. It reserves room for as many list elements as a footer claims, and for as
+  many bytes as a page header says a page decompresses to, before reading either. A 22-byte
+  file whose schema claimed 2³¹ elements made it ask for 192 GiB. That allocation failed and
+  aborted the process, which through an `http` source was one response away. Now, in order:
+  - **The footer is walked first** by a small compact-protocol reader
+    (`crates/connect/src/parquet/thrift.rs`). Every list is checked against the bytes that
+    would have to hold it, and what the parse will build is counted. Nesting past 32 levels,
+    of structs and of lists, sets and maps alike, is refused, so the walk itself cannot
+    exhaust the stack. More than a quarter of the byte limit is refused, so
+    `provenance_file` and `provenance_bytes` are covered too.
+  - **Every page header is read before any page is decompressed**:
+    - each chunk must lie inside the file, and its pages inside the chunk;
+    - the pages must add up to the row group's rows;
+    - each data page's own encoding is checked, since a footer can hide `DELTA_BYTE_ARRAY`;
+    - the pages decoding holds at once must fit in a quarter of the limit.
+
+    A negative chunk offset, which made the crate's page reader panic, is malformed.
+  - **The estimate counts what the pages hold, not what the footer says.** A plain text
+    column whose pages are dictionary-encoded expands by how often each value repeats, which
+    no header says. It was assumed from the average dictionary value, and a file could beat
+    that average: one 4 KiB value on half the rows among 5,000 short ones. Such a column is
+    now measured by a pass over its keys, and refused before the frame exists.
+  - **The frame's text buffers are sized once.** `ColumnHint` gains `bytes`, an upper bound on
+    a text column's bytes. The Arrow backend uses it instead of twelve bytes a value and
+    doubling, which could leave twice the data allocated and copy it at each growth. That
+    includes the columns this reader renders as text: a date at its widest, 16 bytes (a year
+    outside 0–9999 is written in full); a timestamp at 30, whatever its unit; an all-null
+    column at none.
+  - **Batches are sized from the page survey**, so plain text is bounded as well as
+    dictionary text. Each batch is counted before it is pushed, so the frame never passes the
+    limit, even by one batch.
+
+  `tests/parquet_memory.rs` measures the peak with a counting global allocator. Against the
+  previous reader:
+  - **the 22-byte footer:** a process abort, now 192 bytes;
+  - **a page header claiming 120 MiB:** 15.1× the limit, now 2 KB;
+  - **the uneven text:** 2.78×, now 0.03×;
+  - **12 MiB of plain text that loads:** 1.39×, now 0.94×.
+
+  Every case, admitted or refused, stays under twice the limit.
+- **What the bound above left open, closed:**
+  - **A Parquet file is read once.** The footer used to be read twice: once to walk it and
+    once by the parquet crate. A file rewritten in between could hand the crate a footer the
+    walk never saw. It is now parsed from the walked bytes. A file is read whole, capped at its
+    limit, before anything is checked — a CSV already was — so what is checked is what is
+    decoded.
+  - **Text is counted the way the builder stores it.** `FrameBuilder` gains `layout()`: a
+    `Layout::Columnar` for the Arrow backend, and a `Layout::PerCell` with its slot sizes for
+    `TableBuilder`. The default is the costlier `PerCell`. Into a `TableBuilder`, one 16 KiB
+    string on 20,000 rows under an 8 MiB limit had been counted as a dictionary and loaded all
+    of it: a 328 MB peak, 39× the limit. It is now refused from its keys at 39 KB, and what a
+    `TableBuilder` load admits, its `memory_size` holds within the limit.
+  - **At most one page a column chunk may hold no rows** (an index page, an empty data page).
+    Millions of them made checking and decoding cost time out of proportion to the rows.
+- `crates/core/src/expr.rs`: a redundant borrow in a `format!` argument, flagged by clippy
+  0.1.97.
+- `crates/app/tests/sql_parity.rs`: a row tuple type named, for clippy 0.1.97's
+  `type_complexity` under `--all-features`.
+
 ## [0.2.0] — 2026-10-22
 
 An app served to other people, and a manifest that can say more.

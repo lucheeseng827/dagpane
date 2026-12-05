@@ -10,7 +10,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dagpane_connect::{HttpSource, Source, SourceError};
 use dagpane_core::frame::{FrameBuilder, TableBuilder};
@@ -45,10 +45,12 @@ impl Reply {
     }
 }
 
-/// A server that answers every request the same way, and counts them.
+/// A server that answers every request the same way, counts them, and keeps the
+/// `Authorization` header each one carried.
 struct Server {
     addr: SocketAddr,
     requests: Arc<AtomicUsize>,
+    authorization: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 impl Server {
@@ -57,6 +59,8 @@ impl Server {
         let addr = listener.local_addr().unwrap();
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = requests.clone();
+        let authorization = Arc::new(Mutex::new(Vec::new()));
+        let seen = authorization.clone();
 
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -71,15 +75,23 @@ impl Server {
                 if reader.read_line(&mut request_line).is_err() {
                     continue;
                 }
+                let mut auth = None;
                 loop {
                     let mut line = String::new();
                     match reader.read_line(&mut line) {
                         Ok(0) => break,
                         Ok(_) if line == "\r\n" || line == "\n" => break,
-                        Ok(_) => {}
+                        Ok(_) => {
+                            if let Some((name, value)) = line.split_once(':') {
+                                if name.eq_ignore_ascii_case("authorization") {
+                                    auth = Some(value.trim().to_string());
+                                }
+                            }
+                        }
                         Err(_) => break,
                     }
                 }
+                seen.lock().unwrap().push(auth);
 
                 // A HEAD gets the headers and no body, which is the whole point of asking.
                 let head = request_line.starts_with("HEAD");
@@ -98,7 +110,15 @@ impl Server {
             }
         });
 
-        Server { addr, requests }
+        Server {
+            addr,
+            requests,
+            authorization,
+        }
+    }
+
+    fn authorization(&self) -> Vec<Option<String>> {
+        self.authorization.lock().unwrap().clone()
     }
 
     fn url(&self) -> String {
@@ -108,6 +128,16 @@ impl Server {
     fn requests(&self) -> usize {
         self.requests.load(Ordering::Relaxed)
     }
+}
+
+#[test]
+fn without_bearer_env_no_authorization_is_sent() {
+    let server = Server::start(Reply::ok(SALES));
+    HttpSource::new(server.url())
+        .unwrap()
+        .load(builder())
+        .unwrap();
+    assert_eq!(server.authorization(), vec![None]);
 }
 
 #[test]
@@ -264,4 +294,56 @@ fn an_error_never_carries_the_query_string() {
     let err = source.load(builder()).unwrap_err();
     assert!(!err.to_string().contains("hunter2"), "{err}");
     assert!(err.to_string().contains("?***"), "{err}");
+}
+
+/// A Lakeleto export says which table and version its rows are in two headers, and the load
+/// that read the rows reads them: the label is the label of the rows it came with.
+#[test]
+fn a_lakeleto_export_labels_the_rows_it_sent() {
+    let server = Server::start(
+        Reply::ok(SALES)
+            .with(
+                "lakeleto-provenance",
+                r#"name="marts/revenue/v20261130T040000Z", created_at_ms=1795996800000, rows=2"#,
+            )
+            .with(
+                "lakeleto-mart",
+                r#"version="v20261130T040000Z", state="promoted""#,
+            ),
+    );
+    let source = HttpSource::new(server.url()).unwrap();
+    let loaded = source.load_labelled(builder()).unwrap();
+    assert_eq!(loaded.frame.rows(), 2);
+    assert_eq!(
+        loaded.label,
+        Some(dagpane_connect::Label {
+            table: Some("marts/revenue".into()),
+            version: Some("v20261130T040000Z".into()),
+            withdrawn: false,
+            made_unix_ms: Some(1_795_996_800_000),
+        })
+    );
+    assert_eq!(
+        server.requests(),
+        1,
+        "one request for the rows and their label"
+    );
+
+    // A server that says nothing of itself: rows, and no label.
+    let plain = Server::start(Reply::ok(SALES));
+    let loaded = HttpSource::new(plain.url())
+        .unwrap()
+        .load_labelled(builder())
+        .unwrap();
+    assert_eq!(loaded.frame.rows(), 2);
+    assert_eq!(loaded.label, None);
+
+    // A header that will not parse is no label, and never a failed load.
+    let garbled = Server::start(Reply::ok(SALES).with("lakeleto-mart", r#"version="unterminated"#));
+    let loaded = HttpSource::new(garbled.url())
+        .unwrap()
+        .load_labelled(builder())
+        .unwrap();
+    assert_eq!(loaded.frame.rows(), 2);
+    assert_eq!(loaded.label, None);
 }

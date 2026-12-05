@@ -168,6 +168,7 @@ impl Source for SqlSource {
             let hint = ColumnHint {
                 rows: Some(rows.len()),
                 distinct: None,
+                bytes: None,
             };
             let col = into.begin_column(name, column_ty, hint);
             plan.push((col, column_ty, ty.clone()));

@@ -41,10 +41,12 @@
 #![deny(missing_debug_implementations)]
 #![deny(missing_docs)]
 
+mod embed;
 mod error;
 mod jwks;
 mod policy;
 
+pub use embed::{embedded, origin, EmbedPolicy, Embedded, EMBED_SUBPROTOCOL_PREFIX};
 pub use error::AuthError;
 pub use jwks::{Jwks, JwksError};
 pub use policy::{bearer, Access, Algorithm, Policy, Viewer, AUTH_SUBPROTOCOL_PREFIX};

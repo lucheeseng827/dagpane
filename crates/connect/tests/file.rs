@@ -43,9 +43,9 @@ fn a_csv_loads_with_its_types_decided_by_its_values() {
 #[test]
 fn an_extension_this_build_does_not_read_is_refused_rather_than_guessed() {
     let dir = tempfile::tempdir().unwrap();
-    let parquet = write(dir.path(), "s.parquet", "PAR1");
+    let sheet = write(dir.path(), "s.xlsx", "PK");
 
-    let err = FileSource::of_path(&parquet).unwrap_err();
+    let err = FileSource::of_path(&sheet).unwrap_err();
     assert!(matches!(err, SourceError::Misconfigured { .. }), "{err:?}");
     assert!(
         !err.is_retryable(),
@@ -54,6 +54,25 @@ fn an_extension_this_build_does_not_read_is_refused_rather_than_guessed() {
 
     // And the extension is what decides, not the content: a `.csv` is read as CSV.
     assert!(FileSource::of_path(write(dir.path(), "s.csv", SALES)).is_ok());
+}
+
+/// `.parquet` is Parquet in every build. One built without the `parquet` feature says so by
+/// name when asked to read it — never "unknown extension", never CSV.
+#[test]
+fn a_parquet_path_is_parquet_whether_or_not_this_build_reads_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = FileSource::of_path(write(dir.path(), "s.parquet", "PAR1")).unwrap();
+    assert_eq!(source.format(), dagpane_connect::file::FileFormat::Parquet);
+    let err = source
+        .load(Box::new(dagpane_core::frame::TableBuilder::new()))
+        .unwrap_err();
+    if cfg!(feature = "parquet") {
+        // Four bytes are not a Parquet file.
+        assert!(matches!(err, SourceError::Unreadable { .. }), "{err:?}");
+    } else {
+        assert!(matches!(err, SourceError::Misconfigured { .. }), "{err:?}");
+        assert!(err.to_string().contains("`parquet` feature"), "{err}");
+    }
 }
 
 #[test]

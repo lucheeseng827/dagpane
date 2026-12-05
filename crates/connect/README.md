@@ -60,20 +60,24 @@ representation and the source fills it directly, so nothing in between materiali
 for somebody else to convert — which is where the measured memory win on the bundled example
 comes from. `BENCHMARKS.md` has the figures.
 
-## The three sources
+## The four sources
 
 | implementation | feature | how it versions itself | where an equal version can lie |
 |---|---|---|---|
 | `FileSource` | always | modification time and length | a rewrite inside the filesystem's timestamp granularity that leaves the length identical |
 | `HttpSource` | `http` | `ETag`, else `Last-Modified` | a server that sends a wrong validator. With none at all the source reports a version that never repeats, so it reloads every tick rather than risk the stale answer |
 | `SqlSource` | `sql` | row count, plus the `max` of a watched column | an `UPDATE` that moves no row count — which is why `watching("updated_at")` is advice and not an option |
+| `BucketSource` | `bucket` | the digest of the selected listing: key, ETag, size and time of each object selected, and of the `ready` marker — one `ListObjectsV2`, no object bytes | nowhere a listing is honest (an S3 ETag is derived from the content). The weak direction is the other one: a listing taken mid-publish is a real version of an incomplete prefix. `ready = "_SUCCESS"` closes it when the publisher removes the marker before it changes the prefix and writes it after the objects; one that deletes objects and leaves the marker leaves a marker newer than what remains |
 
-`http` and `sql` are off by default because the invariant they weaken was worth something: *a
-data-app runtime that can phone home is not one anybody self-hosts.* What makes weakening it
-acceptable is the shape rather than the intention — one crate, both clients `optional`, both
-features off, and the resolution checked rather than the manifest. Both present a **blocking**
-API — `ureq` rather than `reqwest`, and the synchronous `postgres` client — so a source that
-reads a network does not oblige anything below `crates/serve` to become async.
+`http`, `sql` and `bucket` are off by default because the invariant they weaken was worth
+something: *a data-app runtime that can phone home is not one anybody self-hosts.* What makes
+weakening it acceptable is the shape rather than the intention — one crate, every client
+`optional`, every feature off, and the resolution checked rather than the manifest. All present
+a **blocking** API — `ureq` rather than `reqwest`, and the synchronous `postgres` client — so a
+source that reads a network does not oblige anything below `crates/serve` to become async.
+`bucket` is `ureq` too: S3's API is three request shapes (list, `HEAD`, ranged `GET`), signed
+here with SigV4 (`hmac` and `sha2`) and checked against AWS's documented examples, so it needs
+no SDK and no async runtime.
 
 ## The ordering rule: a version is taken after the load
 
@@ -134,6 +138,7 @@ assert_eq!(source.version()?, before);   // nothing touched it, so nothing is re
 ```sh
 cargo test -p dagpane-connect
 cargo test -p dagpane-connect --features http
+cargo test -p dagpane-connect --features bucket,parquet   # against a stand-in for S3 on localhost
 DAGPANE_TEST_PG_URL=postgres://user@127.0.0.1:5432/postgres \
   cargo test -p dagpane-connect --features sql
 ```

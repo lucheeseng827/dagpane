@@ -568,11 +568,68 @@ async function anExpiredSessionIsAskedToSignIn() {
   }
 }
 
+// A refresh whose rows lost a column the page reads is refused: the page keeps the number it
+// had, says the rows are older and why, and once the source sends rows it can read — here, with
+// a column added that nobody reads — shows the new number and says nothing more.
+const REFUSAL_PORT = 8795;
+const TOTAL = "(document.querySelector('.pane .body')?.textContent || '')";
+const AGE = "(document.querySelector('.pane .age')?.textContent || '')";
+
+async function aRefusedRefreshIsSaidOnThePage() {
+  console.log("\na page whose source loses a column it reads");
+
+  const dir = mkdtempSync(join(tmpdir(), "dagpane-refused-"));
+  writeFileSync(join(dir, "live.toml"), LIVE);
+  writeFileSync(join(dir, "sales.csv"), rows(10));
+  const live = spawn(DAGPANE, [
+    "run", join(dir, "live.toml"), "--port", String(REFUSAL_PORT),
+  ], { stdio: "ignore" });
+
+  try {
+    let up = false;
+    for (let i = 0; i < 200 && !up; i++) {
+      try { up = (await fetch(`http://127.0.0.1:${REFUSAL_PORT}/`)).ok; } catch { await sleep(50); }
+    }
+    if (!up) { bad("the server starts", "it never began serving"); return; }
+
+    await call("Page.navigate", { url: `http://127.0.0.1:${REFUSAL_PORT}/` });
+    if (!(await until(`${AGE}.startsWith('as of')`, 10000, "the pane is labelled with its age")))
+      return;
+    const before = await evaluate(TOTAL);
+
+    writeFileSync(join(dir, "sales.csv"), "region,value\nr0,1.0\n");
+    if (!(await until(`${AGE}.includes('refresh failing since')`, 10000,
+      "the page says the refresh is failing"))) return;
+    const age = await evaluate(AGE);
+    if (age.startsWith("showing the rows from ") && age.includes("missing a column this page reads"))
+      ok("it says it is showing older rows, and why");
+    else bad("it says it is showing older rows, and why", `the label read: ${age}`);
+    if ((await evaluate(TOTAL)) === before) ok("the number it had stays on screen");
+    else bad("the number it had stays on screen", `it became: ${await evaluate(TOTAL)}`);
+    if (await evaluate("document.querySelector('.pane').classList.contains('stale')"))
+      ok("the pane is marked stale");
+    else bad("the pane is marked stale", "no `stale` class");
+
+    writeFileSync(
+      join(dir, "sales.csv"),
+      "region,amount,channel\n" +
+        Array.from({ length: 40 }, (_, i) => `r${i % 4},${i * 10}.0,web\n`).join(""),
+    );
+    if (!(await until(`${AGE}.startsWith('as of') && ${TOTAL} !== ${JSON.stringify(before)}`,
+      10000, "rows with an added column are shown, and the label clears"))) return;
+    ok("rows with an added column are shown, and the label clears");
+  } finally {
+    live.kill("SIGKILL");
+    await new Promise((r) => live.once("exit", r));
+  }
+}
+
 try {
   await main();
   await authenticatedPageReconnects();
   await refusalDoesNotRetry();
   await anExpiredSessionIsAskedToSignIn();
+  await aRefusedRefreshIsSaidOnThePage();
 } catch (e) {
   bad("the test itself", e.message);
 } finally {

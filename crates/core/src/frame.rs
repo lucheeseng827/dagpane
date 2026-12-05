@@ -693,6 +693,11 @@ pub struct ColumnHint {
     /// enough to be worth carrying. `None` means "unknown or too many to matter", never
     /// "zero" — a backend must treat it as no information rather than as a low cardinality.
     pub distinct: Option<usize>,
+    /// Bytes of text the column will receive at most, when the caller knows: for a column the
+    /// backend keeps dictionary-encoded, its distinct values' bytes; otherwise every value's.
+    /// An upper bound, so a backend can size its buffers once instead of growing them by
+    /// doubling — which leaves up to twice the data allocated, and copies it on the way.
+    pub bytes: Option<usize>,
 }
 
 /// Somewhere to put a column of a given type, without naming a backend.
@@ -729,6 +734,33 @@ pub trait FrameBuilder {
     /// By value, so a backend can move its buffers into the finished arrays rather than
     /// copying them out — the whole reason this trait is worth having.
     fn finish(self: Box<Self>) -> Arc<dyn Frame>;
+
+    /// How this builder lays a column out in memory, for a reader that bounds what a load may
+    /// hold and so has to count each cell the way it will be stored.
+    ///
+    /// The default is [`TableBuilder`]'s, the costlier of the two in-tree layouts: a backend
+    /// that says nothing is counted high, never low.
+    fn layout(&self) -> Layout {
+        TableBuilder::LAYOUT
+    }
+}
+
+/// How a [`FrameBuilder`] stores a column, as [`FrameBuilder::layout`] reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// Contiguous values and a validity bit a cell; text as contiguous bytes and an offset a
+    /// value, kept dictionary-encoded where the [`ColumnHint`] says that pays. The Arrow backend.
+    Columnar,
+    /// A slot a cell, of these sizes in bytes — and for text, besides its slot, an allocation
+    /// of the string's own length. [`TableBuilder`]'s `Vec<Option<T>>`.
+    PerCell {
+        /// An `Int` or `Float` cell.
+        number: usize,
+        /// A `Bool` cell.
+        boolean: usize,
+        /// A `Text` cell's slot, not counting the string.
+        text: usize,
+    },
 }
 
 /// The in-tree builder: fills `Vec<Option<T>>` columns and hands back a [`Table`].
@@ -741,6 +773,13 @@ pub struct TableBuilder {
 }
 
 impl TableBuilder {
+    /// What [`TableBuilder`] holds a cell in: exactly what [`Table`]'s `memory_size` counts.
+    pub const LAYOUT: Layout = Layout::PerCell {
+        number: std::mem::size_of::<Option<i64>>(),
+        boolean: std::mem::size_of::<Option<bool>>(),
+        text: std::mem::size_of::<Option<String>>(),
+    };
+
     /// A builder with no columns yet.
     pub fn new() -> TableBuilder {
         TableBuilder::default()
@@ -787,6 +826,10 @@ impl FrameBuilder for TableBuilder {
     fn finish(self: Box<Self>) -> Arc<dyn Frame> {
         // `new` cannot fail: a caller pushes the same number of rows into every column.
         Arc::new(Table::new(self.columns).expect("columns filled to one length"))
+    }
+
+    fn layout(&self) -> Layout {
+        TableBuilder::LAYOUT
     }
 }
 

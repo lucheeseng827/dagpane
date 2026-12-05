@@ -565,6 +565,35 @@ def host_metrics(rng):
     write("host_metrics.csv", header, rows)
 
 
+def orders(rng):
+    """`21-orders-churn.toml` — 20,000 orders, the table the churn probe rewrites.
+
+    Eight columns, each there for a kind of upstream change ROADMAP.md item 8 measures: `fee` is
+    read only by cells that filter its row out, `score` only to rank, `updated_at` by no cell
+    at all, and `status` by one cell alone. Amounts are whole cents in a wide range, so a
+    floor at 400 splits them, and the region set survives every filter.
+    """
+    regions = ("north", "south", "east", "west")
+    rows = []
+    for n in range(1, 20_001):
+        status = rng.choices(("paid", "pending", "refunded"), weights=(75, 20, 5))[0]
+        rows.append([
+            n,
+            day(rng.randrange(0, 90)),
+            rng.choice(regions),
+            status,
+            round(rng.uniform(5.0, 2000.0), 2),
+            round(rng.uniform(0.5, 30.0), 2),
+            round(rng.uniform(0.0, 100.0), 4),
+            f"{day(rng.randrange(0, 90))}T{rng.randrange(24):02d}:{rng.randrange(60):02d}:00Z",
+        ])
+    write(
+        "orders.csv",
+        ["order_id", "day", "region", "status", "amount", "fee", "score", "updated_at"],
+        rows,
+    )
+
+
 def main():
     """Regenerate every dataset from one seeded RNG, in a fixed order.
 
@@ -578,7 +607,7 @@ def main():
         deploys, service_slo, ci_builds, nodes, weekly_metrics, delivery_items, accounts,
         # Appended last on purpose: these functions share one generator, so inserting
         # anywhere above would change every file below the insertion point.
-        host_metrics,
+        host_metrics, orders,
     ):
         fn(rng)
     print("done")

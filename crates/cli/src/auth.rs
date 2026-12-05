@@ -9,12 +9,14 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use dagpane_auth::{Access, Algorithm, Jwks, Policy};
-use dagpane_serve::{Auth, Login};
+use dagpane_auth::{Access, Algorithm, EmbedPolicy, Jwks, Policy};
+use dagpane_serve::{Auth, Embed, Login};
 
 use crate::args::AuthArgs;
 
-/// Build the front door the flags describe.
+/// Build the front door the flags describe. `hosting` says whether the command serves a fleet,
+/// the only place embeds are: a command that does not refuses `--embed-*` rather than ignoring
+/// it.
 ///
 /// `Ok(None)` means the operator asked for no authentication. That is a legitimate choice —
 /// loopback, or something already in front — and the caller warns about it rather than this
@@ -23,8 +25,44 @@ use crate::args::AuthArgs;
 /// # Errors
 ///
 /// A message for the operator, naming the flag that is missing or wrong.
-pub fn front_door(args: &AuthArgs) -> Result<Option<Arc<Auth>>, String> {
+pub fn front_door(args: &AuthArgs, hosting: bool) -> Result<Option<Arc<Auth>>, String> {
+    let embed_flags = [
+        ("--embed-jwks", args.embed_jwks.is_some()),
+        ("--embed-issuer", args.embed_issuer.is_some()),
+        ("--embed-audience", args.embed_audience.is_some()),
+        ("--embed-alg", args.embed_alg.is_some()),
+        (
+            "--embed-max-lifetime-secs",
+            args.embed_max_lifetime_secs.is_some(),
+        ),
+    ];
+    let embed_named: Vec<&str> = embed_flags
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(n, _)| *n)
+        .collect();
+    if !hosting && !embed_named.is_empty() {
+        return Err(format!(
+            "{} is for `dagpane host`: an embed frames one of a fleet's apps inside another \
+             site's page, and this command serves a single app",
+            embed_named.join(", ")
+        ));
+    }
+    if args.embed_jwks.is_none() && !embed_named.is_empty() {
+        return Err(format!(
+            "{} was given without --embed-jwks, so no embed token can be checked. Point \
+             --embed-jwks at the minting service's JWKS to turn embedding on.",
+            embed_named.join(", ")
+        ));
+    }
     let Some(jwks_path) = &args.auth_jwks else {
+        if args.embed_jwks.is_some() {
+            return Err(
+                "--embed-jwks needs the sign-in door too (--auth-jwks): an app framed with its \
+                 inputs locked must not open unlocked to anyone who reaches it without a token"
+                    .into(),
+            );
+        }
         // Every other flag is meaningless without keys. Silently ignoring them would let an
         // operator believe they had configured authentication when they had configured
         // nothing, which is the worst of the three possible outcomes.
@@ -128,11 +166,64 @@ pub fn front_door(args: &AuthArgs) -> Result<Option<Arc<Auth>>, String> {
         }
     };
 
+    let embed = match &args.embed_jwks {
+        None => None,
+        Some(path) => Some(embed_door(args, path)?),
+    };
+
     Ok(Some(Arc::new(Auth {
         jwks,
         policy,
         login,
+        embed,
     })))
+}
+
+/// What `--embed-alg` is when it is not given: the one algorithm a control plane signs with.
+const DEFAULT_EMBED_ALG: &str = "ES256";
+
+/// What `--embed-max-lifetime-secs` is when it is not given: fifteen minutes.
+const DEFAULT_EMBED_MAX_LIFETIME_SECS: u64 = 900;
+
+/// The embed door `--embed-*` describe, with its JWKS at `path`.
+fn embed_door(args: &AuthArgs, path: &str) -> Result<Embed, String> {
+    let issuer = args.embed_issuer.clone().ok_or(
+        "--embed-jwks needs --embed-issuer: the service that mints embed tokens, by its `iss`",
+    )?;
+    let audience = args.embed_audience.clone().ok_or(
+        "--embed-jwks needs --embed-audience: an `aud` no sign-in token carries, so neither \
+         kind of token is ever taken for the other",
+    )?;
+    if Some(&audience) == args.auth_audience.as_ref() {
+        return Err(
+            "--embed-audience is the sign-in audience too, so a sign-in token could be taken \
+             for an embed token: give embeds an audience of their own"
+                .into(),
+        );
+    }
+    let mut algorithms = BTreeSet::new();
+    for name in args
+        .embed_alg
+        .as_deref()
+        .unwrap_or(DEFAULT_EMBED_ALG)
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        algorithms.insert(Algorithm::parse(name)?);
+    }
+    let policy = EmbedPolicy {
+        issuer,
+        audience,
+        algorithms,
+        leeway_seconds: args.auth_leeway_secs,
+        max_lifetime_seconds: args
+            .embed_max_lifetime_secs
+            .unwrap_or(DEFAULT_EMBED_MAX_LIFETIME_SECS),
+    };
+    policy.check()?;
+    let jwks = Jwks::from_file(Path::new(path)).map_err(|e| e.to_string())?;
+    Ok(Embed { jwks, policy })
 }
 
 /// What to print at start-up about the front door: the policy that loaded, which is the only
@@ -146,6 +237,12 @@ pub fn describe(auth: Option<&Auth>) {
     let access = match &auth.policy.access {
         Access::AnyApp => "any valid token opens it".to_string(),
         Access::Claim(name) => format!("a token's `{name}` must list it"),
+        Access::Zone { claim, parent } => {
+            format!(
+                "a token's `{claim}` must list the zone it is under, in {parent}: one label, \
+                 its owner's"
+            )
+        }
     };
     println!(
         "dagpane: authenticated — {} key(s), issuer {}, audience {}; {access}",
@@ -157,6 +254,15 @@ pub fn describe(auth: Option<&Auth>) {
         println!(
             "         no browser sign-in configured: a token has to arrive from something in \
              front"
+        );
+    }
+    if let Some(embed) = &auth.embed {
+        println!(
+            "dagpane: embeds on — {} key(s), issuer {}, audience {}, tokens good for {}s at most",
+            embed.jwks.len(),
+            embed.policy.issuer,
+            embed.policy.audience,
+            embed.policy.max_lifetime_seconds,
         );
     }
 }

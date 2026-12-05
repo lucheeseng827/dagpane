@@ -59,6 +59,30 @@ impl Digest {
     pub fn short(self) -> u64 {
         self.0 as u64
     }
+
+    /// The whole digest as 32 lowercase hexadecimal digits: the form it takes outside this
+    /// process.
+    ///
+    /// [`Display`](fmt::Display) is the short form, for a log line. Anything that stores a
+    /// digest to compare later needs all 128 bits, and as text: no JSON number holds them, and
+    /// no database integer type does either.
+    pub fn to_hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+
+    /// Read back what [`Digest::to_hex`] wrote: exactly 32 lowercase hexadecimal digits.
+    ///
+    /// `None` for anything else, an uppercase digit or a dropped leading zero included, so a
+    /// digest has one spelling and two spellings of it never compare unequal as text.
+    pub fn from_hex(text: &str) -> Option<Digest> {
+        let spelled = text.len() == 32
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        spelled
+            .then(|| u128::from_str_radix(text, 16).ok().map(Digest))
+            .flatten()
+    }
 }
 
 impl fmt::Debug for Digest {
@@ -186,6 +210,32 @@ pub trait Digestible {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_digest_survives_its_text_and_has_one_spelling() {
+        for digest in [
+            Digest::EMPTY,
+            Hasher::new().bytes(b"hello").finish(),
+            Digest(1),
+            Digest(u128::MAX),
+        ] {
+            let text = digest.to_hex();
+            assert_eq!(text.len(), 32, "{text}");
+            assert_eq!(Digest::from_hex(&text), Some(digest));
+        }
+        // Leading zeros are kept, so the low digest is not a shorter string.
+        assert_eq!(Digest(1).to_hex(), format!("{:0>32}", "1"));
+        for other in [
+            "1",
+            &"A".repeat(32),
+            &format!("+{}", "0".repeat(31)),
+            &"0".repeat(33),
+            &"g".repeat(32),
+            "",
+        ] {
+            assert_eq!(Digest::from_hex(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn distinct_inputs_digest_distinctly() {

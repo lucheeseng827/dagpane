@@ -209,6 +209,7 @@ async fn an_unauthenticated_socket_upgrade_is_refused() {
         jwks: idp.jwks(),
         policy: policy(Access::Claim("dagpane_apps".into())),
         login: None,
+        embed: None,
     });
     let (_dir, addr) = start(Some(auth)).await;
 
@@ -249,6 +250,7 @@ async fn a_valid_token_for_another_app_is_403_and_not_401() {
         jwks: idp.jwks(),
         policy: policy(Access::Claim("dagpane_apps".into())),
         login: None,
+        embed: None,
     });
     let (_dir, addr) = start(Some(auth)).await;
 
@@ -268,6 +270,7 @@ async fn a_refusal_tells_the_caller_nothing_it_could_iterate_on() {
         jwks: idp.jwks(),
         policy: policy(Access::Claim("dagpane_apps".into())),
         login: None,
+        embed: None,
     });
     let (_dir, addr) = start(Some(auth)).await;
 
@@ -301,6 +304,7 @@ async fn a_browser_may_carry_its_token_in_the_subprotocol_because_it_cannot_set_
         jwks: idp.jwks(),
         policy: policy(Access::AnyApp),
         login: None,
+        embed: None,
     });
     let (_dir, addr) = start(Some(auth)).await;
     let token = idp.token(&["door"]);
@@ -340,6 +344,7 @@ async fn the_auth_endpoint_is_reachable_without_a_token_and_carries_only_public_
             client_id: "dagpane-web".into(),
             scope: "openid profile".into(),
         }),
+        embed: None,
     });
     let (_dir, addr) = start(Some(auth)).await;
 
@@ -460,6 +465,7 @@ fn strict(idp: &Idp) -> Arc<Auth> {
         jwks: idp.jwks(),
         policy,
         login: None,
+        embed: None,
     })
 }
 
@@ -562,4 +568,74 @@ async fn under_host_too_a_connection_that_has_outlived_its_token_is_closed_not_r
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     only_the_viewer_whose_token_holds_is_sent_new_rows(addr, "door.test", dir.path(), &idp).await;
+}
+
+/// A host serving many owners' apps, each owner's under a label of its own: a token naming the
+/// zone opens its apps there, and is `403` at another owner's app of the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_host_a_zone_opens_its_own_apps_and_not_another_zones() {
+    use dagpane_host::{AppId, Budget, Host, MemAppSource};
+    let idp = Idp::new();
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(MemAppSource::new());
+    for (name, id) in [
+        ("door.default.acme.dagpane.test", "door-acme"),
+        ("door.default.globex.dagpane.test", "door-globex"),
+    ] {
+        source.publish(
+            name,
+            &AppId::parse(id).unwrap(),
+            MANIFEST.to_string(),
+            dir.path(),
+        );
+    }
+    let host = Arc::new(Host::new(
+        source,
+        Budget::new(64 << 20, Duration::from_secs(3600)),
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth = Arc::new(Auth {
+        jwks: idp.jwks(),
+        policy: policy(Access::Zone {
+            claim: "dagpane_apps".into(),
+            parent: "dagpane.test".into(),
+        }),
+        login: None,
+        embed: None,
+    });
+    tokio::spawn(async move {
+        let _ = dagpane_serve::serve_host_on_with(host, listener, Some(auth)).await;
+    });
+    for _ in 0..200 {
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let token = idp.token(&["acme"]);
+    open_as(addr, "door.default.acme.dagpane.test", &token).await;
+    // The name a door reads is the host's own, normalised: a port and capitals change nothing.
+    open_as(addr, "Door.Default.ACME.dagpane.test:8791", &token).await;
+    let refused = |host: &'static str, token: String| async move {
+        let mut request = format!("ws://{host}/ws").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        match tokio_tungstenite::client_async(request, stream).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                assert_eq!(response.status(), 403, "{host}");
+            }
+            other => panic!("{host} was not refused 403: {other:?}"),
+        }
+    };
+    refused("door.default.globex.dagpane.test", token).await;
+    // A zone is one label: naming part of acme's apps opens none of them.
+    refused(
+        "door.default.acme.dagpane.test",
+        idp.token(&["default.acme"]),
+    )
+    .await;
 }

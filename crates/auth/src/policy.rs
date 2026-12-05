@@ -121,6 +121,67 @@ pub enum Access {
     /// misconfigured identity provider than a deliberate grant of nothing, and refusing is
     /// the direction that fails safely.
     Claim(String),
+    /// The named claim lists the **zones** its holder may open apps in. A zone is one label, `z`,
+    /// and opens every app served at a name one label or more under `z.<parent>`, and nothing
+    /// else: `sales.default.acme.example.com` is in the zone `acme` under `example.com`, and in no
+    /// other. `default.acme` is not a zone: a claim naming it opens nothing, so whoever issues
+    /// the claim cannot open part of an owner's apps by naming more than the owner.
+    ///
+    /// For a host serving many owners' apps under one domain, each owner's apps named under a
+    /// label of its own. There, [`Access::Claim`] would have to list every app, and would read
+    /// two owners' `sales` as one app.
+    ///
+    /// The claim must be present and an array of strings, as [`Access::Claim`]'s is. An entry
+    /// that is not a zone — one DNS label of lowercase ASCII letters, digits and `-` — opens
+    /// nothing, `"*"` included: there is no wildcard. The other entries still count.
+    Zone {
+        /// The claim's name.
+        claim: String,
+        /// The domain every zone is under, as the host is reached: `example.com`.
+        parent: String,
+    },
+}
+
+impl Access {
+    /// What a token is checked against for the app served at `host`, the name a host routes
+    /// by: the whole name for [`Access::Zone`], which reads its labels, and its first label —
+    /// the app's id — otherwise.
+    #[must_use]
+    pub fn app_at<'a>(&self, host: &'a str) -> &'a str {
+        match self {
+            Access::Zone { .. } => host,
+            Access::AnyApp | Access::Claim(_) => host.split('.').next().unwrap_or(host),
+        }
+    }
+}
+
+/// Whether `name` is DNS labels of lowercase ASCII letters, digits and `-`, none starting or
+/// ending with `-`, joined by `.`.
+fn zone_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+
+/// Whether `name` is a zone: one label of a [`zone_name`], no `.` in it.
+fn zone(name: &str) -> bool {
+    !name.contains('.') && zone_name(name)
+}
+
+/// Whether `name` is one label or more under `zone.parent`.
+fn under(name: &str, zone: &str, parent: &str) -> bool {
+    name.strip_suffix(parent)
+        .and_then(|rest| rest.strip_suffix('.'))
+        .and_then(|rest| rest.strip_suffix(zone))
+        .and_then(|rest| rest.strip_suffix('.'))
+        .is_some_and(|app| !app.is_empty())
 }
 
 /// Everything that has to be true for a token to open an app.
@@ -164,66 +225,41 @@ impl Policy {
         if self.algorithms.is_empty() {
             return Err("the policy allowlists no algorithm, so it refuses every token".into());
         }
-        if let Access::Claim(name) = &self.access {
-            if name.trim().is_empty() {
+        match &self.access {
+            Access::AnyApp => {}
+            Access::Claim(name) | Access::Zone { claim: name, .. } if name.trim().is_empty() => {
                 return Err("the access claim has no name".into());
+            }
+            Access::Claim(_) => {}
+            Access::Zone { parent, .. } => {
+                if !zone_name(parent) {
+                    return Err(format!(
+                        "the zones' parent {parent:?} is not a domain name: labels of lowercase \
+                         letters, digits and `-`, joined by `.`"
+                    ));
+                }
             }
         }
         Ok(())
     }
 
-    /// Verify a token and decide whether its holder may open `app`.
+    /// Verify a token and decide whether its holder may open `app`: what [`Access::app_at`]
+    /// reads from the name the app is served at, or the app's id where it is served alone.
     ///
     /// # Errors
     ///
     /// [`AuthError`], with the detail for a log. Give a caller [`AuthError::public`].
     pub fn admit(&self, jwks: &Jwks, token: &str, app: &str) -> Result<Viewer, AuthError> {
-        let header = decode_header(token).map_err(|e| AuthError::Malformed(e.to_string()))?;
-
-        // The allowlist is consulted BEFORE the key, so a token asking for something outside
-        // it is refused by name rather than by a signature failure that says nothing useful.
-        let algorithm = self
-            .algorithms
-            .iter()
-            .copied()
-            .find(|a| a.to_jwt() == header.alg)
-            .ok_or_else(|| AuthError::Algorithm {
-                asked: format!("{:?}", header.alg),
-            })?;
-
-        let (key, family) =
-            jwks.find(header.kid.as_deref())
-                .ok_or_else(|| AuthError::UnknownKey {
-                    kid: header.kid.clone(),
-                })?;
-
-        // The header's algorithm and the key's family must agree. `jsonwebtoken` would fail
-        // the signature anyway; failing here says which of the two is wrong, and makes the
-        // "an EC key is not an RSA key" rule something a reader can find.
-        if algorithm.family() != family {
-            return Err(AuthError::UnknownKey {
-                kid: header.kid.clone(),
-            });
-        }
-
-        let mut validation = Validation::new(algorithm.to_jwt());
-        // Named one by one rather than taking the defaults. `jsonwebtoken` does require
-        // `exp` by default and does check it — but a reader cannot tell that from a call
-        // site that says nothing, and the next version's defaults are not this version's.
-        validation.algorithms = vec![algorithm.to_jwt()];
-        validation.leeway = self.leeway_seconds;
-        validation.validate_exp = true;
-        validation.validate_nbf = true;
-        validation.required_spec_claims = ["exp", "iss", "aud"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        validation.set_issuer(&[&self.issuer]);
-        validation.set_audience(&[&self.audience]);
-
-        let data = decode::<Claims>(token, key, &validation)
-            .map_err(|e| AuthError::Rejected(e.to_string()))?;
-        let claims = data.claims;
+        let claims: Claims = verify(
+            Checks {
+                issuer: &self.issuer,
+                audience: &self.audience,
+                algorithms: &self.algorithms,
+                leeway_seconds: self.leeway_seconds,
+            },
+            jwks,
+            token,
+        )?;
 
         let subject = claims.sub.clone().unwrap_or_default();
         let apps = match &self.access {
@@ -244,13 +280,22 @@ impl Policy {
                 // more likely a misconfigured provider than a deliberate grant of nothing.
                 _ => Apps::Only(BTreeSet::new()),
             },
+            Access::Zone { claim, parent } => Apps::Zones {
+                zones: match claims.extra.get(claim) {
+                    Some(serde_json::Value::Array(items)) => items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .filter(|name| zone(name))
+                        .map(str::to_string)
+                        .collect(),
+                    // As for `Claim`: absent or not an array opens nothing.
+                    _ => BTreeSet::new(),
+                },
+                parent: parent.clone(),
+            },
         };
 
-        let allowed = match &apps {
-            Apps::All => true,
-            Apps::Only(listed) => listed.contains(app),
-        };
-        if !allowed {
+        if !apps.admits(app) {
             return Err(AuthError::Forbidden {
                 subject,
                 app: app.to_string(),
@@ -267,11 +312,92 @@ impl Policy {
     }
 }
 
+/// What every token this crate admits is held to, whatever it is for.
+pub(crate) struct Checks<'a> {
+    pub(crate) issuer: &'a str,
+    pub(crate) audience: &'a str,
+    pub(crate) algorithms: &'a BTreeSet<Algorithm>,
+    pub(crate) leeway_seconds: u64,
+}
+
+/// Verify `token` against `jwks` under `checks`, and read its claims as `C`.
+///
+/// The one place a signature is checked, so a sign-in token and an embed token are refused for
+/// the same reasons: the algorithm allowlist consulted before the key, the key's family agreeing
+/// with the algorithm, and `exp`, `iss` and `aud` required and checked, with `nbf` when present.
+pub(crate) fn verify<C: serde::de::DeserializeOwned>(
+    checks: Checks<'_>,
+    jwks: &Jwks,
+    token: &str,
+) -> Result<C, AuthError> {
+    let header = decode_header(token).map_err(|e| AuthError::Malformed(e.to_string()))?;
+
+    // The allowlist is consulted BEFORE the key, so a token asking for something outside
+    // it is refused by name rather than by a signature failure that says nothing useful.
+    let algorithm = checks
+        .algorithms
+        .iter()
+        .copied()
+        .find(|a| a.to_jwt() == header.alg)
+        .ok_or_else(|| AuthError::Algorithm {
+            asked: format!("{:?}", header.alg),
+        })?;
+
+    let (key, family) = jwks
+        .find(header.kid.as_deref())
+        .ok_or_else(|| AuthError::UnknownKey {
+            kid: header.kid.clone(),
+        })?;
+
+    // The header's algorithm and the key's family must agree. `jsonwebtoken` would fail
+    // the signature anyway; failing here says which of the two is wrong, and makes the
+    // "an EC key is not an RSA key" rule something a reader can find.
+    if algorithm.family() != family {
+        return Err(AuthError::UnknownKey {
+            kid: header.kid.clone(),
+        });
+    }
+
+    let mut validation = Validation::new(algorithm.to_jwt());
+    // Named one by one rather than taking the defaults. `jsonwebtoken` does require
+    // `exp` by default and does check it — but a reader cannot tell that from a call
+    // site that says nothing, and the next version's defaults are not this version's.
+    validation.algorithms = vec![algorithm.to_jwt()];
+    validation.leeway = checks.leeway_seconds;
+    validation.validate_exp = true;
+    validation.validate_nbf = true;
+    validation.required_spec_claims = ["exp", "iss", "aud"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    validation.set_issuer(&[checks.issuer]);
+    validation.set_audience(&[checks.audience]);
+
+    decode::<C>(token, key, &validation)
+        .map(|data| data.claims)
+        .map_err(|e| AuthError::Rejected(e.to_string()))
+}
+
 /// Which apps a viewer may open.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Apps {
+pub(crate) enum Apps {
     All,
     Only(BTreeSet<String>),
+    /// Every app served under one of these zones of `parent`: see [`Access::Zone`].
+    Zones {
+        zones: BTreeSet<String>,
+        parent: String,
+    },
+}
+
+impl Apps {
+    fn admits(&self, app: &str) -> bool {
+        match self {
+            Apps::All => true,
+            Apps::Only(listed) => listed.contains(app),
+            Apps::Zones { zones, parent } => zones.iter().any(|zone| under(app, zone, parent)),
+        }
+    }
 }
 
 /// Who got in.
@@ -283,10 +409,10 @@ pub struct Viewer {
     pub name: Option<String>,
     /// The `email` claim, when the provider sent one.
     pub email: Option<String>,
-    apps: Apps,
+    pub(crate) apps: Apps,
     /// The last second, since the epoch, that the token would still be admitted in: its `exp`
     /// and the policy's leeway.
-    until: u64,
+    pub(crate) until: u64,
 }
 
 impl Viewer {
@@ -295,9 +421,20 @@ impl Viewer {
     /// For a connection that outlives the request it was authorised on, and for a host that
     /// wants to answer the question again without keeping the token around.
     pub fn may_open(&self, app: &str) -> bool {
+        self.apps.admits(app)
+    }
+
+    /// Whether the token's claim names `app` itself — not by `"*"`, and not because the policy
+    /// lets any token open anything. Under [`Access::Zone`] the claim names zones, so this asks
+    /// whether it names the zone `app`.
+    ///
+    /// For a server where `"*"` would mean more than "every app this process serves": one whose
+    /// names are tenants, say, where a grant of all of them is never what a claim should carry.
+    pub fn names(&self, app: &str) -> bool {
         match &self.apps {
-            Apps::All => true,
+            Apps::All => false,
             Apps::Only(listed) => listed.contains(app),
+            Apps::Zones { zones, .. } => zones.contains(app),
         }
     }
 

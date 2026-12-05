@@ -168,6 +168,16 @@ else is `401`. `Viewer`'s own `Debug` prints the subject and nothing else: a nam
 are personal data, and a `{:?}` in a log line is the least deliberate way for them to leave
 the process.
 
+## Embed tokens
+
+`EmbedPolicy` is the second door: a token minted by a service, not an identity provider, that
+opens **one app, framed by one origin, with some inputs fixed, for a few minutes.** It is
+verified through the same code as a sign-in token — the allowlist before the key, the key's
+family, `exp`, `iss`, `aud` — and then held to its own claims: `app` is the app opened, `origin`
+is one origin and nothing else (it is written into `frame-ancestors`), `lock` is present and an
+object, and `exp` is no further from now than the policy's bound, however `iat` reads. It rides
+in its own subprotocol, `dagpane.embed.<jwt>`, so neither kind of token is read as the other.
+
 ## Quickstart
 
 ```rust

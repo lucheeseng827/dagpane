@@ -93,6 +93,33 @@ pub fn load_columns(path: &Path) -> Result<Vec<Column>, CsvError> {
     parse_columns(&read(path)?)
 }
 
+/// [`load_columns`], told what the file's own text cannot say.
+pub fn load_columns_with(path: &Path, options: &CsvOptions) -> Result<Vec<Column>, CsvError> {
+    parse_columns_with(&read(path)?, options)
+}
+
+/// What a reader is told about a CSV beyond its text.
+///
+/// Inference decides a column's type from its values, and a value cannot say what it means: a
+/// column of zip codes is a column of integers to the reader, and by the time anything else
+/// sees it `01234` is `1234`. The only fix is to say so *before* the parse, which is what this
+/// carries. The default is a reader told nothing, and reads as it always has.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CsvOptions {
+    /// Columns read as text whatever their values look like: each field as written, an empty
+    /// one a null. A name the header does not have is ignored here — what is missing is the
+    /// caller's to report, with the caller's words.
+    pub text: BTreeSet<String>,
+}
+
+impl CsvOptions {
+    /// Read these columns as text.
+    pub fn with_text_columns(mut self, names: impl IntoIterator<Item = String>) -> CsvOptions {
+        self.text.extend(names);
+        self
+    }
+}
+
 fn read(path: &Path) -> Result<String, CsvError> {
     std::fs::read_to_string(path).map_err(|e| CsvError::Io(format!("{}: {e}", path.display())))
 }
@@ -127,7 +154,12 @@ pub fn parse(text: &str) -> Result<Table, CsvError> {
 /// replaced. A source load goes through [`load_into`] instead, which is the path that avoids
 /// building a representation the backend will only convert.
 pub fn parse_columns(text: &str) -> Result<Vec<Column>, CsvError> {
-    let frame = parse_into(text, Box::new(TableBuilder::new()))?;
+    parse_columns_with(text, &CsvOptions::default())
+}
+
+/// [`parse_columns`], told what the text cannot say.
+pub fn parse_columns_with(text: &str, options: &CsvOptions) -> Result<Vec<Column>, CsvError> {
+    let frame = parse_into_with(text, Box::new(TableBuilder::new()), options)?;
     Ok(FrameRef::new(frame).to_table().columns().to_vec())
 }
 
@@ -135,19 +167,45 @@ pub fn parse_columns(text: &str) -> Result<Vec<Column>, CsvError> {
 ///
 /// The entry point a source load uses. The caller chooses the representation and the reader
 /// never learns which one it filled.
-pub fn parse_into(
+pub fn parse_into(text: &str, builder: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, CsvError> {
+    parse_into_with(text, builder, &CsvOptions::default())
+}
+
+/// [`parse_into`], told what the text cannot say.
+pub fn parse_into_with(
     text: &str,
     mut builder: Box<dyn FrameBuilder>,
+    options: &CsvOptions,
 ) -> Result<Arc<dyn Frame>, CsvError> {
     let header = header_of(text)?;
     let probes = infer_types(text, &header)?;
-    read_into(text, &header, &probes, &mut *builder)?;
+    let types: Vec<ColumnType> = header
+        .iter()
+        .zip(&probes)
+        .map(|(name, probe)| {
+            if options.text.contains(name) {
+                ColumnType::Text
+            } else {
+                probe.decide()
+            }
+        })
+        .collect();
+    read_into(text, &header, &probes, &types, &mut *builder)?;
     Ok(builder.finish())
 }
 
 /// Read a file into whichever frame the builder builds.
 pub fn load_into(path: &Path, builder: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, CsvError> {
     parse_into(&read(path)?, builder)
+}
+
+/// [`load_into`], told what the file's text cannot say.
+pub fn load_into_with(
+    path: &Path,
+    builder: Box<dyn FrameBuilder>,
+    options: &CsvOptions,
+) -> Result<Arc<dyn Frame>, CsvError> {
+    parse_into_with(&read(path)?, builder, options)
 }
 
 /// Two passes over the text, holding nothing but the answer.
@@ -287,10 +345,10 @@ fn read_into(
     text: &str,
     header: &[String],
     probes: &[ColumnProbe],
+    types: &[ColumnType],
     builder: &mut dyn FrameBuilder,
 ) -> Result<(), CsvError> {
     let rows_total = rows(text).skip(1).count();
-    let types: Vec<ColumnType> = probes.iter().map(ColumnProbe::decide).collect();
 
     for (i, name) in header.iter().enumerate() {
         builder.begin_column(
@@ -301,6 +359,7 @@ fn read_into(
                 // Only meaningful for a column that stayed text; harmless elsewhere, since a
                 // backend only consults it when choosing a text layout.
                 distinct: probes[i].distinct_count(),
+                bytes: None,
             },
         );
     }
@@ -456,6 +515,30 @@ fn infer(values: &[String]) -> ColumnData {
 mod tests {
     use super::*;
     use dagpane_core::{ColumnType, Value};
+
+    #[test]
+    fn a_column_read_as_text_keeps_each_field_as_written() {
+        let text = "zip,flag,n\n01234,true,1\n,false,2\n00001,TRUE,3\n";
+        let options = CsvOptions::default().with_text_columns([
+            "zip".to_string(),
+            "flag".to_string(),
+            "absent".to_string(),
+        ]);
+        let columns = parse_columns_with(text, &options).unwrap();
+        let types: Vec<ColumnType> = columns.iter().map(|c| c.data.column_type()).collect();
+        assert_eq!(types, [ColumnType::Text, ColumnType::Text, ColumnType::Int]);
+        let table = Table::new(columns).unwrap();
+        assert_eq!(table.value_at(0, 0).as_text(), Some("01234"));
+        assert_eq!(
+            table.value_at(1, 0),
+            Value::Null,
+            "an empty field is still a null"
+        );
+        assert_eq!(table.value_at(2, 1).as_text(), Some("TRUE"));
+        // Told nothing, the same text infers as it always has.
+        let inferred = parse_columns(text).unwrap();
+        assert_eq!(inferred[0].data.column_type(), ColumnType::Int);
+    }
 
     #[test]
     fn types_are_inferred_per_column() {

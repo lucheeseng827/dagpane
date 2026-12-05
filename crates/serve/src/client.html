@@ -82,6 +82,18 @@
   #offline { display: none; padding: 9px 26px; background: var(--warn); color: #fff; font-size: 13px; }
   #offline a { color: #fff; }
   .dropped { margin-top: 6px; color: var(--warn); }
+  /* A pane's age, from the sources it reads. A failing source dims the last good value one
+     step and keeps it; a source never read has no value to show, so none is drawn. */
+  .age { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .age:empty { display: none; }
+  .pane.stale .body { opacity: .55; }
+  .pane.never .body { display: none; }
+  .pane.never .age { margin-top: 0; }
+  /* What a pane reads — which table, which version, made when — when its rows say. A version
+     withdrawn from its mart and read by name all the same is marked as the warning it is. */
+  .reads { color: var(--muted); font-size: 12px; margin-top: 2px; overflow-wrap: anywhere; }
+  .reads:empty { display: none; }
+  .reads.withdrawn { color: var(--warn); }
 </style>
 </head>
 <body>
@@ -114,6 +126,10 @@ let transport = null;
 let painted = false;
 let seq = 0;
 let panes = new Map();     // pane id -> the <div> that holds its body
+// Where each source stands, as the server last said: source name -> its freshness. Filled by
+// the opening frame and kept by `reloaded` and `source_status`. Empty when the server says
+// nothing about sources — a page computing alone — and then no pane is labelled.
+let standing = new Map();
 let pending = null;        // values not yet sent, coalesced while a pass is in flight
 let inFlight = false;
 
@@ -156,6 +172,17 @@ function writeSaved() {
 // fragment beside the saved state.
 const TOKEN_KEY = "dagpane.token";
 const VERIFIER_KEY = "dagpane.pkce";
+
+// An embed token, when this page is framed inside another site's: its `src` carries one as
+// `?embed=<token>`, because a URL is all an embedding page can give an iframe. Kept in memory
+// for the socket and never stored. The server has already checked it before sending this page,
+// framed it to the one origin it names, and answers with `no-referrer`, so nothing this page
+// loads is handed the address it is in.
+const EMBED = new URLSearchParams(location.search).get("embed");
+
+// The inputs this view was opened with fixed — an embed's locks — and their values. The page
+// shows each at its value and never sends or saves one; the server refuses it anyway.
+let locked = {};
 
 function stored(key) {
   try { return sessionStorage.getItem(key); } catch (_) { return null; }
@@ -262,6 +289,8 @@ function fatal(text) {
 // nullable token, because "no token needed" and "no token, do not try" are different and one
 // `null` cannot say which.
 async function frontDoor() {
+  // An embed brings its own token, already checked; there is no sign-in to run.
+  if (EMBED) return { open: true, token: EMBED };
   let config;
   try {
     config = await (await fetch("/auth")).json();
@@ -354,7 +383,9 @@ function connect(token) {
   // A browser cannot set headers on `new WebSocket()`, so a token rides in the
   // subprotocol: a constant entry the server selects, and the credential beside it. Not the
   // query string — that is logged by every proxy in the path.
-  const socket = token
+  const socket = EMBED
+    ? new WebSocket(base + query, ["dagpane", "dagpane.embed." + EMBED])
+    : token
     ? new WebSocket(base + query, ["dagpane", "dagpane.auth." + token])
     : new WebSocket(base + query);
   transport = {
@@ -521,6 +552,13 @@ function signInAgain(message) {
   const banner = document.getElementById("offline");
   banner.textContent = "";
   banner.appendChild(document.createTextNode(message));
+  // An embed's token came from the page around this one, and only that page can get another:
+  // there is no sign-in here to send anybody to.
+  if (EMBED) {
+    banner.appendChild(document.createTextNode("Reload the page this view is part of."));
+    banner.style.display = "block";
+    return;
+  }
   const again = document.createElement("a");
   again.textContent = "Sign in again";
   again.href = "#";
@@ -592,10 +630,21 @@ function handle(msg) {
       if (d.input) delete saved[d.input];
       else saved = {};
     }
-    if (msg.dropped && msg.dropped.length) writeSaved();
+    // A locked input's value is the lock's, not the viewer's: never saved, never sent.
+    locked = msg.locked || {};
+    let unsaved = false;
+    for (const name of Object.keys(locked)) {
+      if (Object.prototype.hasOwnProperty.call(saved, name)) {
+        delete saved[name];
+        unsaved = true;
+      }
+    }
+    if ((msg.dropped && msg.dropped.length) || unsaved) writeSaved();
 
     buildControls(msg.widgets);
     buildPanes(msg.panes);
+    standing = new Map((msg.freshness || []).map((f) => [f.source, f]));
+    relabelAll();
     // The scripts first, then the paint. Drawing a custom pane before its renderer exists
     // would show "no renderer" on a page that is about to have one, and the flicker would be
     // indistinguishable from a real misconfiguration.
@@ -624,6 +673,13 @@ function handle(msg) {
     // owed its own `patch`, and clearing the flag here would send the next value before it.
     for (const u of msg.panes) paint(u, true);
     showStats(msg.stats, msg.panes.length, "reload", msg.sources);
+    for (const f of msg.freshness || []) standing.set(f.source, f);
+    relabelAll();
+  } else if (msg.type === "source_status") {
+    // A source started failing, or stopped. No pass ran and no pane is sent: the panes that
+    // read it keep what they show, and only their labels change.
+    standing.set(msg.source, msg);
+    relabelAll();
   } else if (msg.type === "rejected") {
     const el = document.getElementById("stats");
     el.textContent = "";
@@ -702,6 +758,7 @@ function showStats(s, sent, kind, sources) {
 // beside a pane computed from four hundred — the controls and the numbers disagreeing, which
 // is the one thing a restored session must not do.
 function current(w) {
+  if (Object.prototype.hasOwnProperty.call(locked, w.cell)) return locked[w.cell];
   return Object.prototype.hasOwnProperty.call(saved, w.cell) ? saved[w.cell] : w.default;
 }
 
@@ -777,6 +834,11 @@ function buildControls(widgets) {
       input.oninput = () => set(w.cell, { kind: "text", v: input.value });
       label.appendChild(input);
     }
+    // Fixed for this view: shown at its value, and not to be moved.
+    if (Object.prototype.hasOwnProperty.call(locked, w.cell)) {
+      for (const control of label.querySelectorAll("input, select")) control.disabled = true;
+      label.title = "Fixed for this view";
+    }
     root.appendChild(label);
   }
 }
@@ -801,13 +863,107 @@ function buildPanes(specs) {
       card.appendChild(h);
     }
     const body = document.createElement("div");
-    card.appendChild(body);
+    body.className = "body";
+    const age = document.createElement("div");
+    age.className = "age";
+    const reads = document.createElement("div");
+    reads.className = "reads";
+    card.append(body, age, reads);
     root.appendChild(card);
     // The spec is kept, not just the elements. A custom renderer's `options` are static and
     // ride the pane rather than every patch, so this is where they live for the life of the
     // page — which is the whole reason a patch does not carry them.
-    panes.set(spec.id, { card, body, spec });
+    panes.set(spec.id, { card, body, age, reads, spec });
   }
+}
+
+// What a failure code means, in the words a viewer reads. Codes and not the server's error,
+// which names hosts and paths that are not this page's to show.
+const REASONS = {
+  unreachable: "could not be reached",
+  unreadable: "its answer could not be read",
+  misconfigured: "is not configured in a way that can work",
+  refused: "sent rows missing a column this page reads, or with one changed",
+  over_budget: "is too large for this host",
+  internal: "failed inside dagpane",
+};
+
+// A time of day for rows read today, and the date with it for anything older: a pane a day
+// stale must not read like one an hour stale.
+function clock(ms) {
+  const at = new Date(ms);
+  const time = at.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  if (at.toDateString() === new Date().toDateString()) return time;
+  return at.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + time;
+}
+
+// A pane's label, from every source it reads. A pane reading two is as old as the older, and
+// failing if either is. A source never read leaves nothing to show, so the pane says why it is
+// empty and when it will try again — never a spinner, and never a zero.
+function relabel(pane) {
+  const known = (pane.spec.sources || []).map((n) => standing.get(n)).filter(Boolean);
+  pane.card.classList.remove("stale", "never");
+  pane.age.textContent = "";
+  pane.reads.textContent = "";
+  pane.reads.classList.remove("withdrawn");
+  if (!known.length) return;
+  const never = known.find((f) => f.version === null);
+  if (never) {
+    pane.card.classList.add("never");
+    const reason = never.state.kind === "failing" ? never.state.reason : null;
+    pane.age.textContent = "never loaded"
+      + (reason ? " · " + (REASONS[reason] || reason) : "")
+      + (never.every_secs ? " · retrying every " + never.every_secs + " s" : "");
+    return;
+  }
+  const ages = known.map((f) => f.as_of_unix_ms).filter((t) => typeof t === "number");
+  const parts = [];
+  // A failing refresh says that what is on the pane is the rows it had, since when it has been
+  // failing, and why: "showing the rows from 14:02 · refresh failing since 14:05: <why>". The
+  // why is a code's words, never the server's error. Two failing sources: the first says.
+  const failing = known.find((f) => f.state.kind === "failing");
+  if (ages.length) {
+    parts.push((failing ? "showing the rows from " : "as of ") + clock(Math.min(...ages)));
+  }
+  if (failing) {
+    pane.card.classList.add("stale");
+    const reason = failing.state.reason;
+    const since = typeof failing.state.since_unix_ms === "number"
+      ? " since " + clock(failing.state.since_unix_ms) : "";
+    parts.push("refresh failing" + since + (reason ? ": " + (REASONS[reason] || reason) : ""));
+  }
+  pane.age.textContent = parts.join(" · ");
+  const told = reads(known);
+  pane.reads.textContent = told.text;
+  pane.reads.classList.toggle("withdrawn", told.withdrawn);
+}
+
+// What a pane reads, from what its sources' rows say about themselves: the table, its version,
+// and when it was made — not when it was read, which is the age above. Each label is the server's
+// account of the rows it is serving, read in the same read as them; a source whose rows say
+// nothing adds nothing, and two sources reading one table say it once. Text only, so a name is
+// shown as the characters it is and never as markup.
+function reads(known) {
+  const lines = [];
+  let withdrawn = false;
+  for (const f of known) {
+    const l = f.label;
+    if (!l) continue;
+    const bits = [];
+    if (l.table) bits.push(l.table);
+    if (l.version) bits.push(l.version + (l.withdrawn ? " (withdrawn)" : ""));
+    else if (l.withdrawn) bits.push("withdrawn");
+    if (typeof l.made_unix_ms === "number") bits.push("made " + clock(l.made_unix_ms));
+    const line = bits.join(" · ");
+    if (!line || lines.includes(line)) continue;
+    lines.push(line);
+    withdrawn = withdrawn || l.withdrawn === true;
+  }
+  return { text: lines.join("; "), withdrawn };
+}
+
+function relabelAll() {
+  for (const pane of panes.values()) relabel(pane);
 }
 
 // A repainted pane flashes its border for a moment. It is the cheapest possible way to see

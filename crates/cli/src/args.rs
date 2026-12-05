@@ -21,6 +21,13 @@ pub enum Command {
     Check {
         /// The app manifest. Paths inside it resolve against its own directory.
         app: PathBuf,
+        /// An input an embed token will lock — and the check that every pane showing a
+        /// source's rows is kept to the holder's value: every way a source reaches the pane
+        /// passes through an `eq` filter on it. Repeat it for each input a token locks; each is
+        /// checked on its own. Exits non-zero, naming the pane and the way around, when one is
+        /// not.
+        #[arg(long = "embed-lock", value_name = "INPUT")]
+        embed_lock: Vec<String>,
     },
 
     /// Print the dependency graph. The structure the runtime will actually use, before it
@@ -51,6 +58,22 @@ pub enum Command {
         /// value in that column is nudged — and the output says so.
         #[arg(long = "change-column", value_name = "CELL.COLUMN")]
         change_column: Option<String>,
+        /// `CELL=FILE` — read FILE in place of the source `CELL`'s own file, the way a
+        /// scheduled refresh reads it, and report what that cost.
+        ///
+        /// What an upstream team rewriting the file costs an open page: the same format, the
+        /// same columns read, the same declaration and the same shape check as a refresh, so a
+        /// file a refresh would refuse is refused here too, and one with the same data costs
+        /// nothing. With `--set`, the controls settle first, in their own pass. A csv or file
+        /// source only. FILE is a path as the shell gives it: relative to the current
+        /// directory, not to the manifest. A refusal is an answer, not a failure, so the exit
+        /// is 0 — a gate reads `replaced_source.outcome` in `--json`.
+        #[arg(
+            long = "replace-source",
+            value_name = "CELL=FILE",
+            conflicts_with = "change_column"
+        )]
+        replace_source: Option<String>,
         /// Machine-readable, for a CI gate that asserts on the numbers.
         #[arg(long)]
         json: bool,
@@ -364,6 +387,32 @@ pub struct AuthArgs {
     /// Scopes to ask for.
     #[arg(long, value_name = "SCOPES", default_value = "openid profile email")]
     pub auth_scope: String,
+
+    /// The JWKS of the service that mints embed tokens, which turns embedding on: an app framed
+    /// inside another site's page, with inputs fixed by the token. `dagpane host` only, and only
+    /// beside `--auth-jwks` — an app framed with its inputs locked must not open unlocked to
+    /// anyone without a token.
+    #[arg(long, value_name = "FILE")]
+    pub embed_jwks: Option<String>,
+
+    /// The `iss` an embed token must carry: the minting service.
+    #[arg(long, value_name = "URL")]
+    pub embed_issuer: Option<String>,
+
+    /// The `aud` an embed token must carry. Make it one no sign-in token carries.
+    #[arg(long, value_name = "AUD")]
+    pub embed_audience: Option<String>,
+
+    /// Algorithms an embed token may be signed with [default: ES256].
+    ///
+    /// No clap default, so a flag given where it does nothing is seen and refused.
+    #[arg(long, value_name = "LIST")]
+    pub embed_alg: Option<String>,
+
+    /// How far from now an embed token's `exp` may be [default: 900]. A token good for longer
+    /// is refused.
+    #[arg(long, value_name = "SECONDS")]
+    pub embed_max_lifetime_secs: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

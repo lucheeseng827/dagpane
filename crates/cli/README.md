@@ -8,7 +8,7 @@ some test in `dagpane-core` already asserted.
 |---|---|
 | `check` | is this app well-formed? Exits non-zero and names what is wrong. Also reports the **cut**, for an app that placed any cell with `place = "client"`: how wide the frontier is, and how many controls would need no network. |
 | `graph` | what will the runtime actually do — before it runs. `--format text\|mermaid\|json`. |
-| `explain` | what did this one interaction cost? `--set`, and `--change-column` for what the *data* moving costs. |
+| `explain` | what did this one interaction cost? `--set`, and `--change-column` and `--replace-source` for what the *data* moving costs. |
 | `run` | serve it, here, now. Loopback, a URL printed, and you to stop it. |
 | `serve` | serve it as one replica of however many. Every interface, `/healthz` and `/readyz` on a listener you do not publish, a drain that goes unready before it stops accepting, `SIGTERM`, and the origins you publish it at. |
 | `refresh` | re-read the sources and print what that cost. `--force`, `--watch`. |
@@ -131,6 +131,40 @@ of 204 rows clear it before and after, so none of them can have a different answ
 three rows cross. A fourth cell *ranks* by that column and averages memory over the top ten;
 it sleeps through both, because nudging every value leaves the ranking standing. The edit is synthetic — every value nudged, the frame's shape held — and the
 output says so. A column that is entirely null is an error rather than a misleading zero.
+
+`--replace-source CELL=FILE` asks the question an upstream team's rewrite poses: read FILE in
+place of the source's own file, **the way a scheduled refresh reads it** — the same format,
+the same columns, the same declaration and the same shape check — and report what it cost.
+A file with the same data costs nothing; a column added upstream is dropped and named, as a
+refresh drops it; and one a server would refuse — a column the app holds gone or retyped — is
+refused here. FILE is relative to the current directory, not the manifest:
+
+```console
+$ dagpane explain examples/apps/21-orders-churn.toml --replace-source orders=orders-plus-one-row.csv
+replaced `orders` with orders-plus-one-row.csv, read the way a scheduled refresh reads it
+  read 20001 rows
+  epoch 2 — looked at 8 of 9 cells
+  ...
+  patch: 0 of 7 panes — nothing to send
+
+$ dagpane explain examples/apps/21-orders-churn.toml --replace-source orders=orders-with-a-channel.csv
+  ignored 1 column(s) the app does not hold: channel
+  read 20000 rows — the same data the app holds, so nothing was built and no cell ran; 0 of 7 panes were sent
+
+$ dagpane explain examples/apps/21-orders-churn.toml --replace-source orders=orders-without-updated-at.csv
+  not applied: ... column `updated_at` is missing — held text; ...
+  the page keeps the rows it had; no cell ran, and 0 of 7 panes were sent
+```
+
+One appended row reran every cell — a row count is part of every cell's key — and sent
+nothing, because nothing on the page changed. `--set` settles the controls first, as with
+`--change-column`; the two data questions are one at a time.
+
+A refusal is the answer being measured, so `explain` still exits 0. With `--json` the report's
+`interaction.replaced_source` holds `cell`, `file`, `outcome` (`applied`, `same` or
+`not_applied`), with `rows` and `ignored` (the columns dropped) for the first two and `reason`
+for the last: a gate that must fail on a refused file asserts on `outcome`, not on the exit
+status. A FILE that is not there fails the command.
 
 `--json` emits the same figures for a CI gate to assert on; this repository's own CI does
 exactly that and fails the build when they move.

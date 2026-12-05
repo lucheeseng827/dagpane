@@ -1132,3 +1132,45 @@ margin target, none of which are in this repository.
   a benchmark against a competing product, and it reports build size only.
 - **One machine.** Absolute times will differ on yours; the shape of the curve and the
   memory ratio should not.
+
+## What an append costs, by size
+
+ROADMAP item 8 names an append as the known limit: a new day reruns every cell over every row
+to find what the tail changed. Before choosing a fix (ADR-0013), this measures where the time
+goes. `crates/app/tests/appends.rs` takes `examples/apps/21-orders-churn.toml` over its orders
+repeated to each size, appends a tail, and times the refresh path in three parts — the three an
+option could remove:
+
+* **read** — `refresh::read`: the file parsed into a frame and held to its shape;
+* **weigh** — `App::with_sources`: the new frame's columns digested, the new graph built;
+* **pass** — `AppSession::rebase`: every cell the new rows reach, run.
+
+```text
+cargo test --release -p dagpane-app --test appends -- --ignored --nocapture
+```
+
+Median of three, release build, one AMD Ryzen 9 8945HS (16 threads), in a Linux container:
+
+| rows | tail | read ms | weigh ms | pass ms | total ms | cells | panes |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 20,000 | 1 | 42.8 | 5.2 | 31.1 | 79.1 | 7 | 1 |
+| 20,000 | 100 | 44.8 | 5.3 | 31.2 | 81.3 | 7 | 7 |
+| 200,000 | 1 | 400.8 | 52.0 | 341.2 | 794.0 | 7 | 1 |
+| 200,000 | 100 | 393.5 | 51.4 | 341.2 | 786.1 | 7 | 6 |
+| 1,000,000 | 1 | 1,929.3 | 261.8 | 1,984.4 | 4,175.5 | 7 | 1 |
+| 1,000,000 | 100 | 1,942.0 | 260.7 | 1,914.1 | 4,116.7 | 7 | 6 |
+
+**What it says.**
+
+* **The cost is the file, not the tail.** One row or a hundred, within noise: every part is
+  linear in the rows already there, about 4 µs a row in all at a million.
+* **Read and pass split it roughly in half** — read a little ahead at small sizes (54% and 39%
+  at 20 thousand rows, 50% and 43% at 200 thousand), even at a million (46% and 48%) — and
+  **weigh is 6–7%** throughout.
+* So digests taken in row chunks, which would shrink only the weigh, buy at most a sixteenth.
+  Reading only the tail would remove about half. Folding only the tail into the aggregates
+  would remove about the other half — and is the one that changes what a pass is.
+
+ADR-0013 decides from these. The panes column is what the tail changed, and it does not move
+the cost: one row moves one pane's answer and a hundred move six or seven, for the same seven
+cells over every row.

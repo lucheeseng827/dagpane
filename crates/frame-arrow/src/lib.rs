@@ -373,7 +373,7 @@ fn visit_buffers(data: &ArrayData, visit: &mut dyn FnMut(usize, usize)) {
 use arrow_array::builder::{
     BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, StringDictionaryBuilder,
 };
-use dagpane_core::frame::{ColumnHint, FrameBuilder};
+use dagpane_core::frame::{ColumnHint, FrameBuilder, Layout};
 
 /// One column under construction.
 enum ColumnSink {
@@ -456,19 +456,25 @@ impl FrameBuilder for ArrowFrameBuilder {
             // doubling, so 200 000 rows ended in a buffer of 262 144 keys — and
             // `memory_size`, which a host's byte budget is summed from, counts a buffer's
             // capacity rather than its length, so that slack was billed as data.
+            //
+            // The values' bytes are the hint's when the reader knew them — an upper bound, so
+            // the buffer is sized once and never doubles — and otherwise twelve apiece.
             ColumnType::Text if Self::worth_encoding(hint) => {
                 let distinct = hint.distinct.unwrap_or(0);
                 ColumnSink::Dict(StringDictionaryBuilder::with_capacity(
                     n,
                     distinct,
-                    distinct * 12,
+                    hint.bytes.unwrap_or(distinct * 12),
                 ))
             }
             // 12 bytes per value is arrow's own rule of thumb for the offsets plus a short
-            // string. A guess, where the dictionary's sizes above are counts: the hint carries
-            // no text lengths, so a column of longer strings grows past this and one of
-            // shorter strings is billed, in `memory_size`, for the bytes it did not use.
-            ColumnType::Text => ColumnSink::Text(StringBuilder::with_capacity(n, n * 12)),
+            // string, used when the reader could not say. A guess: a column of longer strings
+            // grows past it, by doubling, and one of shorter strings is billed, in
+            // `memory_size`, for the bytes it did not use.
+            ColumnType::Text => ColumnSink::Text(StringBuilder::with_capacity(
+                n,
+                hint.bytes.unwrap_or(n * 12),
+            )),
         });
         self.sinks.len() - 1
     }
@@ -508,6 +514,10 @@ impl FrameBuilder for ArrowFrameBuilder {
 
     fn finish(self: Box<Self>) -> Arc<dyn Frame> {
         Arc::new(self.finish_arrow())
+    }
+
+    fn layout(&self) -> Layout {
+        Layout::Columnar
     }
 }
 
@@ -767,6 +777,7 @@ mod tests {
                 ColumnHint {
                     rows: Some(rows),
                     distinct,
+                    bytes: None,
                 },
             );
         }

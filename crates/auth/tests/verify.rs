@@ -115,14 +115,29 @@ fn a_star_in_the_claim_opens_everything_and_any_app_needs_no_claim_at_all() {
 
     let mut starred = claims();
     starred["dagpane_apps"] = serde_json::json!(["*"]);
-    assert!(apps().admit(&jwks, &idp.sign(starred), "anything").is_ok());
+    let viewer = apps().admit(&jwks, &idp.sign(starred), "anything").unwrap();
+    // Opens it, and does not name it: a server whose names are tenants asks the second.
+    assert!(viewer.may_open("anything"));
+    assert!(!viewer.names("anything"));
 
     // `AnyApp` is the single-app case: a valid token is the whole check.
     let mut bare = claims();
     bare.as_object_mut().unwrap().remove("dagpane_apps");
-    assert!(policy(Access::AnyApp)
+    let viewer = policy(Access::AnyApp)
         .admit(&jwks, &idp.sign(bare), "whatever")
-        .is_ok());
+        .unwrap();
+    assert!(!viewer.names("whatever"));
+}
+
+#[test]
+fn a_claim_names_only_what_it_lists() {
+    let idp = Idp::new("k1");
+    let jwks = Jwks::parse(&idp.jwks()).unwrap();
+    let mut listed = claims();
+    listed["dagpane_apps"] = serde_json::json!(["sales", "*x"]);
+    let viewer = apps().admit(&jwks, &idp.sign(listed), "sales").unwrap();
+    assert!(viewer.names("sales"));
+    assert!(!viewer.names("ops") && !viewer.names("*") && !viewer.names("x"));
 }
 
 // ── and refuses everything else ────────────────────────────────────────────────────────────
@@ -447,4 +462,141 @@ fn an_encryption_key_is_skipped_by_name_rather_than_used_to_verify() {
         }
         other => panic!("an `enc` key was loaded for verification: {other:?}"),
     }
+}
+
+// ── zones: one owner's apps under a label of its own ──────────────────────────────────────
+
+fn zones() -> Policy {
+    policy(Access::Zone {
+        claim: "zones".into(),
+        parent: "example.com".into(),
+    })
+}
+
+/// A zone opens every app one label or more under it, and nothing else: not another owner's,
+/// not a name merely ending in the same letters, not the zone's own name, and not the same
+/// zone under another parent.
+#[test]
+fn a_zone_opens_the_apps_under_it_and_nothing_else() {
+    let idp = Idp::new("k1");
+    let jwks = Jwks::parse(&idp.jwks()).unwrap();
+    let mut held = claims();
+    held["zones"] = serde_json::json!(["acme"]);
+    let token = idp.sign(held);
+
+    for name in [
+        "sales.default.acme.example.com",
+        "sales.acme.example.com",
+        "a.b.c.acme.example.com",
+    ] {
+        let viewer = zones().admit(&jwks, &token, name).unwrap();
+        assert!(viewer.may_open(name), "{name}");
+    }
+    for name in [
+        "sales.default.globex.example.com",
+        "sales.default.notacme.example.com",
+        "acme.example.com",
+        "sales.default.acme.example.org",
+        "sales.default.acme.example.com.evil.test",
+        "sales.default.acme.notexample.com",
+        "sales",
+    ] {
+        match zones().admit(&jwks, &token, name) {
+            Err(AuthError::Forbidden { .. }) => {}
+            other => panic!("{name} was not refused as another zone's: {other:?}"),
+        }
+    }
+
+    // The claim names the zone itself, so a server can ask which zone a viewer is in.
+    let viewer = zones()
+        .admit(&jwks, &token, "sales.default.acme.example.com")
+        .unwrap();
+    assert!(viewer.names("acme"));
+    assert!(!viewer.names("globex"));
+}
+
+/// An entry that is not a zone name opens nothing — `"*"` above all, and a name in capitals,
+/// which is another name, not the same one spelt loudly. An absent claim opens nothing either.
+#[test]
+fn a_zone_has_no_wildcard_and_no_second_spelling() {
+    let idp = Idp::new("k1");
+    let jwks = Jwks::parse(&idp.jwks()).unwrap();
+    for entries in [
+        serde_json::json!(["*"]),
+        serde_json::json!(["Acme"]),
+        serde_json::json!([""]),
+        serde_json::json!(["-acme"]),
+        serde_json::json!(["acme."]),
+        serde_json::json!("acme"),
+        serde_json::json!([7]),
+    ] {
+        let mut held = claims();
+        held["zones"] = entries.clone();
+        assert!(
+            zones()
+                .admit(&jwks, &idp.sign(held), "sales.default.acme.example.com")
+                .is_err(),
+            "{entries} opened an app"
+        );
+    }
+    assert!(zones()
+        .admit(&jwks, &idp.sign(claims()), "sales.default.acme.example.com")
+        .is_err());
+}
+
+/// A zone is one label: an owner's. A claim naming `default.acme` — part of acme's apps —
+/// opens nothing, not even what is under it; an entry beside it that is a zone still counts.
+#[test]
+fn a_zone_is_one_label_and_a_dotted_entry_opens_nothing() {
+    let idp = Idp::new("k1");
+    let jwks = Jwks::parse(&idp.jwks()).unwrap();
+    let app = "sales.default.acme.example.com";
+    let held = |entries: serde_json::Value| {
+        let mut held = claims();
+        held["zones"] = entries;
+        idp.sign(held)
+    };
+    for entries in [
+        serde_json::json!(["default.acme"]),
+        serde_json::json!(["acme.example.com"]),
+    ] {
+        match zones().admit(&jwks, &held(entries.clone()), app) {
+            Err(AuthError::Forbidden { .. }) => {}
+            other => panic!("{entries} opened {app}: {other:?}"),
+        }
+    }
+    for entries in [
+        serde_json::json!(["acme"]),
+        serde_json::json!(["default.acme", "acme"]),
+    ] {
+        let viewer = zones().admit(&jwks, &held(entries.clone()), app).unwrap();
+        assert!(viewer.may_open(app), "{entries}");
+        assert!(!viewer.names("default.acme"), "{entries}");
+    }
+}
+
+/// A zone policy without a claim to read, or under a parent that is not a domain name, is
+/// refused before anything depends on it. Which name a door checks is the access's to say.
+#[test]
+fn a_zone_policy_is_checked_before_it_is_used() {
+    assert!(zones().check().is_ok());
+    for (claim, parent) in [
+        ("", "example.com"),
+        ("zones", ""),
+        ("zones", "Example.com"),
+        ("zones", ".example.com"),
+        ("zones", "example.com."),
+        ("zones", "*.example.com"),
+    ] {
+        let policy = policy(Access::Zone {
+            claim: claim.into(),
+            parent: parent.into(),
+        });
+        assert!(policy.check().is_err(), "{claim:?} under {parent:?}");
+    }
+
+    let host = "sales.default.acme.example.com";
+    assert_eq!(zones().access.app_at(host), host);
+    assert_eq!(apps().access.app_at(host), "sales");
+    assert_eq!(policy(Access::AnyApp).access.app_at("door"), "door");
 }

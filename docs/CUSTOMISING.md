@@ -122,17 +122,294 @@ csv = "sales.csv"              # short form of file = { path = "sales.csv", form
 ```
 
 Paths are relative to the manifest's own directory, never to the directory you started the
-process from, so an app behaves the same wherever it is launched. Four forms:
+process from, so an app behaves the same wherever it is launched. Six forms:
 
 | form | needs |
 |---|---|
-| `csv = "…"` or `file = { path, format }` | nothing; `format` defaults to the extension |
-| `http = { url = "…" }` | a binary built with the `http` feature |
+| `csv = "…"` or `file = { path, format, max_rows, max_bytes, columns }` | nothing; `format` is `csv` or `parquet`, defaulting to the extension (Parquet needs the `parquet` feature, on in a released binary); `max_rows` and `max_bytes` bound a Parquet file, and `columns` names the ones it reads (see below) |
+| `http = { url = "…", format = "…", bearer_env = "…", max_rows, max_bytes, columns }` | a binary built with the `http` feature; `format` is `csv` (the default) or `parquet`; `bearer_env` is optional; `max_bytes` caps the body, `max_rows` and `columns` a Parquet body |
 | `sql = { dsn, query, watch }` | a binary built with the `sql` feature |
-| `refresh_secs = N` on any source | nothing: a running `run`, `serve` or `host` re-reads it every N seconds while anybody is viewing the app, and refuses rows whose columns changed. `dagpane refresh` re-reads regardless |
+| `bucket = { uri = "s3://…/prefix/", select, match, ready, … }` | a binary built with the `bucket` feature; the objects under a prefix of an S3-compatible store (see below) |
+| `push = { window, max_rows, coalesce }` | a program that embeds dagpane to append batches to it, and a `[[source.column]]` declaration; rows an application sends rather than rows read from somewhere, held for a `window` of 7 days at most (see below) |
+| `refresh_secs = N` on any source | nothing: a running `run`, `serve` or `host` re-reads it every N seconds while anybody is viewing the app, puts the rows in the shape the app holds (a column added upstream is dropped and named, a reorder absorbed) and refuses rows that lost or retyped a column it holds; the page labels each pane with the age of what it shows, and says when a refresh is failing (see below). `dagpane refresh` re-reads regardless |
+| `[[source.column]]` entries on any source | nothing: the columns it declares, which every read is held to (see below) |
+| `order_by = ["…", …]` on any source but `push` | nothing: every read is sorted by these columns, ascending, nulls last, before anything weighs it, so the same rows exported in another order are the same data and nothing reruns. Opt-in, since it is a sort per read (one pass over the key when the rows already arrive in order). On a declared source it names declared columns. `dagpane check` warns when the key leaves rows tied, since those keep the file's order |
 
-The published container image is built without those two features, and says so rather than
-failing at run time:
+A server that wants a token gets one from the environment, never from the manifest or the URL.
+`bearer_env` names the variable; each request reads it and sends `Authorization: Bearer <value>`,
+so a rotated token is picked up by the next refresh:
+
+```toml
+[[source]]
+name = "revenue"
+http = { url = "https://data.example.com/v1/export?path=/marts/revenue.parquet&fmt=csv", bearer_env = "DATA_TOKEN" }
+```
+
+```console
+$ DATA_TOKEN=… dagpane run app.toml
+```
+
+An unset variable is an error that names it, and nothing is sent in its place. A bearer token
+is sent over `https://`, or over `http://` only to this machine (`localhost`, `127.0.0.1`,
+`[::1]`); `http://` to anywhere else is refused when the app compiles. Such a request also
+ignores `HTTP_PROXY` and `ALL_PROXY`, which would otherwise carry the token in clear text to the
+proxy; over `https://` a proxy only tunnels encrypted bytes and is still used. A redirect never
+carries the token on.
+
+A mart is usually Parquet, and dagpane reads it directly — from disk, or from an export
+endpoint that serves Parquet. `format` is named for a URL, never guessed: one endpoint answers
+both at one path.
+
+```toml
+[[source]]
+name = "revenue"
+file = { path = "marts/revenue.parquet" }   # or format = "parquet" for another extension
+
+[[source]]
+name = "channels"
+http = { url = "https://data.example.com/v1/export?path=/marts/channels.parquet&fmt=parquet", format = "parquet", bearer_env = "DATA_TOKEN" }
+```
+
+What a Parquet source maps, and what it refuses (by the column's name, before reading a row):
+
+| in the file | in dagpane |
+|---|---|
+| integers, including unsigned (a `uint64` past `i64::MAX` is refused, never wrapped) | `int` |
+| floats, and decimals up to 128 bits (a stated precision trade-off) | `float` |
+| booleans | `bool` |
+| strings | `text`, kept dictionary-encoded where the file and the backend allow |
+| dates; timestamps | `text`: `2026-11-12`; `2026-11-12T12:00:00Z` (`Z` when UTC-adjusted), which a `line` pane's date axis plots |
+| nested columns, binary, times of day, durations, intervals | refused |
+| codecs other than Snappy, zstd or none; the `DELTA_BYTE_ARRAY` encoding | refused |
+
+A Parquet source is **bounded**: by default a million rows and 256 MiB, both for the file and
+for what reading it takes. A source sets its own with `max_rows` and `max_bytes` (bytes, as an
+integer: `max_bytes = 536_870_912` for 512 MiB). On a CSV `file` both are an error, because a
+CSV is read whole and nothing would keep them. On an `http` source `max_bytes` caps the body of
+either format, CSV included, and `max_rows` is for Parquet only.
+
+A file larger than `max_bytes` is refused before it is read, unless the source names its
+`columns` (below). Otherwise it is read once, whole,
+and what parsing and decoding it then take is checked before it is allocated:
+- the footer and every page header, against the bytes that hold them;
+- the row count;
+- the pages decoding holds at once;
+- an estimate of the frame.
+
+Text that a file stores compactly but that would expand once decoded — one long string
+repeated on every row, for example — is counted the way it will be held, and refused by name
+when it would not fit. Where a header cannot say how far text expands, its keys are counted
+first. A footer or page header whose numbers do not add up is refused as malformed, never
+believed. A dashboard is meant to read an aggregated table; the raw events belong in the
+explorer.
+
+A Parquet source can **read only the columns it names**, in the order the app should see them:
+
+```toml
+[[source]]
+name = "orders"
+file = { path = "marts/orders_daily.parquet", columns = ["day", "region", "revenue"] }
+```
+
+The other columns are never read off disk, never decoded, never counted against `max_bytes`,
+and never a reason to refuse the file — a nested column, a codec dagpane does not take or a
+page too large for the limit only matter in a column that is read. A file refused for a column
+dagpane does not map says so and suggests `columns`. dagpane reads the file's footer, then only
+the named columns' bytes, and `max_bytes` holds those: a file far larger than `max_bytes`
+loads when the columns named are small. An `http` source still fetches the whole body, which
+`max_bytes` must hold. A name the file does not have is refused when the app compiles, with the
+closest name it does have; so is an empty list, a name given twice, and `columns` on a CSV,
+which is parsed whole. A cell that reads a column the list leaves out fails the same way it
+would for any missing column, naming it.
+
+A **bucket prefix** is many objects, and a source is one table, so it says which:
+
+```toml
+[[source]]
+name = "orders"
+refresh_secs = 900
+
+[source.bucket]
+uri = "s3://acme-lake/marts/orders_daily/"
+match = "*.parquet"
+ready = "_SUCCESS"
+region = "eu-west-1"
+access_key_env = "LAKE_KEY_ID"
+secret_key_env = "LAKE_SECRET"
+```
+
+| field | |
+|---|---|
+| `select` | `newest` (the default): the newest object matching `match`. `all`: every one, in key order, concatenated — of one format and one set of columns and types, or refused naming the object and the column. `key`: the one object the URI names |
+| `match` | objects by the last part of their key, `*` any run and `?` any one character. Omitted: every object whose name does not start with `_` or `.` |
+| `ready` | a marker beside the prefix that must be present and no older than what is read. Until it is, the prefix is mid-publish: the app does not compile against it, and a refresh keeps the rows it has and looks again next time. It is only as good as the publisher's half of it: remove the marker before changing the prefix, write it after the objects |
+| `access_key_env`, `secret_key_env`, `session_token_env` | the **names** of the environment variables holding the credentials, read at each request. Neither named: requests go unsigned, for a public bucket |
+| `region`, `endpoint` | the store's region (`us-east-1` by default), and an origin for a store other than AWS's (MinIO, R2), addressed path-style. Credentials never go over plain `http` to another machine |
+| `format`, `max_rows`, `max_bytes`, `columns` | as a file's. `max_bytes` holds what is read of every object selected; with `columns`, a Parquet object's footer and those columns' chunks are fetched by ranged requests |
+
+A poll costs one listing: the source's version is the digest of the objects it selects and
+the marker, so a prefix that publishes daily moves its bytes once a day however often it is
+checked. Every read names the ETag the listing gave (`If-Match`), so an object replaced while
+it is read is refused and read again at the next refresh, never read half old and half new. A
+store that gives an object no ETag has it read whole, in one response; reading it by its
+`columns` would take ranges no ETag pins to one version, and is refused.
+
+**A bucket source reads files, not tables.** It has no Iceberg reader, so it does not apply an
+Iceberg table's row deletes, and the data files under such a table's prefix are not the table.
+Read an Iceberg table that has deletes through an export that applies them (for example
+Lakeleto's `/v1/export`, as an `http` source), not as raw files.
+
+A source can **declare its columns**, and every read of it is then held to the declaration:
+
+```toml
+[[source]]
+name = "orders"
+csv = "orders.csv"
+
+[[source.column]]
+name = "region"
+type = "text"
+
+[[source.column]]
+name = "revenue"
+type = "float"
+```
+
+The app is checked against the declared columns, in the declared order, so they are the only
+ones a cell can name. Each read is held to them, both when the app compiles and at every refresh:
+
+| a read that | |
+|---|---|
+| is missing a declared column, or has it as another type | refused, naming the column, the declared type and the columns the read has. `dagpane check` fails; a refresh keeps the rows the app had and says why |
+| has a column the declaration does not name | read without it; `dagpane check` and the refresh say which were dropped. A Parquet source that names no `columns` reads only the declared ones, so an undeclared column is never read at all, one dagpane does not map (a nested one, say) included |
+| has the declared columns in another order | read, in the declared order |
+| has `int` where `float` is declared, or a column with no value in any row | read as the declared type. A CSV column of whole numbers is inferred as `int`, and an empty one as `text`, whatever the column means |
+| has a column of numbers, or of `true`/`false`, where `text` is declared | from a CSV, read as written: the reader is told before it parses, so a zip code keeps its leading zero. From a source whose types are its own (Parquet, SQL), refused |
+
+```console
+$ dagpane check app.toml
+dagpane: Orders — 2 cells (0 inputs, 1 computed), 1 panes
+  1 data source(s) loaded at start-up and shared by every session
+  orders: declares 2 column(s); a read missing one, or holding one as another type, is refused
+  orders: dropped 2 undeclared column(s): day, channel
+  ok
+
+$ dagpane check app.toml        # after the producer dropped `revenue`
+dagpane: app.toml: source `orders`: what it read is not what it declares: column `revenue` is missing — declared float; the source has 3 columns: day: text, region: text, units: int
+```
+
+`type` is `int`, `float`, `text` or `bool`. A declaration is checked on the rows, after the
+reader, so it works the same on every kind of source once the reader has taken them. It also
+tells the reader two things first: a CSV reads its `text` columns as written, and a Parquet
+source that names no `columns` reads only the declared columns. One that names `columns` must
+name every declared column, and may name more, which are read and dropped. What a reader refuses
+first is still refused: a Parquet column dagpane does not map that `columns` names, and, for a
+bucket with `select = "all"`, any object whose columns as read differ from the first object's —
+every column of a CSV object, the declared ones of a Parquet object. Without a declaration a
+source is read as it is, and a refresh refuses any change to its columns, an added one included:
+a producer that adds columns is the reason to declare.
+
+**A page says how old its numbers are.** Under `run`, `serve` and `host`, in an app with a
+`refresh_secs` on any source, each pane over a source is labelled with the age of the rows it
+shows — *as of 14:02*, with the date when it is not today — and a pane over two sources takes the
+older. The age is the view's: when the rows it rests on were first read. New rows that change
+none of a viewer's panes still move their view onto them, so the age moves and nothing is
+repainted; a refresh that reads the same rows again moves neither — unless they come back as
+another version of their table, which moves the age and the label below and still repaints
+nothing. When a refresh fails, the panes
+keep the last good value, dimmed, and say *refresh failing*. The page is told when a source starts
+failing, when it fails for a different reason, and when it stops — and nothing more while it goes
+on failing for the same reason, however many ticks that is. A failing pane reads *showing the rows from 14:02 · refresh failing since 14:05:* and why.
+What the page is told is a code — *could not be reached*, *its answer could not be read*,
+*sent rows missing a column this page reads, or with one changed* — never the error itself, which names hosts, paths and queries;
+the whole error goes to the server's log, as it always has.
+
+**And which table it reads, when the rows say.** A source whose rows say what they are labels
+its panes with the table, its version and when it was made, under the age: *marts/revenue ·
+v20261130T040000Z · made 30 Nov 04:00*. Two kinds of source say it today, both of tables
+Lakeleto wrote: an `http` source of Lakeleto's `/v1/export`, from the `lakeleto-provenance` and
+`lakeleto-mart` headers of the read that brought the rows, and a Parquet `file`, from its
+footer. A dashboard of `<mart>@latest` says which version each refresh brought it, and a
+version promoted with exactly the rows of the one before moves the label and repaints nothing.
+A version withdrawn from its mart and read by its name is marked *(withdrawn)*.
+
+- **The label is the rows' own.** It comes from the read that brought them, never a second
+  request, so it cannot name rows the page does not hold. It is what the source says of them,
+  not a proof: any server an `http` source reads can send the same headers, and is trusted to
+  name its tables as far as it is trusted for the rows. One that will not parse, is too long
+  (a table over 256 characters, a version over 64) or holds a control character is left out,
+  and the rows load as they always did.
+- **It names no address.** Where a source lives, and the query that reaches it, are the
+  server's to know; a page is told the table's name and not where to find it.
+- **An embed is not told it.** A page embedded on somebody else's site is told how old its rows
+  are and whether a refresh is failing, and nothing of the names of the tables behind it: those
+  are the dashboard author's to put on another site, not this server's.
+- **`dagpane refresh --json`** reports it per source, as `label`.
+
+**A source that declares its columns and has a `refresh_secs` can start without its rows.** If
+its first read fails because it could not be reached or its answer could not be read, the app
+compiles against the declaration instead, `run` says so on stderr, and its panes read *never
+loaded · could not be reached · retrying every 60 s* — no value and no zero — until a scheduled
+read succeeds. `dagpane check` and `dagpane export` still fail on it, naming the source: a
+check is the one place that has to read every source, and a bundle has no schedule to read it
+later. A source with no declaration, or no schedule to read it again,
+fails the compile as before, and so does one configured in a way no retry can fix.
+
+**A `push` source is written to, not read.** It is a window an application appends batches of
+rows to, and the app reads it like any other source:
+
+```toml
+[[source]]
+name = "orders"
+push = { window = "24h", max_rows = 100000, coalesce = "5s" }
+
+[[source.column]]
+name = "region"
+type = "text"
+
+[[source.column]]
+name = "amount"
+type = "float"
+```
+
+- **It is bounded, and both bounds are required.** A batch that would take the window over
+  `max_rows` is refused, naming the source, and nothing in it is kept: aggregate before pushing, or
+  shorten the window. Batches that arrived more than `window` before a new one leave the window as
+  it arrives; a batch stamped before one the window was already given counts as arriving with it,
+  so batches leave in the order they came. A window no batch reaches keeps its last rows. Spans
+  are a whole number followed by `s`, `m`, `h` or `d`, and `window` is 7 days (`"7d"`) at most:
+  a longer one is refused when the app compiles. A window is what a live page shows, not a
+  history: to keep the events, also land them with a writer such as shapeshift.
+- **Its age is when its rows were read, not when they arrived.** A pane over a pushed source is
+  labelled with the time the app last read new rows from the window. Batches that land while
+  somebody is viewing are read within `coalesce`, so the two are close. Batches that land while
+  nobody is viewing are read when the first viewer arrives, and labelled then.
+- **It declares its columns.** A batch in any other columns is refused, naming both sets. Until a
+  batch lands, the source is a table of no rows in those columns: an empty table, not *never
+  loaded*.
+- **A batch is applied once.** Each one carries an id its sender chose. Sent again with the same
+  rows, as a retry is, it is dropped. Sent again with different rows, it is refused, naming the id.
+  The window remembers the ids of the batches it holds; a batch that has left it can land again.
+  An empty batch holds nothing, so it is acknowledged and not held, and its id is not remembered.
+- **`coalesce` is its schedule** (5 s when not given, a day at most): while anybody is viewing
+  the app, their page is brought up to date with the batches that landed, once per `coalesce` at
+  most. `refresh_secs` does not apply. With nobody viewing, batches wait in the window, and **the first viewer back
+  opens on them**, not on what the last viewer saw.
+- **Nothing in `dagpane run` or `serve` appends to it**, and `dagpane check` says so. A program that
+  embeds dagpane does: `app.push("orders")` is the window, and `append(batch_id, rows, arrived)`
+  lands a batch. The hosted ingest API — a key, a data contract, a `POST` per batch — is not part of
+  this repository.
+
+A table Lakeleto wrote carries its provenance in the footer (`lakeleto.provenance`: which
+table, created when, how many rows); `dagpane_connect::parquet::provenance_file` reads it
+without touching a row, and a load labels its panes from the footer it read (see *And which
+table it reads*, above).
+
+The browser build (`dagpane export`'s static page, `dagpane-wasm`) reads CSV: it is handed
+text, and Parquet is binary.
+
+The published container image is built without `http`, `sql` and `bucket`, and says so rather
+than failing at run time:
 
 ```console
 $ dagpane check http.toml
@@ -213,7 +490,7 @@ Panes appear **in the order they are written**. Every pane names a `cell` and ma
 | `metric` | `label`, `decimals`, `prefix`, `suffix` |
 | `table` | `max_rows` (50 by default — a wire cap; a truncated table says so) |
 | `bar` | `label_column`, `value_column` |
-| `line` | `x_column`, `y_column` — the `sort` step decides the line's direction |
+| `line` | `x_column`, `y_column` — the `sort` step decides the line's direction. `x_column` is numeric, or text holding ISO-8601 dates (`2026-11-09`, `2026-11`, `2026-11-09T12:00:00Z`), spaced by time so a missing month is a gap |
 | `text` | none |
 | `custom` | `renderer`, `columns`, `max_rows` (500), `options` — see below |
 

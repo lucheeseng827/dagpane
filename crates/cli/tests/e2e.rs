@@ -57,6 +57,317 @@ fn check_reports_a_broken_app_and_exits_non_zero() {
 }
 
 #[test]
+fn check_says_what_a_declaration_refuses_and_fails_on_data_that_breaks_it() {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("declared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.toml");
+    std::fs::write(
+        &path,
+        "[app]\ntitle = \"Declared\"\n\n[[source]]\nname = \"sales\"\ncsv = \"sales.csv\"\n\n\
+         [[source.column]]\nname = \"region\"\ntype = \"text\"\n\n\
+         [[source.column]]\nname = \"revenue\"\ntype = \"float\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("sales.csv"), "region,revenue,channel\nn,1.5,web\n").unwrap();
+
+    let out = dagpane(&["check", path.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "  sales: declares 2 column(s); a read missing one, or holding one as another type, \
+             is refused\n  sales: dropped 1 undeclared column(s): channel\n"
+        ),
+        "{text}"
+    );
+
+    std::fs::write(dir.join("sales.csv"), "region\nn\n").unwrap();
+    let out = dagpane(&["check", path.to_str().unwrap()]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("source `sales`: what it read is not what it declares: column `revenue` is missing — declared float"),
+        "{err}"
+    );
+}
+
+/// `order_by` is a rule every read is held to, so `check` says so — and warns when the key
+/// leaves rows in the file's order, naming how many.
+#[test]
+fn check_says_what_order_by_sorts_and_warns_when_the_key_ties() {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("order-by-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("sales.csv"),
+        "id,region,revenue\n3,n,1\n1,s,2\n2,n,3\n",
+    )
+    .unwrap();
+    let manifest = |key: &str| {
+        let path = dir.join(format!("{key}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "[app]\ntitle = \"Ordered\"\n\n[[source]]\nname = \"sales\"\n\
+                 csv = \"sales.csv\"\norder_by = [\"{key}\"]\n"
+            ),
+        )
+        .unwrap();
+        dagpane(&["check", path.to_str().unwrap()])
+    };
+
+    let out = manifest("id");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("  sales: every read is sorted by id\n"),
+        "{text}"
+    );
+    assert!(!text.contains("warning"), "{text}");
+
+    let out = manifest("region");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("  warning: sales: 2 of 3 rows share their region with another row"),
+        "{text}"
+    );
+
+    let out = manifest("channel");
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "order_by names `channel`, which its rows do not have; they have: id, region, revenue"
+        ),
+        "{err}"
+    );
+}
+
+/// A scheduled `sql` source with nothing to watch is warned about before anything is read, so the
+/// warning is there even where the database is not reachable — here, nowhere.
+#[test]
+fn check_warns_on_a_scheduled_sql_source_with_nothing_to_watch() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("watch-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.toml");
+    std::fs::write(
+        &path,
+        "[app]\ntitle = \"Orders\"\n\n[[source]]\nname = \"orders\"\nrefresh_secs = 60\n\
+         sql = { dsn = \"postgres://ro@127.0.0.1:1/shop\", query = \"select 1 as n\" }\n",
+    )
+    .unwrap();
+    let out = dagpane(&["check", path.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warning") && err.contains("source `orders` is re-read on its schedule only"),
+        "{err}"
+    );
+}
+
+/// A pushed source is written to rather than read, so `check` says what bounds it and that
+/// nothing in the binary is what writes to it.
+#[test]
+fn check_says_what_bounds_a_pushed_source_and_what_fills_it() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pushed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.toml");
+    std::fs::write(
+        &path,
+        "[app]\ntitle = \"Live\"\n\n[[source]]\nname = \"orders\"\n\
+         push = { window = \"24h\", max_rows = 5000, coalesce = \"2s\" }\n\n\
+         [[source.column]]\nname = \"amount\"\ntype = \"float\"\n",
+    )
+    .unwrap();
+
+    let out = dagpane(&["check", path.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "  orders: pushed; holds at most 5000 rows, and a batch leaves once one arrives more \
+             than 1d after it; brought up to date every 2 s while anyone is viewing the app\n  \
+             orders: nothing in this binary appends to it; a program embedding dagpane does, \
+             through `App::push`\n  orders: declares 1 column(s)"
+        ),
+        "{text}"
+    );
+}
+
+/// `check` reads every source now. A scheduled source that declares its columns may start
+/// without rows under `run` — but a check that passed over a source it could not read would
+/// pass a deploy whose panes open on "never loaded", so `check` fails, naming it.
+#[test]
+fn check_fails_on_a_source_it_cannot_read_that_run_would_start_without() {
+    let dir = std::env::temp_dir().join(format!("dagpane-unread-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.toml");
+    std::fs::write(
+        &path,
+        "[app]\ntitle = \"Unread\"\n\n[[source]]\nname = \"sales\"\ncsv = \"missing.csv\"\n\
+         refresh_secs = 60\n\n[[source.column]]\nname = \"region\"\ntype = \"text\"\n",
+    )
+    .unwrap();
+    let out = dagpane(&["check", path.to_str().unwrap()]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("source `sales` could not be read:")
+            && err
+                .contains("`run` and `serve` would start without its rows and read it every 60 s"),
+        "{err}"
+    );
+}
+
+/// A bundle reads every source once, as it is written, and has no schedule to read one later:
+/// `export` refuses a source it could not read rather than write a page that never loads it.
+#[test]
+fn export_refuses_a_source_it_cannot_read() {
+    let dir = std::env::temp_dir().join(format!("dagpane-unread-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("app.toml");
+    std::fs::write(
+        &path,
+        "[app]\ntitle = \"Unread\"\n\n[[source]]\nname = \"sales\"\ncsv = \"missing.csv\"\n\
+         refresh_secs = 60\n\n[[source.column]]\nname = \"region\"\ntype = \"text\"\n",
+    )
+    .unwrap();
+    let out_dir = dir.join("bundle");
+    let out = dagpane(&[
+        "export",
+        path.to_str().unwrap(),
+        "--out",
+        out_dir.to_str().unwrap(),
+    ]);
+    let written = out_dir.exists();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!out.status.success(), "{}", stdout(&out));
+    assert!(
+        !written,
+        "a bundle was written for a source it could not read"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("source `sales` could not be read:")
+            && err.contains("a bundle reads it once, as it is written")
+            && !err.contains("its panes say so"),
+        "{err}"
+    );
+}
+
+/// `check --embed-lock`: the bundled app's `all_time_revenue` sums every region for every
+/// holder, so locking `region` fails, naming it and the way in — in the words the README quotes.
+#[test]
+fn an_embed_lock_that_leaves_a_pane_open_fails_the_check_naming_it() {
+    let out = dagpane(&[
+        "check",
+        example().to_str().unwrap(),
+        "--embed-lock",
+        "region",
+    ]);
+    assert!(!out.status.success(), "{}", stdout(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "error: pane `all_time_revenue` is not downstream of locked input `region`\n  \
+             all_time_revenue ← sales   (no path through `region`)\n  an embed that locks \
+             `region` would show this pane the same to every holder"
+        ),
+        "{err}"
+    );
+    assert!(!err.contains("pane `revenue`"), "{err}");
+    let text = stdout(&out);
+    assert!(
+        text.contains(
+            "  note: `filtered` skips its filter on `region` when it is \"all\" — a lock of \
+             `region` to \"all\" would skip it too, and may show its holder rows that filter \
+             keeps out; `embed::admits` refuses such a lock, for whatever issues tokens to call\n"
+        ),
+        "{text}"
+    );
+
+    // A lock named twice is checked, and noted, once.
+    let out = dagpane(&[
+        "check",
+        example().to_str().unwrap(),
+        "--embed-lock",
+        "region",
+        "--embed-lock",
+        "region",
+    ]);
+    assert_eq!(stdout(&out).matches("note: `filtered`").count(), 1);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .matches("pane `all_time_revenue`")
+            .count(),
+        1
+    );
+
+    let out = dagpane(&[
+        "check",
+        example().to_str().unwrap(),
+        "--embed-lock",
+        "sales",
+    ]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("`sales` is not an input of this app"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn an_embed_lock_every_pane_passes_through_is_said_and_passes() {
+    let dir = std::env::temp_dir().join(format!("dagpane-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sales.csv"), "region,amount\nnorth,10\nsouth,20\n").unwrap();
+    let path = dir.join("app.toml");
+    std::fs::write(
+        &path,
+        "[app]\ntitle = \"Locked\"\n\n[[source]]\nname = \"sales\"\ncsv = \"sales.csv\"\n\n\
+         [[input]]\nname = \"region\"\nselect = { options = [\"north\", \"south\"], default = \
+         \"north\" }\n\n[[cell]]\nname = \"mine\"\nfrom = \"sales\"\n[[cell.step]]\nfilter = { \
+         column = \"region\", op = \"eq\", param = \"region\" }\n\n[[pane]]\ncell = \"mine\"\n\
+         table = {}\n",
+    )
+    .unwrap();
+    let out = dagpane(&["check", path.to_str().unwrap(), "--embed-lock", "region"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.ends_with(
+            "  embed lock `region`: every pane showing a source's rows (1) passes through it\n  \
+             ok\n"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
 fn explain_prints_the_interaction_and_names_what_was_never_looked_at() {
     let out = dagpane(&[
         "explain",
@@ -155,6 +466,153 @@ fn explain_json_carries_the_same_numbers_as_the_text() {
     assert_eq!(
         json["interaction"]["panes_sent"].as_array().unwrap().len(),
         3
+    );
+}
+
+/// `examples/apps/21-orders-churn.toml`, and a rewrite of its orders this test owns.
+fn orders_rewritten(name: &str, rewrite: impl FnOnce(&str) -> String) -> (PathBuf, PathBuf) {
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("replace-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orders = std::fs::read_to_string(examples.join("data/orders.csv")).unwrap();
+    let file = dir.join("orders.csv");
+    std::fs::write(&file, rewrite(&orders)).unwrap();
+    (examples.join("apps/21-orders-churn.toml"), file)
+}
+
+fn replace(app: &Path, file: &Path, json: bool) -> Output {
+    let spec = format!("orders={}", file.display());
+    let mut args = vec!["explain", app.to_str().unwrap(), "--replace-source", &spec];
+    if json {
+        args.push("--json");
+    }
+    dagpane(&args)
+}
+
+#[test]
+fn explain_replace_source_with_the_same_rows_costs_nothing() {
+    let (app, file) = orders_rewritten("same", str::to_string);
+    let out = replace(&app, &file, false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("the same data the app holds"), "{text}");
+    assert!(text.contains("0 of 7 panes were sent"), "{text}");
+}
+
+#[test]
+fn explain_replace_source_prices_an_appended_row_and_a_reorder() {
+    // One row appended that changes nothing shown: every cell reruns (the row count is in
+    // every key) and nothing is sent.
+    let (app, file) = orders_rewritten("append", |o| {
+        format!("{o}20001,2026-10-31,east,paid,100.00,5.00,0.0001,2026-11-01T00:00:00Z\n")
+    });
+    let out = replace(&app, &file, false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("read 20001 rows"), "{text}");
+    assert!(text.contains("looked at 8 of 9 cells"), "{text}");
+    assert!(text.contains("patch: 0 of 7 panes"), "{text}");
+
+    // A FILE that is not there fails the command rather than reading as "not applied".
+    let out = replace(&app, &file.with_file_name("ordrs.csv"), true);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is not a file"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The same rows in another order.
+    let (app, file) = orders_rewritten("reversed", |o| {
+        let mut lines: Vec<&str> = o.lines().collect();
+        lines[1..].reverse();
+        lines.join("\n") + "\n"
+    });
+    let out = replace(&app, &file, true);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let i = &json["interaction"];
+    assert_eq!(i["replaced_source"]["outcome"], "applied");
+    assert_eq!(i["replaced_source"]["rows"], 20000);
+    assert_eq!(i["panes_sent"].as_array().unwrap().len(), 5, "{i}");
+}
+
+#[test]
+fn explain_replace_source_ignores_an_added_column_and_refuses_a_dropped_one() {
+    let (app, file) = orders_rewritten("added", |o| {
+        let mut out = String::new();
+        for (n, line) in o.lines().enumerate() {
+            out.push_str(line);
+            out.push_str(if n == 0 { ",channel\n" } else { ",web\n" });
+        }
+        out
+    });
+    // A column added upstream is not a new shape: it is dropped and named, and the rest is the
+    // data the app holds.
+    let out = replace(&app, &file, false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(
+        text.contains("ignored 1 column(s) the app does not hold: channel"),
+        "{text}"
+    );
+    assert!(text.contains("the same data the app holds"), "{text}");
+
+    // A column the app holds that is gone is: refused, by name, and the page keeps its rows.
+    let (_, dropped) = orders_rewritten("dropped", |o| {
+        o.lines()
+            .map(|line| line.rsplit_once(',').unwrap().0.to_string() + "\n")
+            .collect()
+    });
+    let out = replace(&app, &dropped, false);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("not applied"), "{text}");
+    assert!(
+        text.contains("column `updated_at` is missing — held text"),
+        "{text}"
+    );
+    assert!(text.contains("the page keeps the rows it had"), "{text}");
+
+    // A cell that is not a source, and two measurements at once, are refused outright.
+    let out = dagpane(&[
+        "explain",
+        app.to_str().unwrap(),
+        "--replace-source",
+        &format!("revenue={}", file.display()),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no source `revenue`"));
+
+    let out = dagpane(&[
+        "explain",
+        app.to_str().unwrap(),
+        "--change-column",
+        "orders.amount",
+        "--replace-source",
+        &format!("orders={}", file.display()),
+    ]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--change-column") && err.contains("cannot be used with"),
+        "{err}"
     );
 }
 

@@ -48,8 +48,8 @@ pub enum PaneKind {
     },
     /// One point per row, in row order.
     Line {
-        /// The column holding each point's x. Must be numeric — a categorical axis is a
-        /// [`PaneKind::Bar`].
+        /// The column holding each point's x: numeric, or text holding ISO-8601 dates or
+        /// timestamps, which are spaced by time. A categorical axis is a [`PaneKind::Bar`].
         x_column: String,
         /// The column holding each point's y. Must be numeric.
         y_column: String,
@@ -128,6 +128,15 @@ pub struct Pane {
     /// A heading above the pane, or none.
     #[serde(default)]
     pub title: Option<String>,
+    /// The `[[source]]`s whose rows reach this pane's cell, through any number of cells, in
+    /// the manifest's order — what a page labels the pane's freshness with. A pane reading two
+    /// sources is as old as the older; a pane reading none (a control's own value) has no age
+    /// and no label.
+    ///
+    /// Derived by the compiler from the graph, never written in a manifest, and omitted from
+    /// the encoding when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
     /// How to present the cell's value.
     #[serde(flatten)]
     pub kind: PaneKind,
@@ -460,11 +469,129 @@ fn bar_view(t: &dyn Frame, label_column: &str, value_column: &str) -> Result<Vie
 
 fn line_view(t: &dyn Frame, x_column: &str, y_column: &str) -> Result<View, CellError> {
     Ok(View::Line {
-        x: numeric_column(t, x_column)?,
+        x: x_axis(t, x_column)?,
         y: numeric_column(t, y_column)?,
         x_label: x_column.to_string(),
         y_label: y_column.to_string(),
     })
+}
+
+/// A line's x: a number, or a date.
+///
+/// A date arrives as text — CSV has no date type, and neither does this engine — so a text
+/// column is accepted when **every** value is an ISO-8601 date or timestamp, and becomes seconds
+/// since 1970-01-01 UTC. Points are then spaced by time, so a missing month is a gap in the line
+/// rather than two months drawn as neighbours. One value that is not a date fails the pane and
+/// names the row: a line through a date column with one stray label in it would be drawn wrong
+/// silently, and plotting it is a promise this pane can't keep.
+fn x_axis(t: &dyn Frame, name: &str) -> Result<Vec<f64>, CellError> {
+    let c = t
+        .column_index(name)
+        .ok_or_else(|| CellError::failed(format!("no column `{name}` to plot")))?;
+    if t.column_type(c) != Some(ColumnType::Text) {
+        return numeric_column(t, name);
+    }
+    (0..t.rows())
+        .map(|r| {
+            let value = t.value_at(r, c);
+            value.as_text().and_then(iso_seconds).ok_or_else(|| {
+                CellError::failed(format!(
+                    "column `{name}` is text, and a line's x is a number or an ISO-8601 date \
+                     (2026-11-09, 2026-11 or 2026-11-09T12:00:00Z); row {r} is not one"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// Seconds since 1970-01-01T00:00:00Z for an ISO-8601 date or timestamp, or `None`.
+///
+/// Accepted: `YYYY-MM`, `YYYY-MM-DD`, and `YYYY-MM-DD` followed by `T` or a space and
+/// `HH:MM[:SS[.fraction]]`, then an optional `Z` or `±HH:MM` offset. No offset means UTC: the
+/// shape of the line is what is drawn, and a whole column without offsets keeps its spacing
+/// whatever zone it was written in.
+fn iso_seconds(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let num = |part: &str, len: usize| -> Option<i64> {
+        (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let (date, time) = match s.find(['T', 't', ' ']) {
+        Some(i) => (&s[..i], Some(&s[i + 1..])),
+        None => (s, None),
+    };
+    let mut parts = date.split('-');
+    let year = num(parts.next()?, 4)?;
+    let month = num(parts.next()?, 2)?;
+    let day = match parts.next() {
+        Some(d) => num(d, 2)?,
+        None if time.is_none() => 1,
+        None => return None,
+    };
+    if parts.next().is_some() || !(1..=12).contains(&month) || day < 1 || day > days_in(year, month)
+    {
+        return None;
+    }
+    let mut seconds = days_from_civil(year, month, day) as f64 * 86_400.0;
+
+    if let Some(time) = time {
+        let (clock, offset) = match time.find(['Z', 'z', '+', '-']) {
+            Some(i) => (&time[..i], &time[i..]),
+            None => (time, ""),
+        };
+        let (hms, fraction) = match clock.split_once('.') {
+            Some((hms, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+                (hms, format!("0.{f}").parse::<f64>().ok()?)
+            }
+            Some(_) => return None,
+            None => (clock, 0.0),
+        };
+        let mut hms = hms.split(':');
+        let h = num(hms.next()?, 2)?;
+        let m = num(hms.next()?, 2)?;
+        let sec = match hms.next() {
+            Some(x) => num(x, 2)?,
+            None => 0,
+        };
+        if hms.next().is_some() || h > 23 || m > 59 || sec > 60 {
+            return None;
+        }
+        seconds += (h * 3600 + m * 60 + sec) as f64 + fraction;
+        match offset {
+            "" | "Z" | "z" => {}
+            _ => {
+                let sign = if offset.starts_with('-') { 1.0 } else { -1.0 };
+                let (oh, om) = offset[1..].split_once(':')?;
+                let (oh, om) = (num(oh, 2)?, num(om, 2)?);
+                if oh > 23 || om > 59 {
+                    return None;
+                }
+                seconds += sign * (oh * 3600 + om * 60) as f64;
+            }
+        }
+    }
+    Some(seconds)
+}
+
+fn days_in(year: i64, month: i64) -> i64 {
+    match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to a proleptic-Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 #[cfg(test)]
@@ -478,6 +605,7 @@ mod tests {
             id: "p".into(),
             cell: "c".into(),
             title: None,
+            sources: Vec::new(),
             kind,
         }
     }
@@ -569,6 +697,104 @@ mod tests {
             panic!("expected an error view")
         };
         assert!(message.contains("`k`"), "{message}");
+    }
+
+    #[test]
+    fn iso_dates_and_timestamps_become_seconds_since_the_epoch() {
+        assert_eq!(iso_seconds("1970-01-01"), Some(0.0));
+        assert_eq!(iso_seconds("1970-01"), Some(0.0));
+        assert_eq!(iso_seconds("2026-11-09"), Some(1_794_182_400.0));
+        assert_eq!(
+            iso_seconds("2026-11"),
+            Some(1_793_491_200.0),
+            "the first of the month"
+        );
+        assert_eq!(iso_seconds("2026-11-09T12:00:00Z"), Some(1_794_225_600.0));
+        assert_eq!(iso_seconds("2026-11-09 12:00:00"), Some(1_794_225_600.0));
+        assert_eq!(iso_seconds("2026-11-09T12:00"), Some(1_794_225_600.0));
+        assert_eq!(
+            iso_seconds("2026-11-09T14:00:00+02:00"),
+            Some(1_794_225_600.0)
+        );
+        assert_eq!(
+            iso_seconds("2026-11-09T07:30:00-04:30"),
+            Some(1_794_225_600.0)
+        );
+        assert_eq!(
+            iso_seconds("2026-11-09T12:00:00.250Z"),
+            Some(1_794_225_600.25)
+        );
+        assert_eq!(
+            iso_seconds("2024-02-29"),
+            Some(1_709_164_800.0),
+            "a leap day"
+        );
+        assert_eq!(iso_seconds("1969-12-31"), Some(-86_400.0));
+        for bad in [
+            "",
+            "north",
+            "2026",
+            "2026-13",
+            "2026-02-30",
+            "2025-02-29",
+            "2026-11-9",
+            "26-11-09",
+            "2026/11/09",
+            "2026-11-09T",
+            "2026-11-09T25:00",
+            "2026-11-09T12:00:00+2",
+            "2026-11T12:00",
+            "2026-11-09-01",
+            "2026-11-09T12:00:00.",
+        ] {
+            assert_eq!(iso_seconds(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_over_a_date_column_is_spaced_by_time() {
+        let t = Table::new(vec![
+            Column::text(
+                "month",
+                vec![
+                    Some("2026-01".into()),
+                    Some("2026-02".into()),
+                    Some("2026-04".into()),
+                ],
+            ),
+            Column::float("revenue", vec![Some(1.0), Some(2.0), Some(3.0)]),
+        ])
+        .unwrap();
+        let line = PaneKind::Line {
+            x_column: "month".into(),
+            y_column: "revenue".into(),
+        };
+        let View::Line { x, y, x_label, .. } =
+            render(&pane(line.clone()), &Outcome::ok(Value::table(t)))
+        else {
+            panic!("a date column is a line's x")
+        };
+        assert_eq!(x_label, "month");
+        assert_eq!(y, vec![1.0, 2.0, 3.0]);
+        // March is missing, and the gap to April is twice the gap to February, near enough.
+        let (feb, apr) = (x[1] - x[0], x[2] - x[1]);
+        assert!(apr > 1.9 * feb && apr < 2.1 * feb, "{x:?}");
+
+        // One value that is not a date fails the pane and names its row, rather than being
+        // drawn somewhere.
+        let mixed = Table::new(vec![
+            Column::text("month", vec![Some("2026-01".into()), Some("total".into())]),
+            Column::float("revenue", vec![Some(1.0), Some(2.0)]),
+        ])
+        .unwrap();
+        let View::Error { message, .. } = render(&pane(line), &Outcome::ok(Value::table(mixed)))
+        else {
+            panic!("a text x that is not a date must not be plotted")
+        };
+        assert!(
+            message.contains("row 1") && message.contains("ISO-8601"),
+            "{message}"
+        );
     }
 
     #[test]

@@ -1,0 +1,123 @@
+# PLATFORM — "what does an open page cost when the data under it keeps changing?"
+#
+# The mechanic: a source rewritten under a live viewer. Seven cells read `orders` directly, each
+# through a different set of columns, so each kind of upstream change ROADMAP.md item 8 measures
+# lands on a different subset of them: `fee` is read only by cells that filter the edited row
+# out, `score` only to rank, `status` by one cell alone, and `updated_at` by none.
+# `crates/app/tests/churn.rs` rewrites the file each of those ways and asserts what each costs.
+
+[app]
+title = "Orders, as they change"
+subtitle = "20,000 orders, rewritten under an open page"
+
+[[source]]
+name = "orders"
+csv = "../data/orders.csv"
+
+[[input]]
+name = "min_amount"
+label = "Order floor"
+slider = { min = 0.0, max = 2000.0, step = 50.0, default = 400.0 }
+
+# Read `amount` (through the floor).
+[[cell]]
+name = "order_count"
+from = "orders"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "min_amount" }
+[[cell.step]]
+group_by = { agg = [{ agg = "count", as = "n" }] }
+[[cell.step]]
+scalar = { column = "n" }
+
+[[cell]]
+name = "revenue"
+from = "orders"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "min_amount" }
+[[cell.step]]
+group_by = { agg = [{ column = "amount", agg = "sum", as = "total" }] }
+[[cell.step]]
+scalar = { column = "total" }
+
+# Read `amount` and `region`.
+[[cell]]
+name = "region_totals"
+from = "orders"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "min_amount" }
+[[cell.step]]
+group_by = { by = ["region"], agg = [{ column = "amount", agg = "sum", as = "revenue" }] }
+[[cell.step]]
+sort = { column = "region" }
+
+# Read `status`, and nothing else does.
+[[cell]]
+name = "pending_count"
+from = "orders"
+[[cell.step]]
+filter = { column = "status", op = "eq", value = "pending" }
+[[cell.step]]
+group_by = { agg = [{ agg = "count", as = "n" }] }
+[[cell.step]]
+scalar = { column = "n" }
+
+# Read `fee`, each for one region: a fee fixed on an `east` row reruns both and changes neither.
+[[cell]]
+name = "fees_north"
+from = "orders"
+[[cell.step]]
+filter = { column = "region", op = "eq", value = "north" }
+[[cell.step]]
+group_by = { agg = [{ column = "fee", agg = "sum", as = "fees" }] }
+[[cell.step]]
+scalar = { column = "fees" }
+
+[[cell]]
+name = "fees_south"
+from = "orders"
+[[cell.step]]
+filter = { column = "region", op = "eq", value = "south" }
+[[cell.step]]
+group_by = { agg = [{ column = "fee", agg = "sum", as = "fees" }] }
+[[cell.step]]
+scalar = { column = "fees" }
+
+# Read `score` only to rank: rescale it and the ten that come back are the same ten.
+[[cell]]
+name = "top_orders"
+from = "orders"
+[[cell.step]]
+sort = { column = "score", descending = true }
+[[cell.step]]
+limit = 10
+[[cell.step]]
+select = ["order_id", "region", "amount"]
+
+[[pane]]
+cell = "order_count"
+metric = { label = "Orders over the floor" }
+
+[[pane]]
+cell = "revenue"
+metric = { label = "Revenue over the floor" }
+
+[[pane]]
+cell = "region_totals"
+bar = { label_column = "region", value_column = "revenue" }
+
+[[pane]]
+cell = "pending_count"
+metric = { label = "Pending" }
+
+[[pane]]
+cell = "fees_north"
+metric = { label = "Fees, north" }
+
+[[pane]]
+cell = "fees_south"
+metric = { label = "Fees, south" }
+
+[[pane]]
+cell = "top_orders"
+table = {}

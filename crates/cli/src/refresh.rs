@@ -68,8 +68,16 @@ impl Report {
             "first_render": { "visited": self.first_visited },
             "sources": self.refreshed.sources.iter().map(|(name, outcome)| {
                 let mut row = json!({ "name": name, "outcome": kind(outcome) });
-                if let SourceRefresh::Reloaded { rows, .. } = outcome {
+                if let SourceRefresh::Reloaded { rows, undeclared, label, .. } = outcome {
                     row["rows"] = json!(rows);
+                    if !undeclared.is_empty() {
+                        row["undeclared"] = json!(undeclared);
+                    }
+                    // What the rows said about themselves — which table and version a pane now
+                    // shows — in the shape a page is sent it.
+                    if let Some(label) = label {
+                        row["label"] = json!(dagpane_app::SourceLabel::from(label));
+                    }
                 }
                 if let SourceRefresh::Failed { error } = outcome {
                     row["error"] = json!(error.to_string());
@@ -248,5 +256,54 @@ pub fn watch(app: Arc<App>, every: Duration, json: bool) -> Result<(), String> {
                     .count(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CI gate reads which table and version a refresh brought from `--json`, in the shape a
+    /// page is sent it — and a source whose rows say nothing of themselves has no `label`.
+    #[test]
+    fn the_json_names_the_table_and_version_a_reloaded_source_read() {
+        let reloaded = |label| SourceRefresh::Reloaded {
+            was: dagpane_app::Version::unknowable(),
+            now: dagpane_app::Version::unknowable(),
+            rows: 4,
+            undeclared: Vec::new(),
+            label,
+        };
+        let report = Report {
+            title: "revenue".to_string(),
+            first_visited: 1,
+            refreshed: Refresh {
+                sources: vec![
+                    (
+                        "mart".to_string(),
+                        reloaded(Some(dagpane_app::Label {
+                            table: Some("marts/revenue".to_string()),
+                            version: Some("v20261130T040000Z".to_string()),
+                            withdrawn: true,
+                            made_unix_ms: Some(1_795_996_800_000),
+                        })),
+                    ),
+                    ("csv".to_string(), reloaded(None)),
+                ],
+                trace: dagpane_core::Trace::default(),
+                versions: BTreeMap::new(),
+            },
+        };
+        let json = report.json();
+        assert_eq!(
+            json["sources"][0]["label"],
+            json!({
+                "table": "marts/revenue",
+                "version": "v20261130T040000Z",
+                "withdrawn": true,
+                "made_unix_ms": 1_795_996_800_000_u64,
+            })
+        );
+        assert!(json["sources"][1].get("label").is_none(), "{json}");
     }
 }

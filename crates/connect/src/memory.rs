@@ -29,6 +29,12 @@ use crate::file::FileFormat;
 use crate::version::{Version, VersionPart};
 use crate::{csv, Source};
 
+/// Why a `BytesSource` refuses Parquet. It holds **text** — the browser hands it a JavaScript
+/// string — and Parquet is binary, so there is nothing here to read it from. A Parquet file is a
+/// `file` or `http` source on a server build; the browser export reads CSV.
+const TEXT_ONLY: &str = "an in-memory source holds text and reads CSV; Parquet is binary and is \
+                         read from a `file` or `http` source (the browser export reads CSV)";
+
 /// Bytes the caller already holds, read as one of the formats this build understands.
 #[derive(Clone, Debug)]
 pub struct BytesSource {
@@ -38,6 +44,8 @@ pub struct BytesSource {
     name: String,
     format: FileFormat,
     text: Arc<str>,
+    /// What the CSV is told beyond its text.
+    csv: csv::CsvOptions,
 }
 
 impl BytesSource {
@@ -50,7 +58,15 @@ impl BytesSource {
             name: name.into(),
             format,
             text: text.into(),
+            csv: csv::CsvOptions::default(),
         }
+    }
+
+    /// Read these columns as text whatever their values look like, as
+    /// [`crate::FileSource::with_text_columns`].
+    pub fn with_text_columns(mut self, names: impl IntoIterator<Item = String>) -> BytesSource {
+        self.csv = self.csv.with_text_columns(names);
+        self
     }
 
     /// Bytes whose format the name's extension implies.
@@ -67,10 +83,14 @@ impl BytesSource {
     ) -> Result<Self, SourceError> {
         let name = name.into();
         match FileFormat::of_extension(std::path::Path::new(&name)) {
-            Some(format) => Ok(BytesSource::new(name, format, text)),
+            Some(FileFormat::Csv) => Ok(BytesSource::new(name, FileFormat::Csv, text)),
+            Some(FileFormat::Parquet) => Err(SourceError::Misconfigured {
+                source: format!("bytes named {name}"),
+                reason: TEXT_ONLY.to_string(),
+            }),
             None => Err(SourceError::Misconfigured {
                 source: format!("bytes named {name}"),
-                reason: "this build reads `.csv` and nothing else; name the format explicitly \
+                reason: "bytes handed to an app are read as `.csv`; name the format explicitly \
                          if the extension is wrong"
                     .to_string(),
             }),
@@ -85,6 +105,13 @@ impl BytesSource {
     /// Which format it is read as.
     pub fn format(&self) -> FileFormat {
         self.format
+    }
+
+    fn text_only(&self) -> SourceError {
+        SourceError::Misconfigured {
+            source: self.describe(),
+            reason: TEXT_ONLY.to_string(),
+        }
     }
 
     fn unreadable(&self, e: csv::CsvError) -> SourceError {
@@ -106,7 +133,11 @@ impl Source for BytesSource {
     }
 
     fn schema(&self) -> Result<Vec<(String, ColumnType)>, SourceError> {
-        let columns = csv::parse_columns(&self.text).map_err(|e| self.unreadable(e))?;
+        if self.format != FileFormat::Csv {
+            return Err(self.text_only());
+        }
+        let columns =
+            csv::parse_columns_with(&self.text, &self.csv).map_err(|e| self.unreadable(e))?;
         Ok(columns
             .iter()
             .map(|c| (c.name.clone(), c.data.column_type()))
@@ -115,7 +146,10 @@ impl Source for BytesSource {
 
     fn load(&self, into: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, SourceError> {
         match self.format {
-            FileFormat::Csv => csv::parse_into(&self.text, into).map_err(|e| self.unreadable(e)),
+            FileFormat::Csv => {
+                csv::parse_into_with(&self.text, into, &self.csv).map_err(|e| self.unreadable(e))
+            }
+            FileFormat::Parquet => Err(self.text_only()),
         }
     }
 
@@ -194,6 +228,7 @@ impl Source for SchemaSource {
                 ColumnHint {
                     rows: Some(0),
                     distinct: Some(0),
+                    bytes: None,
                 },
             );
         }

@@ -1,0 +1,3 @@
+# What upstream.py writes: the file the page follows, and the one `undo` puts back.
+live/
+next.csv

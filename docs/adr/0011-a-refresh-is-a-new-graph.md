@@ -63,6 +63,18 @@ checked against those columns when the manifest compiled; a change of shape is a
 parses but has lost a column the app filters on compiles cleanly and fails at run time"* — and
 a schedule that applied it would open the same gap with no restart anywhere near it.
 
+**Amended: a new column is not a new shape.** What the rule protects is the shape the app
+*holds*, and a column added upstream does not touch it. New rows are now put in that shape
+before they are compared: the held columns, by name, in the held order, each read as the app
+holds it (`declared::project`, the rule a `[[source.column]]` declaration already applied,
+with the first read's columns standing in for one). A column added upstream is dropped and
+named in the refresh's report, a reorder of columns is absorbed, and a held column that is gone
+or read as a type it cannot be read as is refused by name, exactly as before. The app still
+only ever sees the shape it was checked against, so nothing above changes — what changed is
+that an upstream team adding a column no longer stops a page following its data, silently,
+until somebody redeploys. Measured in `crates/app/tests/churn.rs`: an added column, or two
+swapped, costs no cell and no pane.
+
 ### 4. The schedule lives where the clock is, and runs while somebody is looking
 
 `dagpane-core` has no clock by design, `dagpane-app` has none, and CI forbids `dagpane-host` a
@@ -142,9 +154,9 @@ away, so it says so once instead of retrying a door the same token cannot open.
 
 ### What is not built
 
-* **A freshness label.** The page says *new data in sales* when a refresh moves something, and
-  nothing when it does not; "these rows were read at 14:02" is a pane-level feature nobody has
-  asked for yet.
+* ~~**A freshness label.**~~ Built since: each pane says how old its rows are, and a failing
+  refresh says it is showing older rows, since when, and why — `refused` for rows that lost or
+  retyped a column, distinct from a source that could not be reached or read.
 * **An operator override.** The manifest's interval is the one used. A flag to turn schedules
   off, or to cap them, waits for somebody who needs it.
 * **A schedule with no viewers.** A fleet's idle apps are not polled. A source with a cost per

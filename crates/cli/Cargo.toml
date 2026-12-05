@@ -1,7 +1,7 @@
 # Explicit fields, no `workspace = true` inheritance — same reason as the other crates.
 [package]
 name = "dagpane-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
@@ -17,23 +17,27 @@ path = "src/main.rs"
 # Passed straight through to `dagpane-app`, so `--no-default-features` on this crate
 # actually reaches the source representation rather than stopping here.
 [features]
-default = ["arrow-sources"]
+default = ["arrow-sources", "parquet"]
 arrow-sources = ["dagpane-app/arrow-sources", "dagpane-serve/arrow-sources", "dagpane-host/arrow-sources"]
 # Both OFF by default, and passed straight through: a released `dagpane` binary links an
 # HTTP client or a database driver only when somebody built it asking for one.
 http = ["dagpane-app/http"]
 sql = ["dagpane-app/sql"]
+bucket = ["dagpane-app/bucket"]
+# Parquet `file` and `http` sources. ON in a released binary (decision D2): a file reader, no
+# network reach. `--no-default-features` drops it with the Arrow backend it needs.
+parquet = ["dagpane-app/parquet", "arrow-sources"]
 
 [dependencies]
-dagpane-core = { path = "../core", version = "0.2.0" }
-dagpane-app = { path = "../app", version = "0.2.0", default-features = false }
-dagpane-host = { path = "../host", version = "0.2.0", default-features = false }
-dagpane-auth = { path = "../auth", version = "0.2.0" }
-dagpane-serve = { path = "../serve", version = "0.2.0", default-features = false }
+dagpane-core = { path = "../core", version = "0.3.0" }
+dagpane-app = { path = "../app", version = "0.3.0", default-features = false }
+dagpane-host = { path = "../host", version = "0.3.0", default-features = false }
+dagpane-auth = { path = "../auth", version = "0.3.0" }
+dagpane-serve = { path = "../serve", version = "0.3.0", default-features = false }
 # `export` writes the JavaScript that drives the wasm module, which that crate carries. It
 # does NOT bring the module itself: see `export.rs` on why the `.wasm` is a path and not an
 # `include_bytes!`.
-dagpane-wasm = { path = "../wasm", version = "0.2.0" }
+dagpane-wasm = { path = "../wasm", version = "0.3.0" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

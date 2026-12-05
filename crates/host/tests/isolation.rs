@@ -508,3 +508,47 @@ fn a_thundering_herd_of_first_opens_leaves_exactly_one_graph() {
         );
     }
 }
+
+/// A withdrawn name is refused at the next open, as one never published is, and nothing else
+/// moves: another app is served as before, a session already open keeps what it holds, and an
+/// app a second name still routes at keeps its bytes until that name goes too.
+#[test]
+fn a_withdrawn_name_is_refused_at_the_next_open_and_nothing_else_moves() {
+    use dagpane_host::AppSource;
+    let dir = tempfile::tempdir().unwrap();
+    let csv = write_csv(dir.path(), "sales.csv", 20);
+    let text = manifest("Sales", &csv);
+    let src = Arc::new(MemAppSource::new());
+    let a = AppId::parse("acme").unwrap();
+    let b = AppId::parse("globex").unwrap();
+    src.publish("acme.example.com", &a, &text, dir.path());
+    src.publish("www.acme.example.com", &a, &text, dir.path());
+    src.publish("globex.example.com", &b, &text, dir.path());
+    let host = Host::new(src.clone(), budget());
+    let (mut open, _lease) = host.session("acme.example.com").unwrap();
+    let key = src.resolve("acme.example.com").unwrap();
+
+    // Withdrawn as a header arrives, port and capitals and all.
+    assert!(src.withdraw("ACME.example.com:443"));
+    assert!(matches!(
+        host.open("acme.example.com"),
+        Err(HostError::UnknownHost(_))
+    ));
+    open.refresh();
+    assert!(open.get("total").unwrap().value().is_some());
+    // The other name still routes at the app, and its bytes are still there.
+    assert!(host.open("www.acme.example.com").is_ok());
+    assert!(src.fetch(&key).is_ok());
+    assert!(host.open("globex.example.com").is_ok());
+
+    // The last name gone: its bytes go with it.
+    assert!(src.withdraw("www.acme.example.com"));
+    assert!(matches!(
+        host.open("www.acme.example.com"),
+        Err(HostError::UnknownHost(_))
+    ));
+    assert!(matches!(src.fetch(&key), Err(HostError::NotFound(_))));
+    assert!(host.open("globex.example.com").is_ok());
+    // A name that routes nowhere has nothing to withdraw.
+    assert!(!src.withdraw("acme.example.com"));
+}

@@ -340,8 +340,9 @@ source is scheduled, which `dagpane check app.toml` says in one line per source
   nothing re-reads it. Replacing the CSV under a running process changes nothing anybody sees.
 * **It does, and the schedule is not applying what it reads.** Every refusal and failure is a
   line on stderr, repeated each interval: `refresh of … — …; keeping the rows it had`. The usual
-  one is a change of columns — a refresh changes rows, never their shape — and the line names
-  both shapes. A schedule also only runs while somebody is viewing the app; the first viewer
+  one is a column the app holds gone or retyped — a refresh changes rows, never their shape —
+  and the line names the column and the columns the app holds. (A column *added* upstream is
+  not a refusal: the refresh drops it and says so.) A schedule also only runs while somebody is viewing the app; the first viewer
   after a quiet spell checks at once.
 
 **Fix.** For new rows in place, name `refresh_secs` on the source. For a refused change of

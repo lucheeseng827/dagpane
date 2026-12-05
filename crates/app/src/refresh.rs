@@ -30,8 +30,9 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
-use dagpane_connect::{SourceError, Version};
+use dagpane_connect::{Label, SourceError, Version};
 use dagpane_core::frame::FrameBuilder;
 use dagpane_core::{Session, Trace, Value};
 
@@ -57,6 +58,13 @@ pub enum SourceRefresh {
         now: Version,
         /// Rows read.
         rows: usize,
+        /// Columns the rows had that the source does not declare, and that were dropped — see
+        /// [`crate::declared`]. Empty for a source that declares nothing.
+        undeclared: Vec<String>,
+        /// What the rows said about themselves in the read that brought them — see
+        /// [`dagpane_connect::Label`]. `None` for a source whose rows say nothing of
+        /// themselves.
+        label: Option<Label>,
     },
     /// It could not be read. The refresh continues; see [`Refresh::failed`].
     Failed {
@@ -184,124 +192,230 @@ pub fn read(
     due: impl Fn(&BoundSource) -> bool,
     builder: impl Fn() -> Box<dyn FrameBuilder>,
 ) -> Reading {
-    let mut sources = Vec::new();
-    let mut values = Vec::new();
-    let mut versions = BTreeMap::new();
-
+    let mut out = Reading {
+        sources: Vec::new(),
+        values: Vec::new(),
+        versions: BTreeMap::new(),
+    };
     for bound in app.sources.iter().filter(|b| due(b)) {
-        let was = previous
-            .get(&bound.cell)
-            .copied()
-            .unwrap_or(bound.loaded_version);
-        // A source that fails keeps the version it had, so the next read tries again.
-        let fail = |sources: &mut Vec<(String, SourceRefresh)>,
-                    versions: &mut BTreeMap<String, Version>,
-                    error: SourceError| {
-            versions.insert(bound.cell.clone(), was);
-            sources.push((bound.cell.clone(), SourceRefresh::Failed { error }));
-        };
-
-        // The cell this source fills, and the rows it holds now. Only a hand-built `App` can
-        // name a cell its graph does not have as a source, so that is reported rather than
-        // ignored — dropping it silently would mean a source that never refreshes and no way
-        // to find out.
-        let Some(held) = app
-            .graph
-            .id(&bound.cell)
-            .and_then(|id| app.graph.initial(id))
-        else {
-            fail(
-                &mut sources,
-                &mut versions,
-                SourceError::Misconfigured {
-                    source: bound.source.describe(),
-                    reason: format!("this app has no source cell named {:?}", bound.cell),
-                },
-            );
-            continue;
-        };
-
-        let now = match outcome {
-            RefreshOutcome::Force => None,
-            RefreshOutcome::IfChanged => match bound.source.version() {
-                Ok(now) if now == was => {
-                    versions.insert(bound.cell.clone(), was);
-                    sources.push((
-                        bound.cell.clone(),
-                        SourceRefresh::Unchanged { version: was },
-                    ));
-                    continue;
-                }
-                Ok(now) => Some(now),
-                // The version could not be read, so the source keeps the one it had and the
-                // next refresh asks again.
-                Err(error) => {
-                    fail(&mut sources, &mut versions, error);
-                    continue;
-                }
-            },
-        };
-
-        let frame = match bound.source.load(builder()) {
-            Ok(frame) => frame,
-            Err(error) => {
-                fail(&mut sources, &mut versions, error);
-                continue;
-            }
-        };
-
-        // Compared against the frame the app holds rather than against the manifest: the two
-        // agree — the app was compiled from that frame, and every refresh since was refused
-        // unless it agreed too — and the frame is what a cell will actually be handed.
-        if let Some(had) = held.value().and_then(Value::as_frame) {
-            let (before, after) = (had.schema(), frame.schema());
-            if before != after {
-                fail(
-                    &mut sources,
-                    &mut versions,
-                    SourceError::Unreadable {
-                        source: bound.source.describe(),
-                        reason: format!(
-                            "its columns changed from {} to {}; this app was checked against the \
-                         first, and a refresh changes rows, never their shape — redeploy to \
-                         change it",
-                            describe_columns(&before),
-                            describe_columns(&after)
-                        ),
-                    },
-                );
-                continue;
-            }
-        }
-        let rows = frame.rows();
-
-        // Read AFTER the load under `Force`, for the reason `compile` states: a version read
-        // before the rows records the state of a file that may have been rewritten between
-        // the two, and every later refresh would then compare against a version the data
-        // never had.
-        let now = match now {
-            Some(now) => now,
-            None => match bound.source.version() {
-                Ok(now) => now,
-                // The rows arrived and the version did not. Keeping the old version means the
-                // next refresh reads again, which is a wasted read and never a stale pane.
-                Err(_) => was,
-            },
-        };
-
-        versions.insert(bound.cell.clone(), now);
-        sources.push((
-            bound.cell.clone(),
-            SourceRefresh::Reloaded { was, now, rows },
-        ));
-        values.push((bound.cell.clone(), Value::frame(frame)));
+        read_one(app, bound, previous, outcome, &builder, &mut out);
     }
+    out
+}
 
-    Reading {
+/// Read `cell`'s rows from `source` in place of the source the app has, through the same
+/// checks a refresh puts them through — its declaration, then the shape the app was checked
+/// against — as a forced read. What `dagpane explain --replace-source` measures: a file the
+/// upstream might write, read exactly the way a scheduled refresh would read it.
+///
+/// A cell that is not one of the app's sources fails the way an unknown source cell fails in
+/// [`read`].
+pub fn read_replaced(
+    app: &App,
+    cell: &str,
+    source: Arc<dyn dagpane_connect::Source>,
+    builder: impl Fn() -> Box<dyn FrameBuilder>,
+) -> Reading {
+    let mut out = Reading {
+        sources: Vec::new(),
+        values: Vec::new(),
+        versions: BTreeMap::new(),
+    };
+    let Some(had) = app.sources.iter().find(|b| b.cell == cell) else {
+        out.sources.push((
+            cell.to_string(),
+            SourceRefresh::Failed {
+                error: SourceError::Misconfigured {
+                    source: source.describe(),
+                    reason: format!("this app has no source cell named {cell:?}"),
+                },
+            },
+        ));
+        return out;
+    };
+    let bound = BoundSource {
+        source,
+        ..had.clone()
+    };
+    read_one(
+        app,
+        &bound,
+        &BTreeMap::new(),
+        RefreshOutcome::Force,
+        &builder,
+        &mut out,
+    );
+    out
+}
+
+/// One source's part of [`read`]: asked for its version, read if it moved (or under
+/// `Force`), held to its declaration and to the shape the app holds, and recorded in `out`.
+fn read_one(
+    app: &App,
+    bound: &BoundSource,
+    previous: &BTreeMap<String, Version>,
+    outcome: RefreshOutcome,
+    builder: &dyn Fn() -> Box<dyn FrameBuilder>,
+    out: &mut Reading,
+) {
+    let Reading {
         sources,
         values,
         versions,
-    }
+    } = out;
+    let was = previous
+        .get(&bound.cell)
+        .copied()
+        .unwrap_or(bound.loaded_version);
+    // A source that fails keeps the version it had, so the next read tries again.
+    let fail = |sources: &mut Vec<(String, SourceRefresh)>,
+                versions: &mut BTreeMap<String, Version>,
+                error: SourceError| {
+        versions.insert(bound.cell.clone(), was);
+        sources.push((bound.cell.clone(), SourceRefresh::Failed { error }));
+    };
+
+    // The cell this source fills, and the rows it holds now. Only a hand-built `App` can
+    // name a cell its graph does not have as a source, so that is reported rather than
+    // ignored — dropping it silently would mean a source that never refreshes and no way
+    // to find out.
+    let Some(held) = app
+        .graph
+        .id(&bound.cell)
+        .and_then(|id| app.graph.initial(id))
+    else {
+        fail(
+            sources,
+            versions,
+            SourceError::Misconfigured {
+                source: bound.source.describe(),
+                reason: format!("this app has no source cell named {:?}", bound.cell),
+            },
+        );
+        return;
+    };
+
+    // The version is asked BEFORE the rows, under `Force` as under `IfChanged`, for the
+    // reason `compile` gives: never a version newer than the rows it is stored beside.
+    let now = match outcome {
+        RefreshOutcome::Force => bound.source.version().ok(),
+        RefreshOutcome::IfChanged => match bound.source.version() {
+            Ok(now) if now == was => {
+                versions.insert(bound.cell.clone(), was);
+                sources.push((
+                    bound.cell.clone(),
+                    SourceRefresh::Unchanged { version: was },
+                ));
+                return;
+            }
+            Ok(now) => Some(now),
+            // The version could not be read, so the source keeps the one it had and the
+            // next refresh asks again.
+            Err(error) => {
+                fail(sources, versions, error);
+                return;
+            }
+        },
+    };
+
+    let (frame, label) = match bound.source.load_labelled(builder()) {
+        Ok(loaded) => (loaded.frame, loaded.label),
+        Err(error) => {
+            fail(sources, versions, error);
+            return;
+        }
+    };
+
+    // Held to its declaration first: a declared column missing or retyped is refused by
+    // name, and a column the producer added is dropped rather than refused — so the shape
+    // compared below is the declared one, and an added column never reaches it.
+    let (frame, undeclared) = match &bound.declared {
+        None => (frame, Vec::new()),
+        Some(declared) => match declared.conform(frame) {
+            Ok(conformed) => (conformed.frame, conformed.undeclared),
+            Err(reason) => {
+                fail(
+                    sources,
+                    versions,
+                    SourceError::Refused {
+                        source: bound.source.describe(),
+                        reason: format!("what it read is not what it declares: {reason}"),
+                    },
+                );
+                return;
+            }
+        },
+    };
+
+    // Put in the shape of the frame the app holds rather than the manifest's: the two agree —
+    // the app was compiled from that frame, and every refresh since was put in its shape too —
+    // and the frame is what a cell will actually be handed. A column added upstream is dropped
+    // and reported, a reorder is absorbed, and a held column gone or retyped is refused by
+    // name: the app's shape never moves, only what fills it. A declared source arrives here in
+    // the declared shape already, so this is a no-op for it.
+    let (frame, undeclared) = match held.value().and_then(Value::as_frame) {
+        Some(had) if had.schema() != frame.schema() => {
+            let before = had.schema();
+            match crate::declared::project(&before, frame) {
+                Ok(projected) => {
+                    let mut undeclared = undeclared;
+                    undeclared.extend(projected.undeclared);
+                    (projected.frame, undeclared)
+                }
+                Err(reason) => {
+                    fail(
+                        sources,
+                        versions,
+                        SourceError::Refused {
+                            source: bound.source.describe(),
+                            reason: format!(
+                                "its columns no longer hold the ones this app was checked \
+                                 against, {}: {reason}; a refresh may add or reorder columns, \
+                                 but not take away or retype one the app holds — redeploy to \
+                                 change it",
+                                describe_columns(&before)
+                            ),
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        _ => (frame, undeclared),
+    };
+    // Sorted once the shape is known to be the one the app holds, so the key is there.
+    let frame = match crate::order::sorted(frame, &bound.order_by) {
+        Ok(frame) => frame,
+        Err(reason) => {
+            fail(
+                sources,
+                versions,
+                SourceError::Misconfigured {
+                    source: bound.source.describe(),
+                    reason,
+                },
+            );
+            return;
+        }
+    };
+    let rows = frame.rows();
+
+    // The rows arrived and the version did not: keeping the old one means the next refresh
+    // reads again, which is a wasted read and never a stale pane.
+    let now = now.unwrap_or(was);
+
+    versions.insert(bound.cell.clone(), now);
+    sources.push((
+        bound.cell.clone(),
+        SourceRefresh::Reloaded {
+            was,
+            now,
+            rows,
+            undeclared,
+            label,
+        },
+    ));
+    values.push((bound.cell.clone(), Value::frame(frame)));
 }
 
 /// `region: text, amount: float`, for a refusal a person has to read.
@@ -378,8 +492,32 @@ impl fmt::Display for SourceRefresh {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SourceRefresh::Unchanged { version } => write!(f, "unchanged ({version})"),
-            SourceRefresh::Reloaded { was, now, rows } => {
-                write!(f, "reloaded {rows} rows ({was} → {now})")
+            SourceRefresh::Reloaded {
+                was,
+                now,
+                rows,
+                undeclared,
+                label,
+            } => {
+                write!(f, "reloaded {rows} rows ({was} → {now})")?;
+                if let Some(Label { table, version, .. }) = label {
+                    let named: Vec<&str> = [table.as_deref(), version.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect();
+                    if !named.is_empty() {
+                        write!(f, ", {}", named.join(" "))?;
+                    }
+                }
+                if !undeclared.is_empty() {
+                    write!(
+                        f,
+                        "; dropped {} undeclared column(s): {}",
+                        undeclared.len(),
+                        crate::declared::listed(undeclared)
+                    )?;
+                }
+                Ok(())
             }
             SourceRefresh::Failed { error } => write!(f, "failed: {error}"),
         }

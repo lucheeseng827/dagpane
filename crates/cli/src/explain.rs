@@ -7,8 +7,10 @@
 //! it without opening a network tab.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
+use dagpane_app::refresh::{self, SourceRefresh};
 use dagpane_app::view::format_scalar;
 use dagpane_app::{App, AppSession, PaneUpdate};
 use dagpane_core::frame::{column_digest, Frame};
@@ -75,6 +77,106 @@ enum Cause {
         /// measurement is about. Empty when the app was measured at its defaults.
         settled: BTreeMap<String, Value>,
     },
+    /// One source's file swapped for another, read the way a scheduled refresh reads it — what
+    /// an upstream team rewriting the file costs.
+    Replace {
+        cell: String,
+        file: String,
+        /// Controls set beforehand, in their own pass, as for [`Cause::Column`].
+        settled: BTreeMap<String, Value>,
+        outcome: Replaced,
+    },
+}
+
+/// What reading the replacement came to.
+#[derive(Debug)]
+enum Replaced {
+    /// New rows, applied: the pass below is what they cost.
+    Applied { rows: usize, ignored: Vec<String> },
+    /// Read, and the same data the app holds: nothing is built and nothing recomputes.
+    Same { rows: usize, ignored: Vec<String> },
+    /// Not applied — refused (its shape is not the one the app was checked against) or not
+    /// readable — and the page keeps the rows it had. No pass runs.
+    NotApplied { reason: String },
+}
+
+/// What [`replace_source`] read, and the pass it ran if the rows were new.
+struct Replacement {
+    cell: String,
+    file: String,
+    outcome: Replaced,
+    pass: Option<(Trace, Vec<PaneUpdate>)>,
+}
+
+/// Read `CELL=FILE` the way a refresh would and, if its rows are new, rebase onto them.
+fn replace_source(
+    app: &Arc<App>,
+    session: &mut AppSession,
+    spec: &str,
+) -> Result<Replacement, String> {
+    let (cell, file) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("`{spec}` is not `CELL=FILE`"))?;
+    // A FILE that is not there is a mistake in the command, not an answer about the data: it
+    // fails, so a gate expecting "not applied" cannot pass on a typo.
+    if !Path::new(file).is_file() {
+        return Err(format!("--replace-source: `{file}` is not a file"));
+    }
+    let bound = app.sources.iter().find(|b| b.cell == cell).ok_or_else(|| {
+        let names: Vec<&str> = app.sources.iter().map(|b| b.cell.as_str()).collect();
+        format!(
+            "no source `{cell}`; this app's sources are: {}",
+            names.join(", ")
+        )
+    })?;
+    let swapped = bound.source.at_path(Path::new(file)).ok_or_else(|| {
+        format!(
+            "`{cell}` is {} — --replace-source swaps the file of a csv or file source",
+            bound.source.describe()
+        )
+    })?;
+    let reading = refresh::read_replaced(app, cell, swapped, dagpane_app::source_builder);
+    let done = |outcome, pass| Replacement {
+        cell: cell.to_string(),
+        file: file.to_string(),
+        outcome,
+        pass,
+    };
+    if let Some((_, error)) = reading.failed().next() {
+        let reason = error.to_string();
+        return Ok(done(Replaced::NotApplied { reason }, None));
+    }
+    // How many rows it read, and the columns it had that the app does not hold and dropped —
+    // added upstream, or undeclared.
+    let (rows, ignored) = reading
+        .sources
+        .iter()
+        .find_map(|(_, r)| match r {
+            SourceRefresh::Reloaded {
+                rows, undeclared, ..
+            } => Some((*rows, undeclared.clone())),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let next = app.with_sources(&reading).map_err(|e| e.to_string())?;
+    let Some(next) = next else {
+        return Ok(done(Replaced::Same { rows, ignored }, None));
+    };
+    let pass = session.rebase(Arc::new(next))?;
+    Ok(done(Replaced::Applied { rows, ignored }, Some(pass)))
+}
+
+/// The line saying which columns a read had that the app does not hold, and dropped; nothing
+/// when there were none.
+fn ignoring(ignored: &[String]) -> String {
+    if ignored.is_empty() {
+        return String::new();
+    }
+    format!(
+        "  ignored {} column(s) the app does not hold: {}\n",
+        ignored.len(),
+        dagpane_app::declared::listed(ignored)
+    )
 }
 
 /// One column of a frame, rewritten; every other column keeps its bytes.
@@ -190,7 +292,12 @@ fn change_one_column(
     })
 }
 
-pub fn run(app: Arc<App>, set: &[String], change_column: Option<&str>) -> Result<Report, String> {
+pub fn run(
+    app: Arc<App>,
+    set: &[String],
+    change_column: Option<&str>,
+    replace: Option<&str>,
+) -> Result<Report, String> {
     let (mut session, first) = AppSession::open(Arc::clone(&app));
     session.full_views();
 
@@ -201,7 +308,12 @@ pub fn run(app: Arc<App>, set: &[String], change_column: Option<&str>) -> Result
         interaction: None,
     };
 
-    if set.is_empty() && change_column.is_none() {
+    if change_column.is_some() && replace.is_some() {
+        return Err(
+            "--change-column and --replace-source each measure one change; give one".to_string(),
+        );
+    }
+    if set.is_empty() && change_column.is_none() && replace.is_none() {
         return Ok(report);
     }
 
@@ -209,6 +321,44 @@ pub fn run(app: Arc<App>, set: &[String], change_column: Option<&str>) -> Result
     for arg in set {
         let (name, value) = parse_set(arg)?;
         values.insert(name, value);
+    }
+
+    // A source replaced: the controls settle first, as for a column change, and then the file is
+    // read the way a scheduled refresh reads it. Its own pass is the rebase onto the new rows,
+    // so it returns here rather than committing below.
+    if let Some(spec) = replace {
+        if !values.is_empty() {
+            session.set(&values)?;
+            session.commit();
+        }
+        let Replacement {
+            cell,
+            file,
+            outcome,
+            pass,
+        } = replace_source(&app, &mut session, spec)?;
+        let (trace, patch) = pass.unwrap_or_else(|| {
+            (
+                Trace {
+                    total_cells: report.first.total_cells,
+                    ..Trace::default()
+                },
+                Vec::new(),
+            )
+        });
+        let untouched = untouched_by(&app, &trace);
+        report.interaction = Some(Interaction {
+            cause: Cause::Replace {
+                cell,
+                file,
+                settled: values,
+                outcome,
+            },
+            trace,
+            patch,
+            untouched,
+        });
+        return Ok(report);
     }
 
     let cause = match change_column {
@@ -248,14 +398,7 @@ pub fn run(app: Arc<App>, set: &[String], change_column: Option<&str>) -> Result
     // Named, not counted. "three cells were never looked at" is a statistic; "`sales`,
     // `all_time_revenue` and `region` were never looked at" is a thing a reader can check
     // against the manifest they just wrote.
-    let touched: Vec<&str> = trace.steps.iter().map(|s| s.cell.as_str()).collect();
-    let untouched: Vec<String> = app
-        .graph
-        .order()
-        .iter()
-        .map(|&id| app.graph.name(id).to_string())
-        .filter(|n| !touched.contains(&n.as_str()))
-        .collect();
+    let untouched = untouched_by(&app, &trace);
 
     report.interaction = Some(Interaction {
         cause,
@@ -264,6 +407,17 @@ pub fn run(app: Arc<App>, set: &[String], change_column: Option<&str>) -> Result
         untouched,
     });
     Ok(report)
+}
+
+/// The cells a pass never looked at, by name.
+fn untouched_by(app: &App, trace: &Trace) -> Vec<String> {
+    let touched: Vec<&str> = trace.steps.iter().map(|s| s.cell.as_str()).collect();
+    app.graph
+        .order()
+        .iter()
+        .map(|&id| app.graph.name(id).to_string())
+        .filter(|n| !touched.contains(&n.as_str()))
+        .collect()
 }
 
 impl Report {
@@ -315,6 +469,49 @@ impl Report {
                     "\nchanged column `{column}` of `{cell}` — 1 of {width} columns \
                      (a synthetic edit: every value in it nudged, the frame's shape held)\n"
                 ));
+            }
+            Cause::Replace {
+                cell,
+                file,
+                settled,
+                outcome,
+            } => {
+                if !settled.is_empty() {
+                    let assignments: Vec<String> = settled
+                        .iter()
+                        .map(|(k, v)| format!("{k} = {}", format_scalar(v)))
+                        .collect();
+                    out.push_str(&format!(
+                        "\nsettled first, in its own pass: {}\n",
+                        assignments.join(", ")
+                    ));
+                }
+                out.push_str(&format!(
+                    "\nreplaced `{cell}` with {file}, read the way a scheduled refresh reads it\n"
+                ));
+                match outcome {
+                    Replaced::NotApplied { reason } => {
+                        out.push_str(&format!(
+                            "  not applied: {reason}\n  the page keeps the rows it had; no cell \
+                             ran, and 0 of {} panes were sent\n",
+                            self.total_panes
+                        ));
+                        return out;
+                    }
+                    Replaced::Same { rows, ignored } => {
+                        out.push_str(&ignoring(ignored));
+                        out.push_str(&format!(
+                            "  read {rows} rows — the same data the app holds, so nothing was \
+                             built and no cell ran; 0 of {} panes were sent\n",
+                            self.total_panes
+                        ));
+                        return out;
+                    }
+                    Replaced::Applied { rows, ignored } => {
+                        out.push_str(&ignoring(ignored));
+                        out.push_str(&format!("  read {rows} rows\n"));
+                    }
+                }
             }
         }
 
@@ -395,10 +592,31 @@ impl serde::Serialize for Report {
                     (!settled.is_empty()).then(|| settled.clone()),
                     Some(json!({ "cell": cell, "column": column, "of_columns": width })),
                 ),
+                Cause::Replace { settled, .. } => ((!settled.is_empty()).then(|| settled.clone()), None),
+            };
+            let replaced_source = match &i.cause {
+                Cause::Replace {
+                    cell,
+                    file,
+                    outcome,
+                    ..
+                } => Some(match outcome {
+                    Replaced::Applied { rows, ignored } => {
+                        json!({ "cell": cell, "file": file, "outcome": "applied", "rows": rows, "ignored": ignored })
+                    }
+                    Replaced::Same { rows, ignored } => {
+                        json!({ "cell": cell, "file": file, "outcome": "same", "rows": rows, "ignored": ignored })
+                    }
+                    Replaced::NotApplied { reason } => {
+                        json!({ "cell": cell, "file": file, "outcome": "not_applied", "reason": reason })
+                    }
+                }),
+                _ => None,
             };
             json!({
                 "set": set,
                 "changed_column": changed_column,
+                "replaced_source": replaced_source,
                 "trace": i.trace,
                 "untouched": i.untouched,
                 "panes_sent": i.patch.iter().map(|p| p.id.clone()).collect::<Vec<_>>(),

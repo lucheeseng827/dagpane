@@ -351,8 +351,23 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Check { app } => {
-            let compiled = load(&app)?;
+        Command::Check { app, embed_lock } => {
+            // Said before anything is read, so a source that cannot be reached from here — a
+            // database only the server can see — is still warned about. A manifest that does not
+            // parse says nothing here, and `compile` below says why.
+            if let Ok(manifest) = std::fs::read_to_string(&app)
+                .map_err(|e| e.to_string())
+                .and_then(|text| dagpane_app::manifest::parse(&text).map_err(|e| e.to_string()))
+            {
+                for caution in dagpane_app::manifest::cautions(&manifest) {
+                    eprintln!("dagpane: warning — {}: {caution}", app.display());
+                }
+            }
+            // Strict where `run` is lenient: a source that could not be read is one nobody has
+            // checked the app's rows against, and a check that passed over it would pass a
+            // deploy whose panes open on "never loaded".
+            let compiled = compile(&app)?;
+            every_source_read(&compiled, &app, "`check` reads it now")?;
             println!(
                 "dagpane: {} — {} cells ({} inputs, {} computed), {} panes",
                 compiled.title,
@@ -372,15 +387,110 @@ fn run(cli: Cli) -> Result<(), String> {
             // A schedule is behaviour a running server will have that nothing else on this
             // screen would tell anybody about, so it is said here, before anything runs.
             for bound in &compiled.sources {
-                if let Some(secs) = bound.refresh_secs {
+                if let (Some(window), Some(secs)) = (&bound.push, bound.refresh_secs) {
+                    println!(
+                        "  {}: pushed; holds at most {} rows, and a batch leaves once one arrives \
+                         more than {} after it; brought up to date every {} s while anyone is \
+                         viewing the app",
+                        bound.cell,
+                        window.max_rows(),
+                        span(window.span()),
+                        secs
+                    );
+                    // `run` and `serve` start it empty and nothing in them fills it: an author
+                    // who serves this manifest as it is would watch an empty pane and wonder.
+                    println!(
+                        "  {}: nothing in this binary appends to it; a program embedding dagpane \
+                         does, through `App::push`",
+                        bound.cell
+                    );
+                } else if let Some(secs) = bound.refresh_secs {
                     println!(
                         "  {}: re-read every {} s while anyone is viewing the app",
                         bound.cell,
                         secs.max(1)
                     );
                 }
+                // A declaration is a rule every later read is held to, so it is said here too:
+                // which read it will refuse, and what the one just made had beyond it.
+                if let Some(declared) = &bound.declared {
+                    println!(
+                        "  {}: declares {} column(s); a read missing one, or holding one as \
+                         another type, is refused",
+                        bound.cell,
+                        declared.columns().len()
+                    );
+                    if !bound.undeclared.is_empty() {
+                        println!(
+                            "  {}: dropped {} undeclared column(s): {}",
+                            bound.cell,
+                            bound.undeclared.len(),
+                            dagpane_app::declared::listed(&bound.undeclared)
+                        );
+                    }
+                }
+                // An order is a rule every read is held to as well. A key that does not separate
+                // every row leaves those rows in the producer's order — the very thing it is
+                // there to remove — so that is said, with how many rows it leaves.
+                if !bound.order_by.is_empty() {
+                    let key = bound.order_by.join(", ");
+                    println!("  {}: every read is sorted by {key}", bound.cell);
+                    let held = compiled
+                        .graph
+                        .id(&bound.cell)
+                        .and_then(|id| compiled.graph.initial(id))
+                        .and_then(|value| value.value().and_then(dagpane_core::Value::as_frame));
+                    if let Some(rows) = held {
+                        let tied = dagpane_app::order::ties(rows, &bound.order_by)?;
+                        if tied > 0 {
+                            println!(
+                                "  warning: {}: {tied} of {} rows share their {key} with another \
+                                 row, and keep the order the file gave them; a reorder of those \
+                                 rows still reruns the cells that read them — add a column to \
+                                 order_by that separates them",
+                                bound.cell,
+                                rows.rows()
+                            );
+                        }
+                    }
+                }
             }
             report_placement(&compiled);
+            let mut unprotected = Vec::new();
+            // Each lock once, in the order given: a lock named twice is one lock.
+            let mut checked_locks = std::collections::BTreeSet::new();
+            for lock in embed_lock
+                .iter()
+                .filter(|l| checked_locks.insert(l.as_str()))
+            {
+                let checked = dagpane_app::embed::check(&compiled, lock)
+                    .map_err(|e| format!("{}: {e}", app.display()))?;
+                for (cell, value) in &checked.skipped {
+                    let value = dagpane_app::embed::written(value);
+                    println!(
+                        "  note: `{cell}` skips its filter on `{lock}` when it is {value} — a \
+                         lock of `{lock}` to {value} would skip it too, and may show its holder \
+                         rows that filter keeps out; `embed::admits` refuses such a lock, for \
+                         whatever issues tokens to call"
+                    );
+                }
+                if checked.passed() {
+                    println!(
+                        "  embed lock `{lock}`: every pane showing a source's rows ({}) passes \
+                         through it",
+                        checked.exposed
+                    );
+                } else {
+                    unprotected.push(lock_errors(&checked));
+                }
+            }
+            if !unprotected.is_empty() {
+                return Err(format!(
+                    "{}: an embed lock does not protect every pane\n\n{}",
+                    app.display(),
+                    unprotected.join("\n\n")
+                ));
+            }
             println!("  ok");
             Ok(())
         }
@@ -395,10 +505,16 @@ fn run(cli: Cli) -> Result<(), String> {
             app,
             set,
             change_column,
+            replace_source,
             json,
         } => {
             let compiled = Arc::new(load(&app)?);
-            let report = explain::run(compiled, &set, change_column.as_deref())?;
+            let report = explain::run(
+                compiled,
+                &set,
+                change_column.as_deref(),
+                replace_source.as_deref(),
+            )?;
             if json {
                 println!(
                     "{}",
@@ -411,7 +527,10 @@ fn run(cli: Cli) -> Result<(), String> {
         }
 
         Command::Export { app, out, wasm } => {
-            let compiled = load(&app)?;
+            // A bundle reads every source once, as it is written, and never again: there is no
+            // schedule in it to read a source it was written without.
+            let compiled = compile(&app)?;
+            every_source_read(&compiled, &app, "a bundle reads it once, as it is written")?;
             let written = export::write(&compiled, &app, &out, wasm.as_deref())?;
             println!("dagpane: {} — {}", compiled.title, out.display());
             for (path, bytes) in &written.files {
@@ -440,7 +559,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .parse()
                 .map_err(|e| format!("{host}:{port} is not an address to bind: {e}"))?;
 
-            let door = auth::front_door(&auth_args)?;
+            let door = auth::front_door(&auth_args, false)?;
             auth::describe(door.as_deref());
 
             println!(
@@ -539,7 +658,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .unwrap_or("app")
                 .to_string();
 
-            let door = auth::front_door(&auth_args)?;
+            let door = auth::front_door(&auth_args, false)?;
             auth::describe(door.as_deref());
 
             let liveness = liveness_args.liveness();
@@ -699,7 +818,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 eprintln!("{warning}");
             }
 
-            let door = auth::front_door(&auth_args)?;
+            let door = auth::front_door(&auth_args, true)?;
             auth::describe(door.as_deref());
 
             let budget = Budget::new(
@@ -807,8 +926,103 @@ fn serve_to_the_end(
     served
 }
 
-fn load(path: &Path) -> Result<App, String> {
+/// What a lock check found, in the words `dagpane check` prints: each unprotected pane, a way
+/// in through the lock and a way around it, the pane's cell first.
+fn lock_errors(checked: &dagpane_app::embed::LockCheck) -> String {
+    use dagpane_app::embed::Finding;
+    let lock = &checked.lock;
+    let path = |cells: &[String]| cells.join(" ← ");
+    // The annotations line up, so the two ways in read as a pair.
+    let lines = |rows: &[(String, String)]| {
+        let width = rows
+            .iter()
+            .map(|(p, _)| p.chars().count())
+            .max()
+            .unwrap_or(0);
+        rows.iter()
+            .map(|(p, why)| format!("  {p:<width$}   ({why})"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    checked
+        .findings
+        .iter()
+        .map(|finding| match finding {
+            Finding::NotDownstream { pane, path: way } => format!(
+                "error: pane `{pane}` is not downstream of locked input `{lock}`\n{}\n  an \
+                 embed that locks `{lock}` would show this pane the same to every holder",
+                lines(&[(path(way), format!("no path through `{lock}`"))])
+            ),
+            Finding::Bypassed {
+                pane,
+                through,
+                bypass,
+            } => format!(
+                "error: pane `{pane}` has a source path that bypasses locked input `{lock}`\n{}\n  \
+                 every source path to an exposed pane must pass through `{lock}`",
+                lines(&[
+                    (path(through), "through the lock".to_string()),
+                    (path(bypass), "bypasses it".to_string()),
+                ])
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// A span as a manifest writes it: the largest whole unit of `d`, `h`, `m` and `s`.
+fn span(span: std::time::Duration) -> String {
+    let secs = span.as_secs();
+    [(86_400, "d"), (3_600, "h"), (60, "m")]
+        .iter()
+        .find(|(unit, _)| secs >= *unit && secs % unit == 0)
+        .map_or_else(
+            || format!("{secs}s"),
+            |(unit, name)| format!("{}{name}", secs / unit),
+        )
+}
+
+/// Refuse an app compiled without the rows of a source it could not read, naming each such
+/// source and `why` this command cannot start without them as `run` and `serve` can.
+fn every_source_read(app: &App, path: &Path, why: &str) -> Result<(), String> {
+    let unread: Vec<String> = app
+        .sources
+        .iter()
+        .filter_map(|b| {
+            let error = b.unread.as_ref()?;
+            Some(format!(
+                "source `{}` could not be read: {error}. `run` and `serve` would start without \
+                 its rows and read it every {} s; {why}",
+                b.cell,
+                b.refresh_secs.unwrap_or_default()
+            ))
+        })
+        .collect();
+    if unread.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{}: {}", path.display(), unread.join("; ")))
+    }
+}
+
+fn compile(path: &Path) -> Result<App, String> {
     dagpane_app::load(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn load(path: &Path) -> Result<App, String> {
+    let app = compile(path)?;
+    // A source compiled without rows is not an error — its declaration stands in for them and
+    // its schedule will read it — but nobody should learn of it from an empty pane alone.
+    for bound in &app.sources {
+        if let (Some(error), Some(every)) = (&bound.unread, bound.refresh_secs) {
+            eprintln!(
+                "dagpane: {}: {} — {error}; its panes say so, and it is read again every {every} s",
+                path.display(),
+                bound.cell
+            );
+        }
+    }
+    Ok(app)
 }
 
 #[cfg(test)]
@@ -882,6 +1096,49 @@ mod tests {
         }
     }
 
+    /// The front door a command line asks for, or why it is refused.
+    fn door_of(command: &[&str], flags: &[&str]) -> Result<(), String> {
+        let args = ["dagpane"].iter().chain(command).chain(flags);
+        let cli = Cli::try_parse_from(args).expect("the command line parses");
+        let (auth, hosting) = match cli.command {
+            Command::Run { auth, .. } | Command::Serve { auth, .. } => (auth, false),
+            Command::Host { auth, .. } => (auth, true),
+            _ => unreachable!("not a serving command"),
+        };
+        auth::front_door(&auth, hosting).map(|_| ())
+    }
+
+    /// Every `--embed-*` flag, the ones with a default included, is refused where it would do
+    /// nothing — under `run` and `serve`, and under `host` without `--embed-jwks` — rather than
+    /// let an operator believe it was applied.
+    #[test]
+    fn an_embed_flag_given_where_it_does_nothing_is_refused_not_ignored() {
+        let each: [&[&str]; 5] = [
+            &["--embed-jwks", "minter.json"],
+            &["--embed-issuer", "https://control.example"],
+            &["--embed-audience", "dagpane-embed"],
+            &["--embed-alg", "RS256"],
+            &["--embed-max-lifetime-secs", "60"],
+        ];
+        for flag in each {
+            for command in [&["run", "app.toml"][..], &["serve", "app.toml"]] {
+                let refused = door_of(command, flag).unwrap_err();
+                assert!(
+                    refused.contains("is for `dagpane host`"),
+                    "{command:?} {flag:?}: {refused}"
+                );
+            }
+            if flag[0] != "--embed-jwks" {
+                let refused = door_of(&["host", "apps"], flag).unwrap_err();
+                assert!(
+                    refused.contains("without --embed-jwks"),
+                    "{flag:?}: {refused}"
+                );
+            }
+        }
+        assert_eq!(door_of(&["host", "apps"], &[]), Ok(()));
+    }
+
     /// A front door that is never asked to verify a token, only whether it is there.
     fn door() -> dagpane_serve::Auth {
         dagpane_serve::Auth {
@@ -895,6 +1152,7 @@ mod tests {
                 access: dagpane_auth::Access::AnyApp,
             },
             login: None,
+            embed: None,
         }
     }
 

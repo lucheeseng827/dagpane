@@ -1,7 +1,7 @@
 # Explicit fields, no `workspace = true` inheritance — same reason as `dagpane-core`.
 [package]
 name = "dagpane-app"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
@@ -11,13 +11,23 @@ description = "The app model on top of the dagpane engine: widgets, views, the p
 # No axum, no tokio, no hyper. This crate decides what a pane looks like and what goes on
 # the wire; it must be testable without a socket, and CI checks that it stayed that way.
 [features]
-default = ["arrow-sources"]
+default = ["arrow-sources", "parquet"]
 arrow-sources = ["dep:dagpane-frame-arrow"]
+# Parquet `file` and `http` sources (decision D2). ON by default: a mart is Parquet, and this is
+# a file reader with no network reach, so the "no HTTP client, no driver" rule below does not
+# apply to it. It brings `arrow-sources` with it because the Arrow backend keeps repetitive text
+# dictionary-encoded, where the reference `Table` backend holds a `String` per cell: the reader
+# bounds a load either way, counting text as the builder stores it, but under `Table` it refuses
+# a mart of repeated labels at a fraction of the size. The browser build (`dagpane-wasm`) turns
+# default features off and reads CSV.
+parquet = ["dagpane-connect/parquet", "arrow-sources"]
 # Passed through to `dagpane-connect`. Both OFF by default, so a default build of this crate
 # links no HTTP client and no database driver — see that crate's manifest for why the
 # "nowhere" invariant became "there, gated".
 http = ["dagpane-connect/http"]
 sql = ["dagpane-connect/sql"]
+# A bucket prefix (USER-JOURNEY B5): OFF, like `http`, which it builds on.
+bucket = ["dagpane-connect/bucket"]
 
 [dependencies]
 # A loaded CSV source becomes an Arrow frame rather than a `Vec<Option<T>>` table, which is
@@ -25,18 +35,22 @@ sql = ["dagpane-connect/sql"]
 # BENCHMARKS.md. Behind a default-on feature so the lean binary stays reachable: the two
 # paths are observably identical (the cross-backend oracle asserts it), so this is a size
 # knob and never a behaviour one.
-dagpane-frame-arrow = { path = "../frame-arrow", version = "0.2.0", optional = true }
-dagpane-core = { path = "../core", version = "0.2.0" }
+dagpane-frame-arrow = { path = "../frame-arrow", version = "0.3.0", optional = true }
+dagpane-core = { path = "../core", version = "0.3.0" }
 # Where a source's rows come from. `connect` sits beside `core` under this crate rather
 # than inside it: `app` decides what a pane is, `connect` decides what a row is, and
 # neither needs the other's vocabulary.
-dagpane-connect = { path = "../connect", version = "0.2.0", default-features = false }
+dagpane-connect = { path = "../connect", version = "0.3.0", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+# `tests/parquet_parity.rs` writes its Parquet fixture with arrow-rs's own writer — not with the
+# reader under test — and checks the app renders exactly what the same rows as CSV render.
+parquet = { version = "58", default-features = false, features = ["arrow", "snap"] }
+arrow-array = "58"
 # `tests/sql_parity.rs` seeds the table both halves of the parity test read. A test that
 # asked the source under test to write its own fixture would be asserting the source against
 # itself; this writes the rows with the driver and reads them back through dagpane.
