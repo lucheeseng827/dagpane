@@ -129,6 +129,8 @@ pub struct Host {
     budget: Budget,
     started: Instant,
     evictions: Mutex<Vec<Eviction>>,
+    /// Told of every eviction, whichever path it came by. See [`Host::on_evict`].
+    on_evict: Option<fn(&Eviction)>,
     /// Every session a connection holds, as a `Weak` to what it last reported. Weak so that a
     /// connection ending is the whole of the bookkeeping: its lease drops, the entry stops
     /// upgrading, and the next snapshot does not count it.
@@ -146,9 +148,21 @@ impl Host {
             budget,
             started: Instant::now(),
             evictions: Mutex::new(Vec::new()),
+            on_evict: None,
             leases: Mutex::new(Vec::new()),
             admissions: AtomicU64::new(0),
         }
+    }
+
+    /// Call `tell` with every eviction as it happens: a redeploy, the budget (on an admission or
+    /// a refresh that grew an app) and the idle sweep alike. It is called after
+    /// the eviction is in [`Host::evictions`] and with none of the host's locks held, on the thread
+    /// that evicted, which may be answering a viewer: keep it short. It is how a process logs them;
+    /// this crate prints nothing itself.
+    #[must_use]
+    pub fn on_evict(mut self, tell: fn(&Eviction)) -> Host {
+        self.on_evict = Some(tell);
+        self
     }
 
     /// The budget this host was built with.
@@ -467,15 +481,21 @@ impl Host {
         self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
 
-    fn log(&self, mut evicted: Vec<Eviction>) {
+    fn log(&self, evicted: Vec<Eviction>) {
         if evicted.is_empty() {
             return;
         }
-        let mut log = self.evictions.lock().expect("eviction log");
-        log.append(&mut evicted);
-        let overflow = log.len().saturating_sub(EVICTION_LOG_CAP);
-        if overflow > 0 {
-            log.drain(..overflow);
+        {
+            let mut log = self.evictions.lock().expect("eviction log");
+            log.extend_from_slice(&evicted);
+            let overflow = log.len().saturating_sub(EVICTION_LOG_CAP);
+            if overflow > 0 {
+                log.drain(..overflow);
+            }
+        }
+        // Last, and with the log let go: whatever `tell` does, the eviction is on record.
+        if let Some(tell) = self.on_evict {
+            evicted.iter().for_each(tell);
         }
     }
 }

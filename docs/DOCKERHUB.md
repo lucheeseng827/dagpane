@@ -11,6 +11,26 @@ no shell, no package manager, no libc, no Python and no Node. The front end is c
 the executable as a single HTML file, so there is no build step to reproduce inside the
 container and nothing for it to fetch at run time.
 
+## Where it fits
+
+dagpane sits between your data files and the people who look at them. Your pipeline keeps
+writing files, dagpane keeps the page current, and each viewer explores the same rows their own way.
+
+![Browsers, and your own product's pages through signed embeds, open dagpane over HTTP and a WebSocket, usually through a TLS proxy. dagpane reads app manifests and CSV or Parquet files that your pipeline rewrites, recomputes only the cells a change reaches, and sends back only the panes that differ. An identity provider's public keys, your orchestrator's health probes and a CI check sit alongside. APIs, databases and buckets are read by a build with those features on.](https://mancube.net/assets/dockerhub/dagpane.svg)
+
+- **Who looks:** people in a browser, on a desktop or a phone, and your own product, which can
+  frame a dashboard in its pages. Under `dagpane host`, a short-lived token your service signs fixes
+  that frame's inputs, so each customer sees their own rows.
+- **dagpane:** one process, `serve` for one app or `host` for a folder of them. It holds an app's rows
+  once however many people look, gives each viewer their own session, and answers a change with
+  only the panes that differ.
+- **What it reads:** the manifest, and the CSV or Parquet files beside it, re-read on the schedule
+  you set. This image reads files; APIs, SQL databases and S3-compatible buckets come with a build
+  that turns those features on (`cargo build --features http,sql,bucket`).
+- **Alongside:** your identity provider's public keys as a mounted file for sign-in, your
+  orchestrator on `/healthz` and `/readyz` (port `9787`), and `dagpane check` in CI before a manifest
+  ships.
+
 ## Read this before you expose it
 
 **Authentication is optional, and off unless you turn it on** (0.1.1 has none at all).

@@ -20,6 +20,13 @@ anywhere and no number here supports it.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`dagpane host` prints every eviction.** An app put away because `--budget-mb` was full, or
+  because its manifest was redeployed, left without a line; only the idle sweep printed one, though
+  `OPERATIONS.md` said all of them did. For a program that embeds `dagpane-host`, `Host::on_evict`
+  takes the function to tell.
+
 ## [0.4.1] — 2026-12-22
 
 Dependency security updates, and documentation. No change to how an app behaves.

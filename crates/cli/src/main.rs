@@ -851,7 +851,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
             let liveness = liveness_args.liveness();
 
-            let host = Arc::new(Host::new(source, budget));
+            let host = Arc::new(Host::new(source, budget).on_evict(dagpane_serve::print_eviction));
             // The fleet describes itself PER REQUEST rather than once here: apps arrive on
             // first request and leave under budget pressure or the sweep below, so a snapshot
             // taken now would report a fleet this process stops holding within the minute.

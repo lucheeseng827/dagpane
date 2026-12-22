@@ -1126,9 +1126,11 @@ advice that went with them was wrong. No release had either: `dagpane host` firs
 * **`dagpane host` now prints every eviction.** One line per app that leaves residency, naming
   the key, the reason and the bytes freed. The log was in memory and bounded and nothing in the
   binary read it, so an app disappearing was invisible from outside except as a slower next
-  request.
+  request. The reason is `Idle`, `OverBudget` or `Redeployed`. Up to 0.4.1 only `Idle` was
+  printed; there, `/healthz` is where the other two show.
 
   ```
+  dagpane: evicted orders@310de188b99091cf — OverBudget after 42 s idle, 1442864 byte(s) freed
   dagpane: evicted sales@732b83079d170591 — Idle after 3600 s idle, 23252 byte(s) freed
   ```
 * **`--idle-minutes` now configures a sweep that runs.** `Host::sweep_idle` existed from the

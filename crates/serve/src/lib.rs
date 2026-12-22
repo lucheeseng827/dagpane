@@ -66,7 +66,7 @@ use axum::Router;
 use dagpane_app::resume::{self, Dropped};
 use dagpane_app::{App, AppSession, ClientMessage, PassStats, ServerMessage, SourceFreshness};
 use dagpane_auth::{bearer, embedded, AuthError, EmbedPolicy, Embedded, Jwks, Policy};
-use dagpane_host::{normalise_host, Domain, Host, HostError, SessionLease};
+use dagpane_host::{normalise_host, Domain, Eviction, Host, HostError, SessionLease};
 use pings::Pings;
 use refresh::{Feed, Generation, Opening, Schedules, Scope};
 
@@ -999,6 +999,25 @@ pub async fn serve_host_replica(
     tokio::try_join!(serving, probing).map(|_| ())
 }
 
+/// One line on stdout for an app that left residency: for [`Host::on_evict`].
+///
+/// The host's own log is in memory and bounded, so without this an app disappearing is invisible
+/// from outside except as a slower next request.
+pub fn print_eviction(gone: &Eviction) {
+    use std::io::Write as _;
+    // `AppKey`'s Display is `sales@1f4a…`: the app and enough of the manifest digest to tell two
+    // deployments of it apart in a log line. Not `println!`, which panics when stdout is closed:
+    // the budget evicts while answering a viewer, and a lost log line must not cost them the page.
+    let _ = writeln!(
+        std::io::stdout(),
+        "dagpane: evicted {} — {:?} after {} s idle, {} byte(s) freed",
+        gone.key,
+        gone.reason,
+        gone.idle_ms / 1000,
+        gone.bytes
+    );
+}
+
 /// Drop apps nobody has opened, on a timer, until the process stops.
 ///
 /// [`Host::sweep_idle`] existed from the day `crates/host` did and **nothing in the binary
@@ -1009,26 +1028,15 @@ pub async fn serve_host_replica(
 /// It lives in this crate rather than in `dagpane-host` because it needs a clock, and that
 /// crate is one of the ones that has none — which is what lets it be tested without one.
 ///
-/// Every eviction is **printed**, which closes the other half of the same gap: the eviction
-/// log is in memory and bounded, and until now nothing read it, so an app disappearing from
-/// residency was invisible from outside except as a slower next request.
+/// It prints nothing: [`print_eviction`], given to [`Host::on_evict`], hears of these evictions
+/// and of the ones no sweep makes.
 pub async fn sweep_idle(host: Arc<Host>, every: Duration, lifecycle: Arc<Lifecycle>) {
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = timer.tick() => {
-                for gone in host.sweep_idle() {
-                    // `AppKey`'s Display is `sales@1f4a…`: the app and enough of the
-                    // manifest digest to tell two deployments of it apart in a log line.
-                    println!(
-                        "dagpane: evicted {} — {:?} after {} s idle, {} byte(s) freed",
-                        gone.key,
-                        gone.reason,
-                        gone.idle_ms / 1000,
-                        gone.bytes
-                    );
-                }
+                host.sweep_idle();
             }
             // Nothing should be evicted for idleness while the process is on its way out: the
             // work is pointless and the log line would be noise in the middle of a drain.

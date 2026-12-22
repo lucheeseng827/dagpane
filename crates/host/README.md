@@ -139,14 +139,15 @@ Two rules about that table are worth keeping:
   `idle_after`, because the request path is the one place where the cost of being wrong is a
   user waiting for a recompile. A caller that never calls it gets no idle eviction at all.
   This crate owns no clock, so the timer is not here: `dagpane host` calls it through
-  `dagpane_serve::sweep_idle`, at half the idle window, and prints what went. Until that
+  `dagpane_serve::sweep_idle`, at half the idle window. Until that
   caller existed, `--idle-minutes` on `main` configured a sweep that never ran; no release
   had `dagpane host` before 0.2.0, which ships with the caller.
 
 `Budget::new` makes both numbers explicit at the call site — there is no default that is right
 for two machines, and a host that picks one silently is a host whose eviction is a surprise.
 Every eviction is recorded in a bounded log (`Host::evictions`) rather than inferred from a
-later cache miss; unbounded, it would be a memory leak with a good excuse.
+later cache miss; unbounded, it would be a memory leak with a good excuse. `Host::on_evict` takes a
+function told of each one as it happens, whatever the reason: `dagpane host` prints them with it.
 
 ## What a viewer holds — reported, and deliberately not enforced
 

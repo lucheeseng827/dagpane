@@ -873,6 +873,41 @@ fn every_address_a_server_prints_is_listening() {
     assert_eq!(health, 200, "host's probes");
 }
 
+#[test]
+fn host_prints_an_eviction_the_budget_or_a_redeploy_made() {
+    // Only the idle sweep used to print, so an app the budget put away left without a word.
+    let dir = tempfile::tempdir().unwrap();
+    let rows: String = (0..50_000).map(|i| format!("{i},{i}.5\n")).collect();
+    let publish = |app: &str, title: &str| {
+        let manifest = format!(
+            "[app]\ntitle = \"{title}\"\n[[source]]\nname = \"rows\"\ncsv = \"rows.csv\"\n\
+             [[cell]]\nname = \"n\"\nfrom = \"rows\"\n[[cell.step]]\ncount = true\n\
+             [[pane]]\ncell = \"n\"\nmetric = {{ label = \"Rows\" }}\n"
+        );
+        std::fs::write(dir.path().join(format!("{app}.toml")), manifest).unwrap();
+    };
+    std::fs::write(dir.path().join("rows.csv"), format!("id,amount\n{rows}")).unwrap();
+    publish("first", "First");
+    publish("second", "Second");
+
+    // Either app fits in a megabyte, and the two do not.
+    let apps = dir.path().to_str().unwrap();
+    let args = [["host", apps, "--budget-mb", "1"].as_slice(), &on("0", "0")].concat();
+    let host = Serving::start(&args);
+    let port = port_in(&host.printed("http://first.localhost:"));
+    let open = |app: &str| assert_eq!(get(port, &format!("{app}.localhost:{port}"), "/"), 200);
+
+    open("first");
+    open("second");
+    let line = host.printed("dagpane: evicted first@");
+    assert!(line.contains("OverBudget"), "{line}");
+
+    publish("second", "Second, again");
+    open("second");
+    let line = host.printed("dagpane: evicted second@");
+    assert!(line.contains("Redeployed"), "{line}");
+}
+
 impl Serving {
     /// Everything it has written to stderr, once `needle` is in it, waiting up to 30 s.
     fn said(&self, needle: &str) -> String {

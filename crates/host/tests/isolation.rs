@@ -457,6 +457,58 @@ fn an_idle_app_goes_only_when_something_sweeps() {
 }
 
 #[test]
+fn on_evict_hears_of_every_eviction_once_it_is_recorded_and_no_lock_is_held() {
+    use std::sync::{Mutex, OnceLock};
+    static HOST: OnceLock<Host> = OnceLock::new();
+    static HEARD: Mutex<Vec<(String, EvictReason)>> = Mutex::new(Vec::new());
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = write_csv(dir.path(), "sales.csv", 100);
+    let src = Arc::new(MemAppSource::new());
+    let publish = |id: &str, title: &str| {
+        src.publish(
+            &format!("{id}.example.com"),
+            &AppId::parse(id).unwrap(),
+            manifest(title, &csv),
+            dir.path(),
+        );
+    };
+    publish("one", "One");
+    publish("two", "Two");
+    let probe = Host::new(src.clone(), budget());
+    let bytes = Footprint::of(&probe.open("one.example.com").unwrap()).source_bytes;
+
+    // Room for one app and not for two, and everything is idle to a sweep.
+    let host = Host::new(src.clone(), Budget::new(bytes + bytes / 2, Duration::ZERO));
+    HOST.set(host.on_evict(|gone| {
+        // Each of these takes a lock: held by the caller, it would never come back.
+        let host = HOST.get().unwrap();
+        assert!(host.evictions().contains(gone), "told before it was logged");
+        assert!(host.resident().iter().all(|slot| slot.key != gone.key));
+        let heard = (gone.key.app_id.to_string(), gone.reason);
+        HEARD.lock().unwrap().push(heard);
+    }))
+    .unwrap();
+    let host = HOST.get().unwrap();
+
+    host.open("one.example.com").unwrap();
+    host.open("two.example.com").unwrap();
+    publish("two", "Two, again");
+    host.open("two.example.com").unwrap();
+    host.sweep_idle();
+
+    let heard = HEARD.lock().unwrap().clone();
+    assert_eq!(
+        heard,
+        [
+            ("one".to_string(), EvictReason::OverBudget),
+            ("two".to_string(), EvictReason::Redeployed),
+            ("two".to_string(), EvictReason::Idle),
+        ]
+    );
+}
+
+#[test]
 fn a_busy_host_never_sweeps_what_it_is_still_serving() {
     let dir = tempfile::tempdir().unwrap();
     let csv = write_csv(dir.path(), "sales.csv", 20);
