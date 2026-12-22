@@ -2,14 +2,11 @@
 
 # dagpane
 
-**An interaction recomputes the cells that depend on it, and nothing else — and the runtime
-prints which ones, so you can check.**
+**Turn a CSV into a live dashboard with one command. Every click updates only what it affects.**
 
-A data app is a dependency graph whether or not its runtime treats it as one. dagpane
-treats it as one: cells declare what they read, a change marks only what is downstream of
-it, and a cell whose inputs still hold the same values serves the value it already
-computed. What that saves is not an estimate — every pass returns a record of itself, and
-`dagpane explain` prints it.
+[![A dagpane dashboard of 600 sales: headline numbers, revenue by region as bars, a trend over time and the largest rows, beside a region dropdown, a minimum amount slider and a saved view.](docs/images/dashboard.png)](docs/images/dashboard.png)
+
+*The dashboard `dagpane new dash --from sales.csv` writes, unedited.*
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Release](https://img.shields.io/github/v/release/lucheeseng827/dagpane?sort=semver&label=release)](https://github.com/lucheeseng827/dagpane/releases)
@@ -19,35 +16,46 @@ computed. What that saves is not an estimate — every pass returns a record of 
 [![Image size](https://img.shields.io/docker/image-size/mancube/dagpane?sort=semver&label=image)](https://hub.docker.com/r/mancube/dagpane)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64-informational)](https://hub.docker.com/r/mancube/dagpane)
 
-**Status: released.** The current release is **0.4.0**. Each tagged release publishes the
-`mancube/dagpane` image — `linux/amd64`, `scratch` plus one static musl binary — tagged with
-its version and `latest`, built and pushed by this repository from the tagged source
-([below](#in-a-container)).
+[Documentation](https://dagpane.mancube.net/docs/) · [Live demo](https://dagpane.mancube.net/#pass) · [Example apps](examples/README.md) · [Changelog](CHANGELOG.md)
 
-## See it in action
+## Try it
 
-The bundled Sales explorer (`dagpane run examples/sales.toml`), the app every count in this
-README is measured on. The stats bar above the panes shows the same counts `dagpane explain`
-prints: cells looked at, run, changed and never touched, and panes sent.
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/app" -w /app \
+  mancube/dagpane:0.4.1 new dash --from sales.csv
+docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
+  mancube/dagpane:0.4.1 serve /app/dash/app.toml --origin http://localhost:8787
+```
 
-| First render — 8 of 11 cells evaluated, all 7 panes sent | After the controls move — minimum order 400, region south: only the panes that changed repaint |
+Open http://localhost:8787. The current release is **0.4.1**, for `linux/amd64`
+([more on the image](#in-a-container)).
+
+## What you can do with it
+
+* **Start from your data.** `dagpane new` reads a CSV and picks the controls, headline numbers,
+  breakdown and trend. `dagpane run --watch` shows each save in the open page.
+* **Describe the page in one TOML file**, with simple steps or SQL for the calculations, and
+  JavaScript for any chart you want to draw yourself.
+* **Open on the numbers that matter.** Named views, progress to a target, and what moved since
+  each viewer last looked.
+* **Let viewers make it theirs.** Theme, layout, sections or tabs, saved views, a phone layout,
+  shareable links and print to PDF.
+* **Keep it current.** Scheduled refresh from CSV and Parquet, and from HTTP, Postgres and
+  S3-compatible buckets when built with those features. Every pane shows its data's age.
+* **Know what a click costs.** `dagpane explain` prints which cells run and which panes are sent,
+  before you deploy.
+* **Publish it your way.** One dashboard or a folder of them from one process, sign-in with your
+  identity provider, embedding in your product, or a static export that runs in the browser.
+
+| Rearrange, resize and recolour | On a phone |
 |---|---|
-| [![dagpane run examples/sales.toml at first render: Revenue and All-time revenue both $131,255.70, 600 Orders, 3 Channels, a Revenue by region bar chart, a Channels present table, a Largest orders table, and the stats bar reading first render, 11 cells, looked at 8, ran 8, changed 8, never touched 3, panes sent 7, 5.22 ms.](docs/images/sales-explorer-default.png)](docs/images/sales-explorer-default.png) | [![The same app after moving the minimum order value slider to 400 and setting Region to south: Revenue recalculates to $19,251.50 across 35 Orders, the bar chart narrows to one bar, and the largest-orders table shows only south rows.](docs/images/sales-explorer-filtered.png)](docs/images/sales-explorer-filtered.png) |
-
-*Real captures of a local build of `dagpane run examples/sales.toml` at first render and after
-moving the controls. Not mockups; also not from a `0.2.0` build. See the note below.*
-
-> **WIP — not from a release.** Added 2026-09-28, from a local build of this workspace as it
-> stood that day. Every transcript in this file is the output of `dagpane 0.2.0` — the two
-> `check` errors wrapped, and the `explain` runs under *Columns, not tables* and *Worked
-> examples* cut to the lines the text discusses — and the bundled app's counts are also
-> checked by CI (`.github/workflows/ci.yml`'s `claim` job); these two images have not been through that
-> discipline yet — they have not been diffed against a `0.2.0` build, and no CI job re-renders
-> them. Here so the README stops saying nothing about what the UI looks like, not offered as a
-> verified, permanent asset. The product site, https://dagpane.mancube.net, carries the same
-> two screenshots under the same caveat, in its *Run the pass yourself* section.
+| [![The Customize drawer beside a dashboard filtered to one region: theme, density, accent, sections and each pane's width, height and order.](docs/images/dashboard-customize.png)](docs/images/dashboard-customize.png) | [<img src="docs/images/dashboard-phone.png" width="240" alt="The same dashboard on a phone: one column, headline numbers first, filters folded into one line.">](docs/images/dashboard-phone.png) |
 
 ## How it works
+
+A dashboard is a dependency graph. Each cell declares what it reads, a change marks only what is
+downstream of it, and a cell whose inputs still hold the same values keeps the value it has.
+Every pass returns a record of itself, and `dagpane explain` prints it.
 
 <img src="docs/images/dagpane-architecture.svg" alt="dagpane architecture: a manifest and its data sources compile into the app model, which declares a graph to the pure reactive core; the core's evaluated trace reaches a viewer either as a served WebSocket session behind an optional auth gate, or as the same engine exported and compiled to WebAssembly, running with no server at all.">
 
@@ -181,12 +189,12 @@ from anywhere else needs `--wasm` and the path to one.
 ## In a container
 
 ```sh
-docker pull mancube/dagpane:0.4.0
+docker pull mancube/dagpane:0.4.1
 
 # run these from the directory holding your app manifest and its data
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.4.0 check /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.4.1 check /app/your-app.toml
 docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
-  mancube/dagpane:0.4.0 serve /app/your-app.toml --origin http://localhost:8787
+  mancube/dagpane:0.4.1 serve /app/your-app.toml --origin http://localhost:8787
 ```
 
 `scratch` plus one static musl binary: no shell, no package manager, no libc. The app is
@@ -204,7 +212,7 @@ this in full.
 they arrived in 0.2.0 — so it serves only as `run --host 0.0.0.0`, which allows only the
 origin `http(s)://0.0.0.0:8787`. A browser at `http://localhost:8787` gets the page and a
 refused socket: dead controls, and nothing in the log, unless a proxy in front allowlists
-`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.4.0 and replace
+`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.4.1 and replace
 `run --host 0.0.0.0` with the `serve … --origin` line above.
 
 `linux/amd64` only. The build pins the `x86_64-unknown-linux-musl` target, and an `arm64`
@@ -643,56 +651,11 @@ its attribution, so two upstream cells failing with the same words digested alik
 below them kept naming the one that was no longer the problem. No hand-written test found
 that; the oracle found it on a random graph, and `reactive.rs` now pins it.
 
-## What this is not
+## Before you publish one
 
-Stated here rather than discovered later.
-
-* **Authentication is optional, and off unless you ask for it.** `--auth-jwks` puts an OIDC
-  front door on, verified against a JWKS **file**, so this process still makes no outbound
-  request. Without it, `dagpane run` binds `127.0.0.1` and binding anything else prints a
-  warning saying what that means. What the door does not do is the part worth knowing: access
-  is per **app** and never per pane, an accepted connection is not logged, and a token cannot
-  be revoked before it expires. `SECURITY.md` has the rest.
-* **No server-side session store.** A session is a connection; closing the tab discards it.
-  The viewer's own control values live in their page's URL fragment and the client replays
-  them on connect, so a reload returns to the same view without this process holding anything
-  to name, evict or leak.
-* **A browser can run the whole engine, and it is 2.5× slower at it.** `crates/wasm` is
-  `dagpane-core` plus the app model compiled for wasm32 — **1.32 MiB raw, 365 KiB gzipped**,
-  five exports and no imports — speaking the same patch protocol the socket does, so the
-  client works either way and `dagpane export` writes an app as static files. What that buys
-  is the wire; what it costs is measured: the same pass runs **2.2–2.8× slower** in wasm, so
-  the browser is ahead only once **wire overhead** exceeds 0.08–0.49 ms — equivalently, once a
-  whole round trip exceeds the wasm pass itself, 0.13–0.89 ms. Those are the thresholds *for
-  the three apps measured, on one machine*: a break-even is a property of the app's own pass,
-  so a heavier pipeline has a higher one and `benches/roundtrip/` is how you get yours. What
-  the measurement settles is the shape rather than the number — the honest sentence is "it
-  removes the network" and not "it is faster". `BENCHMARKS.md` has the table. Not built: a served
-  split (`place = "client"` is checked, either half runs, and `init`/`patch` carry the
-  frontier — but `dagpane run` and `dagpane serve` still evaluate every cell on the server,
-  because no page yet holds the other half; ADR-0008), a Web Worker, and everything a server was doing — an
-  exported app has no front door, no scheduled refresh and no HTTP or SQL sources, and it
-  must be served over `http://`.
-* **The in-tree table is small on purpose.** `Vec<Option<T>>` per column, no chunking, no
-  dictionary encoding. It is not Arrow and does not pretend to be — but it is no longer the
-  only backend behind the value model: `crates/frame-arrow` implements the same `Frame` trait,
-  is on by default for loaded sources, and a differential test holds the two to being
-  observably identical. `ARCHITECTURE.md` §6 has the seam and the three places its own plan
-  turned out to be wrong. There is still no Polars and no DuckDB, and `ROADMAP.md` §2 has the
-  measurements that decided against them.
-* **The dirty closure is structural.** A pass *visits* every cell downstream of what
-  changed, including the ones that turn out to reuse. Visiting is a digest comparison per
-  input, so it is cheap — but it is not zero, and `Trace::visited` reports it rather than
-  folding it into `evaluated`.
-* **An over-declared edge costs a recomputation.** A cell that reads an input only on a
-  branch it did not take still declares it and still re-runs. The digest short-circuit stops
-  the damage at that cell's own boundary, so the cost is one recomputation and not a
-  cascade — but it is a cost, and `explain` prints it as `same value`.
-* **No general performance claim.** The product's claim is a *count* — which cells ran, which
-  panes went on the wire — and every count above is one. There are timings in this repository,
-  in `BENCHMARKS.md` and in the WASM note above, and each is published with the app, the
-  machine and the command that produced it. None of them is a statement about how fast this
-  runtime is in general, and none is asserted by CI; the counts are.
+Dashboards are open to anyone who can reach the port until you turn sign-in on with `--auth-jwks`,
+and access is granted per dashboard. `OPERATIONS.md` covers deploying, `SECURITY.md` the security
+model, and `BENCHMARKS.md` every measurement with the machine and command behind it.
 
 ## Layout
 
@@ -712,7 +675,7 @@ examples/      nineteen worked apps by role, their data, and the gate that keeps
                Also the Jupyter and object-storage paths. Start at examples/README.md.
 docs/adr/      the decisions, and what breaks if you change them.
 docs/RUNBOOK.md  symptom first, when it is already broken. OPERATIONS.md is how to run it.
-docs/CUSTOMISING.md  every manifest option, and the limits of them.
+docs/CUSTOMISING.md  every manifest option.
 docs/PUBLIC-HTTPS.md  serving it on the internet, over TLS, behind an edge proxy.
 ```
 

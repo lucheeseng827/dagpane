@@ -1,7 +1,7 @@
 # Explicit fields, no `workspace = true` inheritance — same reason as the other crates.
 [package]
 name = "dagpane-connect"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
@@ -34,7 +34,7 @@ parquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:bytes", "d
 bucket = ["http", "dep:hmac", "dep:sha2", "dep:quick-xml"]
 
 [dependencies]
-dagpane-core = { path = "../core", version = "0.4.0" }
+dagpane-core = { path = "../core", version = "0.4.1" }
 
 # rustls, no native-tls: one TLS story, no system OpenSSL to find at build time or at run
 # time in a `scratch` image. `json` is off — a source hands back rows, and parsing them is
@@ -72,4 +72,4 @@ parquet = { version = "58", default-features = false, features = ["arrow", "snap
 arrow-array = "58"
 arrow-schema = "58"
 # The Arrow backend, to measure what a load actually holds.
-dagpane-frame-arrow = { path = "../frame-arrow", version = "0.4.0" }
+dagpane-frame-arrow = { path = "../frame-arrow", version = "0.4.1" }

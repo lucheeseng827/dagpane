@@ -20,6 +20,28 @@ anywhere and no number here supports it.
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-22
+
+Dependency security updates, and documentation. No change to how an app behaves.
+
+### Changed
+
+- **The README opens on the product**, with screenshots of the released dashboard, and the site
+  has a documentation section: https://dagpane.mancube.net/docs/.
+
+### Security
+
+- **serde_json 1.0.154 → 1.0.157** (RUSTSEC-2026-0649, -0650, -0659), and serde off the yanked
+  1.0.229. The one that matters here is 0650: a crafted document can overflow the stack when it
+  is parsed into a generic `serde_json::Value`. A viewer's messages are parsed into declared
+  types, not that one; the generic parse is reached by the claims of a signed token and by the
+  metadata of a Parquet file an operator configured.
+
+### Fixed
+
+- **The locked dependencies build on Rust 1.85 again**, the version the workspace promises. The
+  lock had moved to `uuid` 1.29.3, reached through parquet, which needs 1.89; it is held at 1.24.0.
+
 ## [0.4.0] — 2026-12-22
 
 A dashboard somebody opens every morning.

@@ -1,7 +1,7 @@
 # Explicit fields, no `workspace = true` inheritance — same reason as the other crates.
 [package]
 name = "dagpane-cli"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
@@ -29,15 +29,15 @@ bucket = ["dagpane-app/bucket"]
 parquet = ["dagpane-app/parquet", "arrow-sources"]
 
 [dependencies]
-dagpane-core = { path = "../core", version = "0.4.0" }
-dagpane-app = { path = "../app", version = "0.4.0", default-features = false }
-dagpane-host = { path = "../host", version = "0.4.0", default-features = false }
-dagpane-auth = { path = "../auth", version = "0.4.0" }
-dagpane-serve = { path = "../serve", version = "0.4.0", default-features = false }
+dagpane-core = { path = "../core", version = "0.4.1" }
+dagpane-app = { path = "../app", version = "0.4.1", default-features = false }
+dagpane-host = { path = "../host", version = "0.4.1", default-features = false }
+dagpane-auth = { path = "../auth", version = "0.4.1" }
+dagpane-serve = { path = "../serve", version = "0.4.1", default-features = false }
 # `export` writes the JavaScript that drives the wasm module, which that crate carries. It
 # does NOT bring the module itself: see `export.rs` on why the `.wasm` is a path and not an
 # `include_bytes!`.
-dagpane-wasm = { path = "../wasm", version = "0.4.0" }
+dagpane-wasm = { path = "../wasm", version = "0.4.1" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

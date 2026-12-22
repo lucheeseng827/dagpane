@@ -899,9 +899,9 @@ stacked bar with your own palette is a file rather than a feature request. That 
 answer and not a deflection — but it is JavaScript, and if what you wanted was one more TOML
 key then this version does not have it.
 
-**Per-viewer state beyond the link.** No saved views and no per-user defaults. Sign-in, where
-an operator has configured it, decides *whether* someone may open an app — not what they see
-inside it. [SECURITY.md](../SECURITY.md) has what is and is not protected.
+**Per-viewer state on the server.** A viewer's saved views and layout live in their browser and
+do not follow their sign-in. Sign-in, where an operator has configured it, decides *whether*
+someone may open an app — not what they see inside it. [SECURITY.md](../SECURITY.md) has what is and is not protected.
 
 **Where a cell runs — written, checked, not yet served.** A `[[cell]]` or `[[input]]` takes
 `place = "client"`, and `dagpane check` reports the cut it makes:
