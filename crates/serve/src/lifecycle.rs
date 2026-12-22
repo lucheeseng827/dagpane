@@ -398,7 +398,9 @@ impl Lifecycle {
 ///
 /// On a platform with no `SIGTERM` this is `SIGINT` alone, which is the behaviour every mode
 /// of this binary had before there was a reason to care.
-pub(crate) async fn stop_signal() {
+///
+/// Public so a caller of [`crate::serve_on_until`] can stop on it as well as on its own reason.
+pub async fn stop_signal() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};

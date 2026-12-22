@@ -1154,3 +1154,136 @@ fn a_scheduled_sql_source_with_nothing_to_watch_is_a_caution() {
     assert!(manifest::cautions(&watched).is_empty());
     assert!(manifest::cautions(&with("", "")).is_empty());
 }
+
+// ── how a metric writes its number ─────────────────────────────────────────────────────
+
+#[test]
+fn a_metric_takes_a_format_a_direction_and_can_turn_its_change_off() {
+    let app = compile_fixture(&format!(
+        "{HEAD}\n[[cell]]\nname = \"total\"\nfrom = \"sales\"\n\
+         [[cell.step]]\ncount = true\n\n\
+         [[pane]]\ncell = \"total\"\nid = \"a\"\nmetric = {{ label = \"T\" }}\n\n\
+         [[pane]]\ncell = \"total\"\nid = \"b\"\n\
+         metric = {{ label = \"T\", format = \"compact\", better = \"down\", change = false }}\n"
+    ))
+    .expect("compiles");
+    let a = &app.panes.iter().find(|p| p.id == "a").unwrap().kind;
+    let b = &app.panes.iter().find(|p| p.id == "b").unwrap().kind;
+    assert!(
+        matches!(
+            a,
+            dagpane_app::PaneKind::Metric {
+                format: dagpane_app::NumberFormat::Grouped,
+                change: true,
+                better: None,
+                ..
+            }
+        ),
+        "{a:?}"
+    );
+    assert!(
+        matches!(
+            b,
+            dagpane_app::PaneKind::Metric {
+                format: dagpane_app::NumberFormat::Compact,
+                change: false,
+                better: Some(dagpane_app::Better::Down),
+                ..
+            }
+        ),
+        "{b:?}"
+    );
+}
+
+#[test]
+fn a_format_that_is_not_one_of_three_is_refused_by_name() {
+    let err = manifest::parse(
+        "[app]\ntitle = \"t\"\n[[pane]]\ncell = \"c\"\nmetric = { label = \"x\", format = \"pretty\" }\n",
+    )
+    .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("pretty") && text.contains("grouped") && text.contains("compact"),
+        "{text}"
+    );
+}
+
+// ── views ──────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn views_reach_the_opening_frame_checked_and_an_app_without_any_sends_none() {
+    let app = Arc::new(
+        compile_fixture(&format!(
+            "{HEAD}\n[[view]]\nname = \"Halfway\"\nset = {{ n = 0.5 }}\n\n[[view]]\nname = \"Start\"\n"
+        ))
+        .expect("compiles"),
+    );
+    assert_eq!(app.presets.len(), 2);
+    let (mut session, trace) = AppSession::open(Arc::clone(&app));
+    let init = serde_json::to_value(session.init_message(&trace, None)).unwrap();
+    assert_eq!(init["presets"][0]["name"], "Halfway", "{init}");
+    assert_eq!(
+        init["presets"][0]["set"]["n"],
+        serde_json::json!({ "kind": "float", "v": 0.5 })
+    );
+    assert_eq!(init["presets"][1]["set"], serde_json::json!({}));
+
+    let plain = Arc::new(compile_fixture(HEAD).expect("compiles"));
+    let (mut session, trace) = AppSession::open(plain);
+    let init = serde_json::to_value(session.init_message(&trace, None)).unwrap();
+    assert!(
+        init.get("presets").is_none(),
+        "byte-identical for an app with no views: {init}"
+    );
+}
+
+#[test]
+fn a_view_a_click_would_be_refused_for_fails_the_compile_by_name() {
+    let err = compile_err(&format!(
+        "{HEAD}\n[[view]]\nname = \"Too far\"\nset = {{ n = 2.0 }}\n"
+    ));
+    let text = err.to_string();
+    assert!(
+        text.contains("view `Too far`") && text.contains("outside its range"),
+        "{text}"
+    );
+}
+
+// ── targets ────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_metric_target_reaches_the_page_and_a_target_that_is_not_a_number_is_refused() {
+    let app = Arc::new(
+        compile_fixture(&format!(
+            "{HEAD}\n[[cell]]\nname = \"rows\"\nfrom = \"sales\"\n[[cell.step]]\ncount = true\n\n\
+             [[pane]]\ncell = \"rows\"\nmetric = {{ label = \"Orders\", target = 800, better = \"up\" }}\n"
+        ))
+        .expect("compiles"),
+    );
+    let (mut session, trace) = AppSession::open(Arc::clone(&app));
+    let init = serde_json::to_value(session.init_message(&trace, None)).unwrap();
+    let view = init["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["id"] == "rows")
+        .unwrap()["view"]
+        .clone();
+    assert_eq!(view["value"], "600", "{view}");
+    assert_eq!(
+        view["target"],
+        serde_json::json!({ "text": "800", "percent": "75%", "fill": 0.75, "met": false })
+    );
+
+    let err = manifest::parse(&format!(
+        "{HEAD}\n[[pane]]\ncell = \"sales\"\nmetric = {{ label = \"x\", target = nan }}\n"
+    ))
+    .and_then(|m| {
+        compile(
+            &m,
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples"),
+        )
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("finite number"), "{err}");
+}

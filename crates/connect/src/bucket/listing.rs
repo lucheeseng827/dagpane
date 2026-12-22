@@ -169,24 +169,20 @@ fn walk(xml: &[u8], mut on: impl FnMut(Item<'_>) -> Result<(), String>) -> Resul
             .read_event_into(&mut buf)
             .map_err(|e| format!("not XML: {e}"))?;
         match event {
-            Event::Start(e) => on(Item::Start(e.local_name().as_ref()))?,
+            Event::Start(e) => on(Item::Start(e.local_name().as_ref().as_bytes()))?,
             Event::Empty(e) => {
-                on(Item::Start(e.local_name().as_ref()))?;
+                on(Item::Start(e.local_name().as_ref().as_bytes()))?;
                 on(Item::End)?;
             }
             Event::End(_) => on(Item::End)?,
-            Event::Text(t) => {
-                let t = t.decode().map_err(|e| format!("not text: {e}"))?;
-                on(Item::Text(&t))?;
-            }
-            Event::CData(t) => {
-                let t = t.decode().map_err(|e| format!("not text: {e}"))?;
-                on(Item::Text(&t))?;
-            }
+            // The text as the document has it, entities aside (they arrive as `GeneralRef`):
+            // `as_ref`, not `xml10_content`, which would also rewrite line ends inside a key.
+            Event::Text(t) => on(Item::Text(t.as_ref()))?,
+            Event::CData(t) => on(Item::Text(t.as_ref()))?,
             Event::GeneralRef(r) => {
                 let resolved = match r.resolve_char_ref().map_err(|e| format!("{e}"))? {
                     Some(c) => c.to_string(),
-                    None => match r.decode().map_err(|e| format!("{e}"))?.as_ref() {
+                    None => match r.as_ref() {
                         "amp" => "&".into(),
                         "lt" => "<".into(),
                         "gt" => ">".into(),

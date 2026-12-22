@@ -13,10 +13,19 @@
 all-features = true
 
 [advisories]
-# A published advisory against something in the tree fails the build. There are deliberately
-# no ignores: an ignore here is a decision that should be visible in a diff, with a reason.
+# A published advisory against something in the tree fails the build. An ignore here is a
+# decision that should be visible in a diff, with a reason, and each one below has one. Keep
+# this list and the `--ignore` flags on `cargo audit` in .github/workflows/ci.yml the same.
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is unmaintained (no vulnerability). It reaches the tree only through arrow-array
+    # and parquet, behind the Parquet reader; dagpane's own code does not use it. Drop this
+    # when an arrow release moves off it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, only via arrow/parquet; no vulnerability" },
+    # paste is unmaintained (no vulnerability): a proc-macro parquet uses at build time, never
+    # in the binary's running code. Drop this when parquet moves off it.
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained build-time proc-macro, only via parquet" },
+]
 
 [licenses]
 # Permissive only. This workspace is Apache-2.0 and every dependency must be compatible with

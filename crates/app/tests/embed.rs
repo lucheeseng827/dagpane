@@ -284,6 +284,9 @@ fn an_app_built_by_hand_is_refused_rather_than_passed() {
     builder.source("sales", Value::Null);
     let graph = builder.build().unwrap();
     let app = App {
+        theme: None,
+        arrangement: None,
+        presets: Vec::new(),
         title: "by hand".to_string(),
         subtitle: None,
         cut: dagpane_core::Cut::whole(&graph),

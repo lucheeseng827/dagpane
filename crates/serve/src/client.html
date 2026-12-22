@@ -24,10 +24,23 @@
     color-scheme: light dark;
     --bg: #fbfaf8; --panel: #ffffff; --ink: #17181a; --muted: #6b6f76;
     --line: #e3e1dc; --accent: #2f6f4f; --warn: #a4432b;
+    --good: #2b7a46; --bad: #b2402a;
   }
+  /* Dark follows the system unless a theme says otherwise. `data-scheme` is set from the
+     app's `[app.theme]` and then from the viewer's own choice, which wins: see `applyLook`. */
   @media (prefers-color-scheme: dark) {
-    :root { --bg:#141517; --panel:#1c1e21; --ink:#e9e7e3; --muted:#9aa0a8;
-            --line:#2c2f34; --accent:#6fbf94; --warn:#e08a6d; }
+    :root:not([data-scheme=light]) {
+            color-scheme: dark;
+            --bg:#141517; --panel:#1c1e21; --ink:#e9e7e3; --muted:#9aa0a8;
+            --line:#2c2f34; --accent:#6fbf94; --warn:#e08a6d;
+            --good:#7fd39b; --bad:#ef9277; }
+  }
+  :root[data-scheme=light] { color-scheme: light; }
+  :root[data-scheme=dark] {
+    color-scheme: dark;
+    --bg:#141517; --panel:#1c1e21; --ink:#e9e7e3; --muted:#9aa0a8;
+    --line:#2c2f34; --accent:#6fbf94; --warn:#e08a6d;
+    --good:#7fd39b; --bad:#ef9277;
   }
   * { box-sizing: border-box; }
   body {
@@ -43,8 +56,33 @@
     background: var(--panel); white-space: pre-wrap;
   }
   #stats b { color: var(--accent); font-weight: 600; }
-  main { display: grid; grid-template-columns: 260px 1fr; gap: 0; align-items: start; }
-  #controls { padding: 20px 22px; border-right: 1px solid var(--line); }
+  main { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 0; align-items: start; }
+  #side { border-right: 1px solid var(--line); min-height: 100%; }
+  #controls { padding: 20px 22px; }
+  /* Views: one click to a whole state of the controls. */
+  #views { padding: 18px 22px 4px; }
+  #views h2 { margin: 0 0 8px; font-size: 11.5px; font-weight: 600; letter-spacing: 0.06em;
+              text-transform: uppercase; color: var(--muted); }
+  #views ul { list-style: none; margin: 0 0 10px; padding: 0; display: grid; gap: 5px; }
+  #views li { display: flex; align-items: stretch; gap: 3px; }
+  #views .view { flex: 1; text-align: left; font: inherit; font-size: 13px; cursor: pointer;
+                 padding: 5px 9px; border-radius: 6px; border: 1px solid var(--line);
+                 background: var(--panel); color: var(--ink); overflow: hidden;
+                 text-overflow: ellipsis; white-space: nowrap; }
+  #views .view:hover { border-color: var(--accent); }
+  #views .view[aria-pressed=true] { border-color: var(--accent); color: var(--accent);
+                                    font-weight: 600; }
+  #views .mini { font: inherit; font-size: 13px; width: 28px; cursor: pointer; padding: 0;
+                 border-radius: 6px; border: 1px solid transparent; background: none;
+                 color: var(--muted); }
+  #views .mini:hover { border-color: var(--line); color: var(--ink); }
+  #views .mini[aria-pressed=true] { color: var(--accent); }
+  #views .save { display: flex; gap: 5px; margin-bottom: 6px; }
+  #views .save input { flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--line);
+                       border-radius: 6px; background: var(--panel); color: var(--ink);
+                       font: inherit; font-size: 13px; }
+  #views .note { font-size: 12px; color: var(--muted); margin: 0 0 8px; }
+  #views .note.err { color: var(--warn); }
   #controls label { display: block; margin-bottom: 18px; font-size: 13px; color: var(--muted); }
   #controls .name { display: block; color: var(--ink); font-weight: 560; margin-bottom: 5px; }
   #controls input[type=range] { width: 100%; }
@@ -53,16 +91,179 @@
     background: var(--panel); color: var(--ink); font: inherit; font-size: 13px;
   }
   .readout { float: right; font: 12px ui-monospace, Menlo, monospace; color: var(--ink); }
+  /* Twelve columns. A pane spans `--span` of them: 4 for a card and 12 for a wide pane unless
+     the app or the viewer said otherwise. Below 760px every pane takes the full width, because
+     four columns of a phone is not a pane. */
   #panes { padding: 20px 26px 60px; display: grid; gap: 18px;
-           grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+           grid-template-columns: repeat(12, minmax(0, 1fr)); }
   .pane { background: var(--panel); border: 1px solid var(--line); border-radius: 9px;
-          padding: 15px 17px; overflow: hidden; }
-  .pane.wide { grid-column: 1 / -1; }
+          padding: 15px 17px; overflow: hidden; grid-column: span var(--span, 4); }
+  .pane.wide { --span: 12; }
+  /* A pane given a height scrolls inside itself rather than cutting rows off silently. */
+  .pane.sized { overflow: auto; }
+  /* A pane given its own accent says so on its edge; on a metric it would otherwise colour
+     nothing, since only bars, lines and emphasis use the accent. */
+  .pane.accented { border-top: 3px solid var(--accent); }
+  .pane[hidden] { display: none; }
+  /* Sections. With none declared, #panes is the grid, as it always was. With some, it holds a
+     row of tabs and one group per section, and each group's own grid holds its panes. */
+  #panes.arranged { display: block; }
+  .group-grid { display: grid; gap: 18px; grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  .group { margin-bottom: 22px; }
+  .group[hidden], .group-grid[hidden], .group-head[hidden], #tabs[hidden], .tab[hidden] { display: none; }
+  .group-head { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+  .group-toggle { all: unset; cursor: pointer; display: inline-flex; gap: 7px; align-items: center;
+                  color: var(--ink); letter-spacing: .02em; }
+  .group-toggle::before { content: "▾"; color: var(--muted); font-size: 11px; width: 10px; }
+  .group-toggle[aria-expanded=false]::before { content: "▸"; }
+  .group-toggle:focus-visible, .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #tabs { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 16px;
+          border-bottom: 1px solid var(--line); }
+  .tab { all: unset; cursor: pointer; padding: 7px 13px; font-size: 13px; color: var(--muted);
+         border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .tab[aria-selected=true] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 560; }
+  body.compact .group-grid { gap: 10px; }
+  body.compact .group { margin-bottom: 14px; }
+  #customize .check { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  #customize .group-label { color: var(--muted); font-size: 12px; margin: 12px 0 6px; }
+  @media (max-width: 760px) { .pane { grid-column: 1 / -1; } }
+  /* The filters, folded: on a wide screen they are always open beside the panes, so the bar
+     that folds them is not drawn at all. */
+  #side-toggle { display: none; }
+  #side.empty { display: none; }
+  /* A phone is where a dashboard is read first thing — so the panes come first, one column,
+     and the filters fold into one line that says what they are set to. Nothing here changes
+     on a wide screen. */
+  @media (max-width: 760px) {
+    main { grid-template-columns: minmax(0, 1fr); }
+    #side { border-right: 0; border-bottom: 1px solid var(--line); min-height: 0; }
+    #side-toggle { display: flex; align-items: center; gap: 8px; width: 100%; padding: 11px 16px;
+                   font: inherit; font-size: 14px; text-align: left; cursor: pointer; border: 0;
+                   background: var(--panel); color: var(--ink); }
+    #side-toggle .what { color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis;
+                         white-space: nowrap; }
+    #side-toggle .chevron { color: var(--muted); transition: transform 0.15s; }
+    #side.open #side-toggle .chevron { transform: rotate(180deg); }
+    #side:not(.open) #side-body { display: none; }
+    #side-body { border-top: 1px solid var(--line); }
+    #views, #controls { padding-left: 16px; padding-right: 16px; }
+    header { padding: 14px 16px 10px; }
+    h1 { font-size: 19px; }
+    #stats { padding: 6px 16px; white-space: nowrap; overflow-x: auto; }
+    #panes { padding: 14px 12px 40px; gap: 12px; }
+    .pane { padding: 13px 14px; }
+    .metric-value { font-size: 26px; overflow-wrap: anywhere; }
+  }
+  /* Compact: a wall of panes an analyst wants to see at once. */
+  body.compact { font-size: 13.5px; }
+  body.compact header { padding: 12px 18px 9px; }
+  body.compact #stats { padding: 6px 18px; }
+  body.compact #controls { padding: 12px 14px; }
+  body.compact #views { padding: 12px 14px 2px; }
+  body.compact #controls label { margin-bottom: 11px; }
+  body.compact #panes { padding: 12px 16px 40px; gap: 10px; }
+  body.compact .pane { padding: 10px 12px; border-radius: 7px; }
+  body.compact .metric-value { font-size: 23px; }
+  body.compact th, body.compact td { padding: 3px 8px 3px 0; }
+
+  /* Customizing: the viewer's own look, kept in this browser and never sent to the server. */
+  header { display: flex; align-items: flex-start; gap: 12px; }
+  header .titles { flex: 1; min-width: 0; }
+  /* Share: a small menu under its button. */
+  .share-wrap { position: relative; }
+  #share-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; width: 270px;
+                background: var(--panel); border: 1px solid var(--line); border-radius: 9px;
+                box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12); padding: 6px; }
+  #share-menu button { display: block; width: 100%; text-align: left; font: inherit; font-size: 13.5px;
+                       padding: 8px 10px; border: 0; border-radius: 6px; background: none;
+                       color: var(--ink); cursor: pointer; }
+  #share-menu button:hover, #share-menu button:focus-visible { background: var(--bg); }
+  #share-menu .said { font-size: 12.5px; color: var(--muted); padding: 6px 10px 4px; margin: 0; }
+  #share-menu input { width: 100%; font: 12px ui-monospace, Menlo, monospace; padding: 6px 8px;
+                      border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+                      color: var(--ink); }
+  #print-head { display: none; }
+  /* On paper: the panes, under a line saying what they are and when — and nothing that only
+     works on a screen. Every section is laid out, as stacked and open; what the viewer hid
+     stays hidden, because that is what they chose to look at. */
+  @media print {
+    :root { color-scheme: light; --bg: #fff; --panel: #fff; --ink: #000; --muted: #444;
+            --line: #ccc; }
+    body { background: #fff; }
+    header, #stats, #side, #customize, #tabs { display: none !important; }
+    /* A section keeps its title on paper; only the arrow that opens it goes. */
+    .group-toggle::before { content: none !important; }
+    .group-head { break-after: avoid; }
+    #print-head { display: block; padding: 0 0 10px; margin-bottom: 12px; border-bottom: 1px solid #ccc; }
+    #print-head h1 { font-size: 18px; margin: 0; }
+    #print-head p { margin: 2px 0 0; font-size: 12px; color: #444; }
+    main { display: block; }
+    #panes { padding: 0; gap: 10px; }
+    .pane { break-inside: avoid; box-shadow: none; }
+    .pane.sized { height: auto !important; overflow: visible; }
+    .scroll { overflow: visible; }
+    .metric-change { color: #444 !important; }
+  }
+  .tool { font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 6px; cursor: pointer;
+          border: 1px solid var(--line); background: var(--panel); color: var(--ink); }
+  .tool:hover { border-color: var(--accent); }
+  .tool[aria-pressed=true] { border-color: var(--accent); color: var(--accent); }
+  #customize { position: fixed; top: 0; right: 0; bottom: 0; width: min(380px, 100vw);
+               background: var(--panel); border-left: 1px solid var(--line); z-index: 10;
+               overflow-y: auto; padding: 16px 18px 40px; font-size: 13px;
+               box-shadow: -8px 0 24px rgb(0 0 0 / .12); }
+  #customize h3 { margin: 18px 0 8px; font-size: 11.5px; letter-spacing: .06em;
+                  text-transform: uppercase; color: var(--muted); }
+  #customize .row { display: grid; grid-template-columns: 82px 1fr; gap: 8px;
+                    align-items: center; margin-bottom: 8px; }
+  #customize select, #customize input[type=number], #customize textarea {
+    font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px;
+    background: var(--bg); color: var(--ink); width: 100%; }
+  #customize input[type=color] { width: 38px; height: 26px; padding: 0; border: 1px solid var(--line);
+                                 border-radius: 5px; background: none; vertical-align: middle; }
+  #customize .pick { display: flex; gap: 6px; align-items: center; }
+  #customize .link { background: none; border: 0; color: var(--muted); cursor: pointer;
+                     font: inherit; font-size: 12px; padding: 0; text-decoration: underline; }
+  #customize .item { border: 1px solid var(--line); border-radius: 7px; padding: 8px 10px;
+                     margin-bottom: 8px; background: var(--bg); }
+  #customize .item.dragging { opacity: .5; }
+  #customize .item.drop-target { border-color: var(--accent); }
+  #customize .item-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+  #customize .item-head .name { flex: 1; font-weight: 560; overflow: hidden; text-overflow: ellipsis;
+                                white-space: nowrap; cursor: grab; }
+  #customize .item-head button { font: inherit; font-size: 12px; padding: 1px 7px; cursor: pointer;
+                                 border: 1px solid var(--line); border-radius: 4px;
+                                 background: var(--panel); color: var(--ink); }
+  #customize .item .grid3 { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px;
+                            align-items: center; }
+  #customize .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+  #customize textarea { min-height: 120px; font: 12px/1.4 ui-monospace, Menlo, monospace;
+                        margin-top: 8px; }
+  #customize .note { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+  #customize .note.bad { color: var(--warn); }
+  /* While the drawer is open on a wide screen, the page moves over rather than under it, so
+     the viewer sees each change on the dashboard they are arranging. */
+  @media (min-width: 1100px) { body.customizing { padding-right: min(380px, 100vw); } }
+  .editing .pane { outline: 1px dashed var(--line); outline-offset: 3px; cursor: grab; }
+  .editing .pane.drop-target { outline: 2px solid var(--accent); }
   .pane h2 { margin: 0 0 10px; font-size: 12px; font-weight: 600; letter-spacing: .05em;
              text-transform: uppercase; color: var(--muted); }
   .pane.flash { outline: 2px solid var(--accent); outline-offset: -2px; }
   .metric-value { font-size: 30px; font-weight: 640; letter-spacing: -0.02em; }
   .metric-label { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .metric-change { color: var(--muted); font-size: 12.5px; margin-top: 4px;
+                   font-variant-numeric: tabular-nums; }
+  .metric-change.good { color: var(--good); }
+  .metric-target { margin-top: 8px; font-size: 12.5px; color: var(--muted);
+                   font-variant-numeric: tabular-nums; }
+  .target-track { height: 5px; border-radius: 3px; background: var(--line); margin-top: 4px;
+                  overflow: hidden; }
+  .target-fill { height: 100%; background: var(--muted); border-radius: 3px; }
+  .metric-target.good .target-fill { background: var(--good); }
+  .metric-target.bad .target-fill { background: var(--bad); }
+  .metric-target.good .target-words { color: var(--good); }
+  .metric-target.bad .target-words { color: var(--bad); }
+  .metric-change.bad { color: var(--bad); }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-size: 13px; }
   th, td { text-align: left; padding: 5px 10px 5px 0; border-bottom: 1px solid var(--line);
@@ -72,8 +273,11 @@
   .truncated { color: var(--muted); font-size: 12px; padding-top: 7px; }
   .err { color: var(--warn); font-size: 13px; }
   .err code { font-family: ui-monospace, Menlo, monospace; }
-  .bar-row { display: grid; grid-template-columns: 90px 1fr 80px; gap: 9px;
-             align-items: center; margin-bottom: 5px; font-size: 13px; }
+  /* The label and the value give way before the bar does: a viewer can make a pane two columns
+     wide, and a bar chart with no bars is a list of numbers that still says "chart". */
+  .bar-row { display: grid; grid-template-columns: minmax(36px, 90px) minmax(40px, 1fr) minmax(0, max-content);
+             gap: 9px; align-items: center; margin-bottom: 5px; font-size: 13px; }
+  .bar-row > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bar-track { background: color-mix(in srgb, var(--accent) 16%, transparent);
                border-radius: 3px; height: 15px; }
   .bar-fill { background: var(--accent); height: 15px; border-radius: 3px; }
@@ -98,9 +302,20 @@
 </head>
 <body>
 <div id="offline">Disconnected. The page below is the last state the server sent.</div>
-<header><h1 id="title">dagpane</h1><div class="subtitle" id="subtitle"></div></header>
+<header>
+  <div class="titles"><h1 id="title">dagpane</h1><div class="subtitle" id="subtitle"></div></div>
+  <div class="share-wrap">
+    <button id="share-toggle" class="tool" type="button" aria-haspopup="true" aria-expanded="false"
+            aria-controls="share-menu" hidden>Share</button>
+    <div id="share-menu" hidden></div>
+  </div>
+  <button id="customize-toggle" class="tool" type="button" aria-pressed="false"
+          aria-controls="customize" hidden>Customize</button>
+</header>
+<div id="print-head" aria-hidden="true"></div>
+<aside id="customize" aria-label="Customize this dashboard" hidden></aside>
 <div id="stats">connecting…</div>
-<main><div id="controls"></div><div id="panes"></div></main>
+<main><div id="side"><button id="side-toggle" type="button" aria-expanded="false" aria-controls="side-body"></button><div id="side-body"><nav id="views" aria-label="Views" hidden></nav><div id="controls"></div></div></div><div id="panes"></div></main>
 
 <script>
 "use strict";
@@ -140,6 +355,7 @@ let inFlight = false;
 // dashboard is a URL you can send to somebody. It lives in the fragment, which the browser
 // never puts on the network, so it does not reach a proxy log the way a query string would.
 let saved = readSaved();
+let openedWith = null;    // { name, owner }, set below just before connecting: see there
 
 function readSaved() {
   const match = /(?:^|&|#)s=([^&]*)/.exec(location.hash);
@@ -604,10 +820,21 @@ window.dagpane = {
 // Declared scripts, loaded before the first paint so a pane is never drawn by a renderer that
 // has not arrived yet. A script that fails to load is reported in the pane that needed it
 // rather than silently leaving a blank card — `build` says which renderer it could not find.
+//
+// Run on every opening frame, reconnects included. A browser keeps one module per URL, so a
+// script this page has already imported is imported again under a fresh query: the server a
+// page reconnects to may be a new version — a deploy, or a save under `dagpane run --watch` —
+// and its renderers must be the ones that draw. The script's `dagpane.renderer(...)` call runs
+// again and replaces the old draw function under the same name.
+const imported = new Set();
+let opening = 0;
 async function loadRenderers(paths) {
+  opening += 1;
   for (const path of paths || []) {
+    const again = imported.has(path) ? (path.includes("?") ? "&" : "?") + "v=" + opening : "";
+    imported.add(path);
     try {
-      await import(new URL(path, document.baseURI).href);
+      await import(new URL(path, document.baseURI).href + again);
     } catch (e) {
       console.error("dagpane: renderer script " + path + " failed to load", e);
     }
@@ -619,6 +846,7 @@ function handle(msg) {
     document.getElementById("title").textContent = msg.title;
     document.getElementById("subtitle").textContent = msg.subtitle || "";
     document.title = msg.title;
+    openSeen(msg.title);
     // Anything the server would not take is dropped from the saved state before the
     // controls are built, so the URL heals itself and the controls cannot show a value the
     // panes were not computed from.
@@ -642,7 +870,12 @@ function handle(msg) {
     if ((msg.dropped && msg.dropped.length) || unsaved) writeSaved();
 
     buildControls(msg.widgets);
+    sentKey = filterKey();
+    authorViews = cleanPresets(msg.presets);
+    reconcileStart();
+    renderViews();
     buildPanes(msg.panes);
+    setAuthorLook(msg);
     standing = new Map((msg.freshness || []).map((f) => [f.source, f]));
     relabelAll();
     // The scripts first, then the paint. Drawing a custom pane before its renderer exists
@@ -699,8 +932,493 @@ function set(name, value) {
   pending[name] = value;
   saved[name] = value;
   writeSaved();
+  renderViews();
   flush();
 }
+
+// ── sharing what you see ───────────────────────────────────────────────────────────────
+//
+// The link already is the view: the filters ride in its fragment (see `saved`), so sending the
+// address sends what is on screen — as far as the data goes; how the page is laid out is the
+// viewer's own and stays in their browser. Sharing is that link, by the phone's own share sheet
+// where there is one and the clipboard where there is not, with the link shown selected when
+// the clipboard is refused (a page served without TLS on a LAN gets no clipboard at all).
+//
+// Printing is the page on paper, under a line that says which app, which filters and when.
+
+// What is applied, in words: the view the screen shows, and every control away from its
+// default, as its label and value.
+function filtersInWords() {
+  const parts = [];
+  const views = EMBED ? [] : authorViews.concat(readViews().views);
+  const showing = views.find(isCurrent);
+  if (showing) parts.push("View: " + showing.name);
+  for (const w of shownControls) {
+    const v = current(w);
+    if (!sameValue(v, w.default)) parts.push(w.label + ": " + valueOf(v));
+  }
+  return parts.length ? parts.join(" · ") : "Defaults";
+}
+
+function shareMenuOpen(open) {
+  document.getElementById("share-menu").hidden = !open;
+  document.getElementById("share-toggle").setAttribute("aria-expanded", String(open));
+  if (open) renderShareMenu(null);
+}
+
+function renderShareMenu(said) {
+  const menu = document.getElementById("share-menu");
+  menu.textContent = "";
+  const item = (label, act) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.onclick = act;
+    menu.appendChild(b);
+    return b;
+  };
+  const first = item("Copy link", copyLink);
+  if (typeof navigator.share === "function") item("Share…", nativeShare);
+  item("Print or save as PDF", () => { shareMenuOpen(false); window.print(); });
+  const note = document.createElement("p");
+  note.className = "said";
+  note.textContent = said || "The link opens these filters: " + filtersInWords();
+  menu.appendChild(note);
+  if (said === "manual") {
+    note.textContent = "Copy this link:";
+    const input = document.createElement("input");
+    input.readOnly = true;
+    input.value = location.href;
+    input.setAttribute("aria-label", "Link to this view");
+    menu.appendChild(input);
+    input.select();
+  } else {
+    first.focus();
+  }
+}
+
+function copyLink() {
+  const done = () => renderShareMenu("Link copied — it opens these filters: " + filtersInWords());
+  try {
+    navigator.clipboard.writeText(location.href).then(done, () => renderShareMenu("manual"));
+  } catch (_) {
+    renderShareMenu("manual");
+  }
+}
+
+function nativeShare() {
+  const title = document.title;
+  navigator.share({ title, text: title + " — " + filtersInWords(), url: location.href })
+    .then(() => shareMenuOpen(false), () => { /* cancelled: leave the menu as it was */ });
+}
+
+document.getElementById("share-toggle").addEventListener("click", () =>
+  shareMenuOpen(document.getElementById("share-menu").hidden));
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !document.getElementById("share-menu").hidden) {
+    shareMenuOpen(false);
+    document.getElementById("share-toggle").focus();
+  }
+});
+document.addEventListener("click", (e) => {
+  const wrap = document.querySelector(".share-wrap");
+  if (!document.getElementById("share-menu").hidden && !wrap.contains(e.target)) shareMenuOpen(false);
+});
+
+window.addEventListener("beforeprint", () => {
+  printing = true;
+  paintGroups();
+  const head = document.getElementById("print-head");
+  head.textContent = "";
+  const h = document.createElement("h1");
+  h.textContent = document.getElementById("title").textContent;
+  const sub = document.getElementById("subtitle").textContent;
+  head.appendChild(h);
+  for (const line of [sub, filtersInWords(), "Printed " +
+      new Date().toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })]) {
+    if (!line) continue;
+    const p = document.createElement("p");
+    p.textContent = line;
+    head.appendChild(p);
+  }
+});
+window.addEventListener("afterprint", () => {
+  printing = false;
+  paintGroups();
+});
+
+// ── views ─────────────────────────────────────────────────────────────────────────────
+//
+// A view is a whole state of the controls, under a name: the author's, from `[[view]]`, which
+// everybody sees, and the viewer's own, kept in this browser and never sent anywhere. Choosing
+// one sends exactly the `set` moving those controls by hand would have — every control it
+// changes, and every other control back to its default — so the server checks it the same way
+// and a view can show nothing a hand on the controls could not.
+//
+// A viewer may choose one view to open with. Kept per address rather than per app title,
+// because it is needed before the opening frame says the title: see `openedWith`.
+const MAX_VIEW_NAME = 60;
+const MAX_OWN_VIEWS = 24;
+// `dagpane_app::resume::MAX_ENCODED_BYTES`.
+const MAX_RESUME_BYTES = 4096;
+let viewsNote = null;       // a refusal to show under the views, or null
+let authorViews = [];
+let saving = null;          // the "save view" form: null, or { name, error }
+
+function viewsKey() { return "dagpane.views:" + location.pathname; }
+
+function isWireValue(v) {
+  return v && typeof v === "object" && !Array.isArray(v) && typeof v.kind === "string" &&
+    ((v.kind === "float" || v.kind === "int") ? typeof v.v === "number" && isFinite(v.v)
+      : v.kind === "text" ? typeof v.v === "string"
+      : v.kind === "bool" ? typeof v.v === "boolean" : false);
+}
+
+// A stored or sent view, as the page will use it: a name and a map of well-formed values, in a
+// prototype-free object so an input named `__proto__` is an input and not a prototype.
+function cleanView(v) {
+  if (!v || typeof v !== "object" || typeof v.name !== "string") return null;
+  const name = v.name.trim();
+  if (!name || name.length > MAX_VIEW_NAME) return null;
+  const set = Object.create(null);
+  if (v.set && typeof v.set === "object" && !Array.isArray(v.set)) {
+    for (const k of Object.keys(v.set)) if (isWireValue(v.set[k])) set[k] = { kind: v.set[k].kind, v: v.set[k].v };
+  }
+  return { name, set };
+}
+
+function cleanPresets(list) {
+  return Array.isArray(list) ? list.map(cleanView).filter(Boolean) : [];
+}
+
+function readViews() {
+  const out = { views: [], start: null };
+  if (EMBED) return out;
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(viewsKey()) || "null"); } catch (_) { return out; }
+  if (!raw || typeof raw !== "object") return out;
+  out.views = cleanPresets(raw.views).slice(0, MAX_OWN_VIEWS);
+  out.start = cleanStart(raw.start);
+  return out;
+}
+
+// The view a viewer opens with: its name, *whose* it is — the app's or theirs, because the two
+// can share a name (a viewer may save "North" before the author adds one) — a copy of what it
+// sets, and whether it is dormant: an app's view the server did not send, which is not opened
+// with until it is sent again. A start from before `owner` existed resolves the app's first.
+function cleanStart(raw) {
+  const v = cleanView(raw);
+  if (!v) return null;
+  v.owner = raw.owner === "you" || raw.owner === "app" ? raw.owner : null;
+  v.dormant = raw.dormant === true;
+  return v;
+}
+
+function sameName(a, b) { return a.toLowerCase() === b.toLowerCase(); }
+
+function isStart(start, view, owner) {
+  return !!start && sameName(start.name, view.name) && (start.owner === null || start.owner === owner);
+}
+
+// What a start is held to before it can be opened with: the server takes at most this many
+// bytes of remembered state, and refuses more whole — so a larger view could be chosen and
+// starred, and then open at the defaults every morning.
+function fitsResume(set) {
+  return new TextEncoder().encode(JSON.stringify(set)).length <= MAX_RESUME_BYTES;
+}
+
+function writeViews(data) {
+  if (EMBED) return;
+  try { localStorage.setItem(viewsKey(), JSON.stringify(data)); } catch (_) { /* off or full */ }
+}
+
+function sameValue(a, b) {
+  if (!a || !b) return false;
+  const num = (x) => x.kind === "float" || x.kind === "int";
+  if (num(a) && num(b)) return a.v === b.v;
+  return a.kind === b.kind && a.v === b.v;
+}
+
+// What a view sets each control to: what it names, and every other control's default.
+function target(view, w) {
+  return Object.prototype.hasOwnProperty.call(view.set, w.cell) ? view.set[w.cell] : w.default;
+}
+
+function isCurrent(view) {
+  return shownControls.length > 0 && shownControls.every((w) =>
+    Object.prototype.hasOwnProperty.call(locked, w.cell) || sameValue(current(w), target(view, w)));
+}
+
+function applyView(view) {
+  for (const w of shownControls) {
+    if (Object.prototype.hasOwnProperty.call(locked, w.cell)) continue;
+    const want = target(view, w);
+    if (sameValue(current(w), want)) continue;
+    if (pending === null) pending = {};
+    pending[w.cell] = want;
+    if (sameValue(want, w.default)) delete saved[w.cell];
+    else saved[w.cell] = want;
+  }
+  writeSaved();
+  buildControls(shownControls);
+  renderViews();
+  flush();
+}
+
+// The current state of the controls as a view's `set`: only what differs from a default.
+function currentSet() {
+  const set = Object.create(null);
+  for (const w of shownControls) {
+    if (Object.prototype.hasOwnProperty.call(locked, w.cell)) continue;
+    const v = current(w);
+    if (!sameValue(v, w.default)) set[w.cell] = v;
+  }
+  return set;
+}
+
+// The view a start names, from the owner it names: an app's view from the opening frame, the
+// viewer's from their own list.
+function startTarget(start, own) {
+  const find = (list) => list.find((v) => sameName(v.name, start.name)) || null;
+  if (start.owner === "app") return { owner: "app", view: find(authorViews) };
+  if (start.owner === "you") return { owner: "you", view: find(own) };
+  const app = find(authorViews);
+  return app ? { owner: "app", view: app } : { owner: "you", view: find(own) };
+}
+
+// The view a viewer opens with is kept as a copy, because it is applied before the opening
+// frame arrives. Once it has:
+//  * an app's view that has changed since is re-applied as it is now;
+//  * an app's view the frame does not carry goes dormant rather than away. A frame without it
+//    may be the view removed, or a server that does not have it — an older release during a
+//    rollout — and a page cannot tell which. Dormant, it is not opened with; sent again, it is.
+//    A page that opened on it this time goes back to the defaults, so a removed view is not
+//    what the page shows;
+//  * the viewer's own view, gone from their own list, was deleted — by them, in another tab.
+function reconcileStart() {
+  const data = readViews();
+  if (!data.start) return;
+  const { owner, view } = startTarget(data.start, data.views);
+  // Only while the screen still shows what the page opened on: a viewer who has since moved a
+  // control, or chosen another view, is not moved back by a reconnect.
+  const opened = openedWith !== null && sameName(openedWith.name, data.start.name) &&
+    isCurrent(data.start);
+  if (!view) {
+    if (owner === "you") writeViews({ views: data.views, start: null });
+    else if (!data.start.dormant) {
+      writeViews({ views: data.views, start: Object.assign({}, data.start, { owner, dormant: true }) });
+      if (opened) applyView({ name: "", set: Object.create(null) });
+    }
+    return;
+  }
+  const changed = JSON.stringify(view.set) !== JSON.stringify(data.start.set);
+  const woke = data.start.dormant;
+  if (changed || woke || data.start.owner !== owner) {
+    writeViews({ views: data.views, start: { name: view.name, owner, set: view.set, dormant: false } });
+  }
+  // Re-applied if the page opened on an older copy of it, or if it woke on a bare address that
+  // would have opened on it had it not been dormant.
+  const untouched = openedBare && isCurrent({ name: "", set: Object.create(null) });
+  if ((opened && changed) || (woke && untouched && fitsResume(view.set))) applyView(view);
+}
+
+function toggleStart(view, owner) {
+  const data = readViews();
+  viewsNote = null;
+  if (isStart(data.start, view, owner)) {
+    writeViews({ views: data.views, start: null });
+  } else if (!fitsResume(view.set)) {
+    viewsNote = "“" + view.name + "” sets too much to open with — the page can carry " +
+      MAX_RESUME_BYTES + " bytes of filters when it opens. Choose it from the list instead.";
+  } else {
+    writeViews({ views: data.views, start: { name: view.name, owner, set: view.set, dormant: false } });
+  }
+  renderViews();
+}
+
+function deleteView(view) {
+  const data = readViews();
+  const start = isStart(data.start, view, "you") && data.start.owner === "you" ? null : data.start;
+  writeViews({ views: data.views.filter((v) => !sameName(v.name, view.name)), start });
+  renderViews();
+}
+
+function saveView(name) {
+  const trimmed = name.trim();
+  const data = readViews();
+  const lower = trimmed.toLowerCase();
+  let error = null;
+  if (!trimmed) error = "Give the view a name.";
+  else if (trimmed.length > MAX_VIEW_NAME) error = "Keep the name under " + MAX_VIEW_NAME + " characters.";
+  else if (authorViews.some((v) => v.name.toLowerCase() === lower)) error = "The app already has a view called that.";
+  else if (data.views.length >= MAX_OWN_VIEWS && !data.views.some((v) => v.name.toLowerCase() === lower)) {
+    error = "That is " + MAX_OWN_VIEWS + " views already; delete one first.";
+  }
+  if (error) {
+    saving = { name, error };
+    renderViews();
+    return;
+  }
+  // Saving under a name you already used replaces that view: it is how you update one.
+  const views = data.views.filter((v) => v.name.toLowerCase() !== lower);
+  views.push({ name: trimmed, set: currentSet() });
+  const start = data.start && data.start.owner === "you" && sameName(data.start.name, trimmed)
+    ? { name: trimmed, owner: "you", set: currentSet(), dormant: false } : data.start;
+  writeViews({ views, start });
+  saving = null;
+  renderViews();
+}
+
+// The one line the filters fold into on a phone: the view the screen shows, if one does, or how
+// many controls are away from their defaults — so a reader knows what they are looking at
+// without opening it.
+function renderSideToggle() {
+  const side = document.getElementById("side");
+  const button = document.getElementById("side-toggle");
+  side.classList.toggle("empty", shownControls.length === 0);
+  if (!shownControls.length) return;
+  const views = EMBED ? [] : authorViews.concat(readViews().views);
+  const showing = views.find(isCurrent);
+  const moved = shownControls.filter((w) => !Object.prototype.hasOwnProperty.call(locked, w.cell) &&
+    !sameValue(current(w), w.default)).length;
+  const what = showing ? showing.name
+    : moved === 0 ? "defaults" : moved + (moved === 1 ? " filter set" : " filters set");
+  button.textContent = "";
+  const label = document.createElement("b");
+  label.textContent = EMBED ? "Filters" : "Filters & views";
+  const detail = document.createElement("span");
+  detail.className = "what";
+  detail.textContent = what;
+  const chevron = document.createElement("span");
+  chevron.className = "chevron";
+  chevron.setAttribute("aria-hidden", "true");
+  chevron.textContent = "▾";
+  button.append(label, detail, chevron);
+}
+
+function setSideOpen(open) {
+  document.getElementById("side").classList.toggle("open", open);
+  document.getElementById("side-toggle").setAttribute("aria-expanded", String(open));
+}
+
+document.getElementById("side-toggle").addEventListener("click", () => {
+  setSideOpen(!document.getElementById("side").classList.contains("open"));
+});
+
+const NARROW = window.matchMedia("(max-width: 760px)");
+
+function renderViews() {
+  renderSideToggle();
+  const nav = document.getElementById("views");
+  if (EMBED || shownControls.length === 0) { nav.hidden = true; return; }
+  nav.hidden = false;
+  nav.textContent = "";
+  const data = readViews();
+  const group = (title, list, own) => {
+    if (!list.length) return;
+    const h = document.createElement("h2");
+    h.textContent = title;
+    const ul = document.createElement("ul");
+    for (const view of list) {
+      const li = document.createElement("li");
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "view";
+      b.textContent = view.name;
+      b.title = view.name;
+      b.setAttribute("aria-pressed", String(isCurrent(view)));
+      b.onclick = () => {
+        applyView(view);
+        // On a phone the panes are below the filters: show them what they chose.
+        if (NARROW.matches) setSideOpen(false);
+      };
+      const star = document.createElement("button");
+      star.type = "button";
+      star.className = "mini";
+      // A start whose owner is unrecorded (saved before owners were) marks only the view it
+      // resolves to, so two views of one name are never both starred.
+      const resolved = data.start ? startTarget(data.start, data.views).owner : null;
+      // Starred only if it will open with it: not dormant, and small enough to be carried.
+      const starred = !!data.start && !data.start.dormant && isStart(data.start, view, own ? "you" : "app") &&
+        resolved === (own ? "you" : "app") && fitsResume(data.start.set);
+      star.textContent = starred ? "★" : "☆";
+      star.setAttribute("aria-pressed", String(starred));
+      star.setAttribute("aria-label", (starred ? "Stop opening with " : "Open with ") + view.name);
+      star.title = starred ? "Opens with this view — click to stop" : "Open with this view";
+      star.onclick = () => toggleStart(view, own ? "you" : "app");
+      li.append(b, star);
+      if (own) {
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "mini";
+        del.textContent = "×";
+        del.setAttribute("aria-label", "Delete view " + view.name);
+        del.title = "Delete this view";
+        del.onclick = () => deleteView(view);
+        li.appendChild(del);
+      }
+      ul.appendChild(li);
+    }
+    nav.append(h, ul);
+  };
+  group("Views", authorViews, false);
+  group(authorViews.length ? "Yours" : "Your views", data.views, true);
+  if (viewsNote) {
+    const note = document.createElement("p");
+    note.className = "note err";
+    note.textContent = viewsNote;
+    nav.appendChild(note);
+  }
+
+  if (saving) {
+    const form = document.createElement("form");
+    form.className = "save";
+    const input = document.createElement("input");
+    input.type = "text";
+    input.maxLength = MAX_VIEW_NAME;
+    input.placeholder = "Name this view";
+    input.setAttribute("aria-label", "Name for the saved view");
+    input.value = saving.name;
+    const ok = document.createElement("button");
+    ok.type = "submit";
+    ok.className = "tool";
+    ok.textContent = "Save";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "tool";
+    cancel.textContent = "Cancel";
+    cancel.onclick = () => { saving = null; renderViews(); };
+    form.onsubmit = (e) => { e.preventDefault(); saveView(input.value); };
+    input.onkeydown = (e) => { if (e.key === "Escape") { saving = null; renderViews(); } };
+    form.append(input, ok, cancel);
+    nav.appendChild(form);
+    if (saving.error) {
+      const note = document.createElement("p");
+      note.className = "note err";
+      note.textContent = saving.error;
+      nav.appendChild(note);
+    }
+    input.focus();
+  } else {
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "tool";
+    add.textContent = "Save current view…";
+    add.onclick = () => { saving = { name: "", error: null }; renderViews(); };
+    nav.appendChild(add);
+    if (!authorViews.length && !data.views.length) {
+      const note = document.createElement("p");
+      note.className = "note";
+      note.textContent = "Keep these filters under a name, and open with them next time.";
+      nav.appendChild(note);
+    }
+  }
+}
+
+// Another tab saving or deleting a view shows here as it happens.
+window.addEventListener("storage", (e) => {
+  if (e.key === viewsKey() && !EMBED && saving === null) renderViews();
+});
 
 function flush() {
   if (!painted || inFlight || pending === null || !transport || !transport.ready()) return;
@@ -708,6 +1426,10 @@ function flush() {
   pending = null;
   inFlight = true;
   seq += 1;
+  // What the server will compute with once it has this: every set sent so far, which is
+  // `saved` now. A control moved while this is in flight changes `saved` but not the answer
+  // on its way, so that answer is recorded under this key, not under the newer one.
+  sentKey = filterKey();
   transport.send({ type: "set", seq, values });
 }
 
@@ -779,6 +1501,7 @@ function showDropped(dropped) {
 }
 
 function buildControls(widgets) {
+  shownControls = widgets;
   const root = document.getElementById("controls");
   root.textContent = "";
   for (const w of widgets) {
@@ -843,6 +1566,699 @@ function buildControls(widgets) {
   }
 }
 
+// ── the look ──────────────────────────────────────────────────────────────────────────
+//
+// How the page looks, in two layers. The APP's defaults arrive once, in the opening frame:
+// `[app.theme]` and each pane's `layout`. The VIEWER's own changes sit on top, made in the
+// Customize drawer and kept in this browser's localStorage. They are never sent anywhere: one
+// analyst widening a table must not rearrange it for everybody else, and a server that never
+// hears about a layout cannot be made to recompute anything because of one. The stats bar keeps
+// telling the truth however the page is arranged — a hidden pane is still sent when it moves.
+//
+// Every value that reaches a stylesheet is checked here as well as on the server. A colour goes
+// into a CSS custom property, and a property that took any string would take `url(…)` — a page
+// that loads from wherever a forged frame or a pasted layout pointed it. So: hex or nothing.
+const HEX = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+const SCHEMES = ["auto", "light", "dark"];
+const DENSITIES = ["comfortable", "compact"];
+const MIN_COLUMNS = 1, MAX_COLUMNS = 12, MIN_HEIGHT = 80, MAX_HEIGHT = 2000;
+const MODES = ["stacked", "tabs"];
+const SECTION_ID = /^[a-z0-9_-]{1,64}$/;
+// The group that holds every pane no section lists. An empty id, which no declared section can
+// have, so it can never be confused with one.
+const OTHER = "";
+
+let author = { theme: {}, panes: new Map(), order: [], arrangement: null, membership: new Map() };
+let look = emptyLook();                                    // the viewer's own
+let lookKey = null;
+let editing = false;
+
+// The two maps keyed by an author's ids are prototype-free: `__proto__` is a valid pane or
+// section id, and on a plain `{}` assigning it sets the object's prototype instead of adding an
+// entry — so that pane's or section's choices would silently never be saved.
+function emptyLook() {
+  return { v: 1, theme: {}, panes: Object.create(null), order: [], sections: Object.create(null) };
+}
+function colour(c) { return typeof c === "string" && HEX.test(c) ? c.toLowerCase() : undefined; }
+function within(n, lo, hi) { return Number.isInteger(n) && n >= lo && n <= hi ? n : undefined; }
+function oneOf(v, list) { return list.includes(v) ? v : undefined; }
+function prune(o) {
+  for (const k of Object.keys(o)) if (o[k] === undefined) delete o[k];
+  return o;
+}
+
+// A theme or a layout as this page will use it: known keys, checked values, nothing else.
+function cleanTheme(t) {
+  t = t && typeof t === "object" ? t : {};
+  return prune({ scheme: oneOf(t.scheme, SCHEMES), density: oneOf(t.density, DENSITIES),
+                 accent: colour(t.accent) });
+}
+function cleanLayout(l) {
+  l = l && typeof l === "object" ? l : {};
+  return prune({
+    columns: within(l.columns, MIN_COLUMNS, MAX_COLUMNS),
+    height: within(l.height, MIN_HEIGHT, MAX_HEIGHT),
+    accent: colour(l.accent),
+    hidden: l.hidden === true ? true : undefined,
+  });
+}
+// A viewer's choice for one section: collapsed or open (either can override the app's), and
+// hidden. Keyed by section id; the "Other" group's key is the empty string.
+function cleanSection(c) {
+  c = c && typeof c === "object" ? c : {};
+  return prune({ collapsed: typeof c.collapsed === "boolean" ? c.collapsed : undefined,
+                 hidden: c.hidden === true ? true : undefined });
+}
+const sectionKey = (id) => id === OTHER || SECTION_ID.test(id);
+// A viewer's override for one pane: a layout, plus the cell the pane showed when it was made.
+// The cell is what stops an override outliving its pane — an author who reuses an id for a
+// different cell has made a different pane, and a viewer who hid the old one has not hidden it.
+function cleanOverride(l) {
+  const c = cleanLayout(l);
+  if (Object.keys(c).length && l && typeof l.cell === "string") c.cell = l.cell;
+  return c;
+}
+// A whole saved look from storage — normalised rather than refused, because a layout saved by
+// an older page, or by a hand, should lose what it cannot say and keep the rest.
+function cleanLook(raw) {
+  const out = emptyLook();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  out.theme = cleanTheme(raw.theme);
+  if (raw.panes && typeof raw.panes === "object" && !Array.isArray(raw.panes)) {
+    for (const [id, l] of Object.entries(raw.panes)) {
+      const c = cleanOverride(l);
+      if (Object.keys(c).length) out.panes[id] = c;
+    }
+  }
+  if (Array.isArray(raw.order)) out.order = raw.order.filter((id) => typeof id === "string");
+  if (raw.sections && typeof raw.sections === "object" && !Array.isArray(raw.sections)) {
+    for (const [id, c] of Object.entries(raw.sections)) {
+      const k = cleanSection(c);
+      if (sectionKey(id) && Object.keys(k).length) out.sections[id] = k;
+    }
+  }
+  const mode = oneOf(raw.mode, MODES);
+  if (mode) out.mode = mode;
+  if (typeof raw.tab === "string" && sectionKey(raw.tab)) out.tab = raw.tab;
+  return out;
+}
+// A layout somebody PASTED is held to more than one read from storage: anything this page would
+// have to drop is a reason to refuse the whole paste, and keep what is on screen. Normalising
+// here would turn `null`, or a single bad colour, into "reset everything" — and say nothing.
+function strictLook(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "a layout is a JSON object";
+  const extra = (o, keys) => Object.keys(o).filter((k) => !keys.includes(k));
+  const bad = extra(raw, ["v", "theme", "panes", "order", "sections", "mode", "tab"]);
+  if (bad.length) return "unknown key " + JSON.stringify(bad[0]);
+  const theme = raw.theme === undefined ? {} : raw.theme;
+  if (!theme || typeof theme !== "object" || Array.isArray(theme)) return "`theme` is an object";
+  if (Object.keys(cleanTheme(theme)).length !== Object.keys(theme).length)
+    return "the theme has a value this page does not accept: " + JSON.stringify(theme);
+  const ps = raw.panes === undefined ? {} : raw.panes;
+  if (!ps || typeof ps !== "object" || Array.isArray(ps)) return "`panes` is an object";
+  for (const [id, l] of Object.entries(ps)) {
+    if (!l || typeof l !== "object" || Array.isArray(l)) return "pane " + JSON.stringify(id) + " is not an object";
+    if (Object.keys(cleanOverride(l)).length !== Object.keys(l).length)
+      return "pane " + JSON.stringify(id) + " has a value this page does not accept";
+  }
+  if (raw.order !== undefined &&
+      (!Array.isArray(raw.order) || !raw.order.every((id) => typeof id === "string")))
+    return "`order` is a list of pane ids";
+  const ss = raw.sections === undefined ? {} : raw.sections;
+  if (!ss || typeof ss !== "object" || Array.isArray(ss)) return "`sections` is an object";
+  for (const [id, c] of Object.entries(ss)) {
+    if (!sectionKey(id)) return JSON.stringify(id) + " is not a section id";
+    if (!c || typeof c !== "object" || Array.isArray(c) ||
+        Object.keys(cleanSection(c)).length !== Object.keys(c).length)
+      return "section " + JSON.stringify(id) + " has a value this page does not accept";
+  }
+  if (raw.mode !== undefined && !MODES.includes(raw.mode)) return "`mode` is \"stacked\" or \"tabs\"";
+  if (raw.tab !== undefined && !(typeof raw.tab === "string" && sectionKey(raw.tab)))
+    return "`tab` is a section id";
+  return null;
+}
+function isEmptyLook(l) {
+  return !Object.keys(l.theme).length && !Object.keys(l.panes).length && !l.order.length &&
+         !Object.keys(l.sections).length && l.mode === undefined && l.tab === undefined;
+}
+
+function readLook() {
+  try { return cleanLook(JSON.parse(localStorage.getItem(lookKey) || "null")); }
+  catch (_) { return emptyLook(); }
+}
+function writeLook() {
+  // An embed's look is the app's; a tab chosen in one lasts for that frame and is not saved
+  // into the embedding site's origin under this app's name.
+  if (EMBED) return;
+  try {
+    if (isEmptyLook(look)) localStorage.removeItem(lookKey);
+    else localStorage.setItem(lookKey, JSON.stringify(look));
+  } catch (_) { /* storage off or full: the look lasts for this tab, and nothing breaks */ }
+}
+
+// Called on every opening frame, including after a reconnect, so it rebuilds from scratch.
+function setAuthorLook(msg) {
+  const ids = msg.panes.map((p) => p.id);
+  // The panes this tab drew before this frame, for the rename check below.
+  const before = new Set(author.order);
+  const arrangement = cleanArrangement(msg.arrangement, new Set(ids));
+  // Which group each pane is in; a pane no section lists is in OTHER.
+  const membership = new Map(ids.map((id) => [id, OTHER]));
+  if (arrangement) for (const g of arrangement.sections) for (const id of g.panes) membership.set(id, g.id);
+  author = {
+    theme: cleanTheme(msg.theme),
+    panes: new Map(msg.panes.map((p) => [p.id, cleanLayout(p.layout)])),
+    // With sections, the app's order is section by section, then whatever no section lists.
+    order: arrangement
+      ? arrangement.sections.flatMap((g) => g.panes)
+          .concat(ids.filter((id) => membership.get(id) === OTHER))
+      : ids,
+    arrangement,
+    membership,
+  };
+  buildGroups();
+  // One saved look per app per address: two apps on one host do not share a layout, and the
+  // same app served at two paths is two places somebody arranged.
+  const key = "dagpane.look:" + location.pathname + ":" + msg.title;
+  // A reconnect to the same app keeps what this tab holds: it is at least as new as storage,
+  // because every change is written as it is made and another tab's writes arrive through the
+  // `storage` listener below. Re-reading here instead would lose a tab's edits whenever storage
+  // is off or full, and could bring back an older save. A different app starts from its own.
+  if (key !== lookKey) {
+    // The title is part of the key, so renaming an app would orphan every viewer's layout —
+    // and under `dagpane run --watch` a rename is one of the first saves anybody makes. A tab
+    // that already holds a layout for an app with mostly the same panes is looking at that app
+    // renamed, not at another app on the same address: it keeps its layout and saves it under
+    // the new name, unless something is already saved there. "Mostly" is at least half of the
+    // two apps' panes together: generated ids like `total` or `rows` are shared by unrelated
+    // apps, and one of those in common must not hand one app's layout to another.
+    const shared = ids.filter((id) => before.has(id)).length;
+    const together = new Set(ids.concat(Array.from(before))).size;
+    const renamed = lookKey !== null && !EMBED && shared > 0 && shared * 2 >= together;
+    const carried = look;
+    lookKey = key;          // first: `readLook` reads the key it is given here
+    look = readLook();
+    if (renamed && isEmptyLook(look) && !isEmptyLook(carried)) {
+      look = carried;
+      writeLook();
+    }
+  }
+  // An embed is arranged by the page embedding it, so its viewers get the app's look only.
+  document.getElementById("customize-toggle").hidden = !!EMBED;
+  document.getElementById("share-toggle").hidden = !!EMBED;
+  if (EMBED) look = emptyLook();
+  applyLook();
+  if (!document.getElementById("customize").hidden) renderCustomize();
+}
+
+function themeNow() { return Object.assign({}, author.theme, look.theme); }
+
+// The arrangement as this page will use it: known modes, well-formed ids, and only panes that
+// exist, each in one section. The server has checked all of this; a forged frame has not.
+function cleanArrangement(a, known) {
+  if (!a || typeof a !== "object" || !Array.isArray(a.sections)) return null;
+  const seenIds = new Set(), seenPanes = new Set(), sections = [];
+  for (const g of a.sections) {
+    if (!g || typeof g !== "object" || typeof g.id !== "string" || !SECTION_ID.test(g.id) ||
+        seenIds.has(g.id) || typeof g.title !== "string" || !Array.isArray(g.panes)) continue;
+    const panes = g.panes.filter((id) => typeof id === "string" && known.has(id) && !seenPanes.has(id));
+    if (!panes.length) continue;
+    panes.forEach((id) => seenPanes.add(id));
+    seenIds.add(g.id);
+    sections.push({ id: g.id, title: g.title, panes, collapsed: g.collapsed === true });
+  }
+  return sections.length ? { mode: oneOf(a.mode, MODES) || "stacked", sections } : null;
+}
+// Every group the page draws, in order: the sections, then "Other" if anything is left over.
+function groupsNow() {
+  const a = author.arrangement;
+  if (!a) return [];
+  const rest = author.order.filter((id) => author.membership.get(id) === OTHER);
+  return a.sections.concat(rest.length ? [{ id: OTHER, title: "Other", panes: rest, collapsed: false }] : []);
+}
+function modeNow() {
+  return look.mode || (author.arrangement ? author.arrangement.mode : "stacked");
+}
+function sectionNow(id) {
+  const g = groupsNow().find((x) => x.id === id);
+  return Object.assign({ collapsed: g ? g.collapsed : false, hidden: false }, look.sections[id] || {});
+}
+
+// The tab row and one group element per section. Rebuilt with each opening frame; `applyLook`
+// moves the panes into them.
+let groupEls = new Map();
+function buildGroups() {
+  const host = document.getElementById("panes");
+  groupEls = new Map();
+  host.classList.toggle("arranged", !!author.arrangement);
+  if (!author.arrangement) return;
+  const tabs = el("div", { id: "tabs", role: "tablist", "aria-label": "Sections" });
+  tabs.addEventListener("keydown", (ev) => {
+    if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
+    const shown = [...tabs.querySelectorAll(".tab:not([hidden])")];
+    const at = shown.indexOf(document.activeElement);
+    if (at < 0) return;
+    const next = shown[(at + (ev.key === "ArrowRight" ? 1 : shown.length - 1)) % shown.length];
+    setTab(next.dataset.section);
+    next.focus();
+  });
+  host.prepend(tabs);
+  for (const g of groupsNow()) {
+    // Two id namespaces, so no declared section can share an element id with "Other": a
+    // declared id is `[a-z0-9_-]` and never contains a colon, and "Other" has no colon.
+    const key = g.id === OTHER ? "group-unlisted" : "group:" + g.id;
+    const grid = el("div", { className: "group-grid", id: key });
+    const toggle = el("button", { className: "group-toggle", type: "button", textContent: g.title,
+                                  "aria-controls": grid.id,
+                                  onclick: () => setSection(g.id, "collapsed", !sectionNow(g.id).collapsed) });
+    const head = el("h2", { className: "group-head" }, toggle);
+    const wrap = el("section", { className: "group", "aria-label": g.title }, head, grid);
+    const tab = el("button", { className: "tab", type: "button", role: "tab", textContent: g.title,
+                               id: "tab-" + key, "aria-controls": grid.id, onclick: () => setTab(g.id) });
+    tab.dataset.section = g.id;
+    tabs.appendChild(tab);
+    host.appendChild(wrap);
+    groupEls.set(g.id, { wrap, head, grid, toggle, tab });
+  }
+}
+
+let printing = false;      // true between `beforeprint` and `afterprint`: see paintGroups
+
+// Show and hide groups for the current mode. A group whose every pane is hidden is hidden with
+// them, so a page never shows a heading over nothing; the drawer still lists its panes.
+function paintGroups() {
+  const tabs = document.getElementById("tabs");
+  if (!tabs) return;
+  const mode = printing ? "stacked" : modeNow();
+  const visible = groupsNow().filter((g) =>
+    !sectionNow(g.id).hidden && g.panes.some((id) => !layoutOf(id).hidden));
+  const shownIds = new Set(visible.map((g) => g.id));
+  const active = shownIds.has(look.tab) ? look.tab : (visible[0] || {}).id;
+  tabs.hidden = mode !== "tabs" || !visible.length;
+  for (const g of groupsNow()) {
+    const e = groupEls.get(g.id);
+    if (!e) continue;
+    const shown = shownIds.has(g.id);
+    e.tab.hidden = !shown;
+    e.tab.setAttribute("aria-selected", String(g.id === active));
+    e.tab.tabIndex = g.id === active ? 0 : -1;
+    if (mode === "tabs") {
+      e.wrap.hidden = !shown || g.id !== active;
+      e.head.hidden = true;
+      e.grid.hidden = false;
+      // A tab names the panel it shows, and the panel says which tab names it.
+      e.grid.setAttribute("role", "tabpanel");
+      e.grid.setAttribute("aria-labelledby", e.tab.id);
+    } else {
+      e.grid.removeAttribute("role");
+      e.grid.removeAttribute("aria-labelledby");
+      const collapsed = !printing && sectionNow(g.id).collapsed;
+      e.wrap.hidden = !shown;
+      e.head.hidden = false;
+      e.grid.hidden = collapsed;
+      e.toggle.setAttribute("aria-expanded", String(!collapsed));
+    }
+  }
+}
+// The viewer's own override for a pane, without its bookkeeping — or nothing, when it was made
+// for a different cell and so belongs to a pane that is gone (see cleanOverride).
+function overrideOf(id) {
+  const mine = Object.assign({}, look.panes[id] || {});
+  const p = panes.get(id);
+  if (mine.cell !== undefined && p && p.spec.cell !== mine.cell) return {};
+  delete mine.cell;
+  return mine;
+}
+function layoutOf(id) {
+  return Object.assign({}, author.panes.get(id) || {}, overrideOf(id));
+}
+// The order panes are drawn in: the viewer's, then any pane they have not placed — a pane the
+// app added since — in the app's order. A saved id the app no longer has is ignored.
+function orderNow() {
+  const known = new Set(author.order);
+  const placed = look.order.filter((id) => known.has(id));
+  const seen = new Set(placed);
+  return placed.concat(author.order.filter((id) => !seen.has(id)));
+}
+
+function applyLook() {
+  const t = themeNow();
+  const root = document.documentElement;
+  if (t.scheme && t.scheme !== "auto") root.dataset.scheme = t.scheme;
+  else delete root.dataset.scheme;
+  document.body.classList.toggle("compact", t.density === "compact");
+  if (t.accent) root.style.setProperty("--accent", t.accent);
+  else root.style.removeProperty("--accent");
+
+  const host = document.getElementById("panes");
+  host.classList.toggle("editing", editing);
+  for (const id of orderNow()) {
+    const pane = panes.get(id);
+    if (!pane) continue;
+    const l = layoutOf(id);
+    const card = pane.card;
+    if (l.columns) card.style.setProperty("--span", String(l.columns));
+    else card.style.removeProperty("--span");
+    card.style.height = l.height ? l.height + "px" : "";
+    card.classList.toggle("sized", !!l.height);
+    if (l.accent) card.style.setProperty("--accent", l.accent);
+    else card.style.removeProperty("--accent");
+    card.classList.toggle("accented", !!l.accent);
+    card.hidden = !!l.hidden;
+    card.draggable = editing;
+    // Appending an attached node moves it: this IS the reorder — into its section's grid when
+    // the app has sections, into the one page grid when it has none.
+    const group = author.arrangement && groupEls.get(author.membership.get(id));
+    (group ? group.grid : host).appendChild(card);
+  }
+  paintGroups();
+}
+
+// Change one thing the viewer controls, then save and redraw. `null` clears it back to the app's.
+function setTheme(key, value) {
+  if (value === null) delete look.theme[key];
+  else look.theme[key] = value;
+  look.theme = cleanTheme(look.theme);
+  writeLook();
+  applyLook();
+}
+function setLayout(id, key, value) {
+  const l = overrideOf(id);
+  if (value === null) delete l[key];
+  else l[key] = value;
+  delete l.cell;
+  const c = cleanLayout(l);
+  const p = panes.get(id);
+  if (Object.keys(c).length) look.panes[id] = p ? Object.assign(c, { cell: p.spec.cell }) : c;
+  else delete look.panes[id];
+  writeLook();
+  applyLook();
+}
+function setSection(id, key, value) {
+  const c = Object.assign({}, look.sections[id] || {});
+  if (value === null) delete c[key];
+  else c[key] = value;
+  const k = cleanSection(c);
+  // Saved only where it differs from the app's, so "reset" and "never touched" are one state.
+  const g = groupsNow().find((x) => x.id === id);
+  if (k.collapsed === (g ? g.collapsed : false)) delete k.collapsed;
+  if (Object.keys(k).length) look.sections[id] = k;
+  else delete look.sections[id];
+  writeLook();
+  applyLook();
+  if (editing) renderCustomize();
+}
+function setMode(mode) {
+  if (mode === (author.arrangement ? author.arrangement.mode : "stacked")) delete look.mode;
+  else look.mode = mode;
+  writeLook();
+  applyLook();
+  if (editing) renderCustomize();
+}
+function setTab(id) {
+  look.tab = id;
+  writeLook();
+  applyLook();
+}
+// Move a pane to just after another, which is what "move down" means: before the pane that
+// follows `after` in the page's order, or to the very end.
+function moveAfter(id, after) {
+  const o = orderNow().filter((x) => x !== id);
+  const k = o.indexOf(after);
+  move(id, k < 0 || k + 1 >= o.length ? null : o[k + 1]);
+}
+function move(id, before) {
+  const order = orderNow().filter((x) => x !== id);
+  const at = before === null ? order.length : order.indexOf(before);
+  order.splice(at < 0 ? order.length : at, 0, id);
+  // Saved only when it differs from the app's, so "reset" and "never touched" are one state.
+  look.order = order.join("\n") === author.order.join("\n") ? [] : order;
+  writeLook();
+  applyLook();
+  renderCustomize();
+}
+
+// ── the drawer ──
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k in e) e[k] = v;
+    else e.setAttribute(k, v);
+  }
+  e.append(...kids.filter((k) => k !== null && k !== undefined));
+  return e;
+}
+function picker(value, onPick) {
+  return el("select", { onchange: (ev) => onPick(ev.target.value) },
+    ...value.options.map(([v, label]) => el("option", { value: v, textContent: label,
+                                                         selected: v === value.now })));
+}
+// A colour input cannot be empty, so "use the app's" is a separate link beside it.
+function colourPicker(now, fallback, onPick, onClear) {
+  return el("span", { className: "pick" },
+    el("input", { type: "color", value: now || fallback, title: now ? now : "the app's colour",
+                  oninput: (ev) => onPick(ev.target.value) }),
+    now ? el("button", { className: "link", type: "button", textContent: "use the app's",
+                         onclick: onClear }) : null);
+}
+function paneName(id) {
+  const p = panes.get(id);
+  return (p && p.spec.title) || id;
+}
+
+function renderCustomize() {
+  const box = document.getElementById("customize");
+  box.textContent = "";
+  const t = themeNow();
+  const page = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+  box.append(
+    el("div", { className: "item-head" },
+      el("strong", { className: "name", textContent: "Customize" }),
+      el("button", { type: "button", textContent: "Done", onclick: () => toggleCustomize(false) })),
+    el("p", { className: "note", textContent:
+      "Changes are kept in this browser only. Drag panes on the page, or use the list, to reorder them." }),
+    el("h3", { textContent: "Theme" }),
+    el("div", { className: "row" }, el("span", { textContent: "Scheme" }),
+      picker({ now: t.scheme || "auto", options: [["auto", "System"], ["light", "Light"], ["dark", "Dark"]] },
+             (v) => setTheme("scheme", v))),
+    el("div", { className: "row" }, el("span", { textContent: "Density" }),
+      picker({ now: t.density || "comfortable",
+               options: [["comfortable", "Comfortable"], ["compact", "Compact"]] },
+             (v) => setTheme("density", v))),
+    el("div", { className: "row" }, el("span", { textContent: "Accent" }),
+      colourPicker(look.theme.accent, colour(page) || "#2f6f4f",
+                   (v) => setTheme("accent", v), () => { setTheme("accent", null); renderCustomize(); })),
+  );
+
+  const groups = groupsNow();
+  if (groups.length) {
+    box.append(
+      el("h3", { textContent: "Sections" }),
+      el("div", { className: "row" }, el("span", { textContent: "Show as" }),
+        picker({ now: modeNow(), options: [["stacked", "Stacked"], ["tabs", "Tabs"]] }, setMode)));
+    for (const g of groups) {
+      const now = sectionNow(g.id);
+      const item = el("div", { className: "item" },
+        el("div", { className: "item-head" },
+          el("input", { type: "checkbox", checked: !now.hidden, title: "show this section",
+                        onchange: (ev) => setSection(g.id, "hidden", ev.target.checked ? null : true) }),
+          el("span", { className: "name", textContent: g.title, title: g.id || "panes no section lists" }),
+          modeNow() === "stacked"
+            ? el("label", { className: "check" },
+                el("input", { type: "checkbox", checked: now.collapsed,
+                              onchange: (ev) => setSection(g.id, "collapsed", ev.target.checked) }),
+                document.createTextNode(" collapsed"))
+            : null));
+      item.dataset.section = g.id;
+      box.appendChild(item);
+    }
+  }
+  box.appendChild(el("h3", { textContent: "Panes" }));
+
+  const widths = [["", "auto"]].concat(
+    Array.from({ length: MAX_COLUMNS }, (_, i) => [String(i + 1), (i + 1) + " / 12"]));
+  const all = orderNow();
+  // One list per section, in the page's order; a pane moves within its own section only,
+  // because which section it is in is the app's to say.
+  const lists = groups.length
+    ? groups.map((g) => ({ title: g.title, ids: all.filter((id) => author.membership.get(id) === g.id) }))
+    : [{ title: null, ids: all }];
+  for (const list of lists) {
+  if (list.title !== null) box.appendChild(el("div", { className: "group-label", textContent: list.title }));
+  const order = list.ids;
+  order.forEach((id, i) => {
+    const l = layoutOf(id);
+    const mine = overrideOf(id);
+    const item = el("div", { className: "item", draggable: true });
+    item.dataset.id = id;
+    item.append(
+      el("div", { className: "item-head" },
+        el("input", { type: "checkbox", checked: !l.hidden, title: "show this pane",
+                      onchange: (ev) => setLayout(id, "hidden", ev.target.checked ? null : true) }),
+        el("span", { className: "name", textContent: paneName(id), title: id }),
+        el("button", { type: "button", textContent: "↑", title: "move up", disabled: i === 0,
+                       onclick: () => move(id, order[i - 1]) }),
+        el("button", { type: "button", textContent: "↓", title: "move down",
+                       disabled: i === order.length - 1,
+                       onclick: () => moveAfter(id, order[i + 1]) })),
+      el("div", { className: "grid3" },
+        picker({ now: l.columns ? String(l.columns) : "", options: widths },
+               (v) => setLayout(id, "columns", v ? Number(v) : null)),
+        el("input", { type: "number", min: MIN_HEIGHT, max: MAX_HEIGHT, step: 10,
+                      placeholder: "height: auto", value: l.height || "",
+                      title: MIN_HEIGHT + "–" + MAX_HEIGHT + " px; empty for auto",
+                      onchange: (ev) => {
+                        const n = within(Number(ev.target.value), MIN_HEIGHT, MAX_HEIGHT);
+                        if (ev.target.value === "" || n !== undefined) setLayout(id, "height", n ?? null);
+                        else ev.target.value = l.height || "";
+                      } }),
+        colourPicker(mine.accent, l.accent || colour(page) || "#2f6f4f",
+                     (v) => setLayout(id, "accent", v),
+                     () => { setLayout(id, "accent", null); renderCustomize(); })));
+    dragSource(item, id);
+    box.appendChild(item);
+  });
+  }
+
+  const out = el("textarea", { hidden: true, spellcheck: false, "aria-label": "layout text" });
+  const note = el("p", { className: "note status", role: "status" });
+  const say = (text, bad) => { note.textContent = text; note.classList.toggle("bad", !!bad); };
+  const show = (text, what) => {
+    out.hidden = false;
+    out.value = text;
+    out.select();
+    const done = () => say(what + " copied. It is also in the box above.");
+    try { navigator.clipboard.writeText(text).then(done, () => say(what + " is in the box above.")); }
+    catch (_) { say(what + " is in the box above."); }
+  };
+  box.append(
+    el("h3", { textContent: "Share & reset" }),
+    el("div", { className: "actions" },
+      el("button", { className: "tool", type: "button", textContent: "Copy layout",
+                     title: "this look as JSON, to load in another browser",
+                     onclick: () => show(JSON.stringify(look, null, 2), "Layout") }),
+      el("button", { className: "tool", type: "button", textContent: "Load layout…",
+                     onclick: () => {
+                       if (out.hidden || out.dataset.mode !== "load") {
+                         out.hidden = false; out.value = ""; out.dataset.mode = "load"; out.focus();
+                         say("Paste a copied layout into the box, then press Load layout again.");
+                         return;
+                       }
+                       let raw;
+                       try { raw = JSON.parse(out.value); }
+                       catch (_) { return say("That is not JSON. Nothing was changed.", true); }
+                       const why = strictLook(raw);
+                       if (why) return say("Not loaded, and nothing was changed: " + why + ".", true);
+                       look = cleanLook(raw);
+                       writeLook(); applyLook(); renderCustomize();
+                     } }),
+      el("button", { className: "tool", type: "button", textContent: "Copy as manifest",
+                     title: "the theme and layouts as TOML, to make them the app's defaults",
+                     onclick: () => show(asManifest(), "Manifest snippet") }),
+      el("button", { className: "tool", type: "button", textContent: "Reset to app's",
+                     onclick: () => { look = emptyLook(); writeLook(); applyLook(); renderCustomize(); } })),
+    out, note);
+}
+
+// What a developer pastes into the app's manifest to make this look everybody's default.
+// Order and visibility have no manifest form — order is the order the `[[pane]]`s are written
+// in — so they are written as comments rather than left out silently.
+function asManifest() {
+  const t = themeNow();
+  const lines = [];
+  const kv = (o) => Object.entries(o)
+    .map(([k, v]) => k + " = " + (typeof v === "string" ? JSON.stringify(v) : v)).join(", ");
+  const theme = prune({ scheme: t.scheme && t.scheme !== "auto" ? t.scheme : undefined,
+                        density: t.density && t.density !== "comfortable" ? t.density : undefined,
+                        accent: t.accent });
+  if (Object.keys(theme).length) {
+    lines.push("[app.theme]");
+    for (const [k, v] of Object.entries(theme)) lines.push(k + " = " + JSON.stringify(v));
+    lines.push("");
+  }
+  const groups = groupsNow();
+  if (groups.length) {
+    if (modeNow() === "tabs") lines.push("[app.layout]", 'sections = "tabs"', "");
+    for (const g of groups) {
+      if (g.id === OTHER) continue;
+      const ids = orderNow().filter((id) => author.membership.get(id) === g.id);
+      const now = sectionNow(g.id);
+      if (now.hidden) lines.push("# hidden by this viewer, and still in the app:");
+      lines.push("[[section]]", "id = " + JSON.stringify(g.id), "title = " + JSON.stringify(g.title),
+                 "panes = [" + ids.map((id) => JSON.stringify(id)).join(", ") + "]");
+      if (now.collapsed) lines.push("collapsed = true");
+      lines.push("");
+    }
+  }
+  const order = orderNow();
+  lines.push("# Pane order: " + order.join(", "));
+  lines.push("# (a manifest draws panes in the order its [[pane]] blocks are written)");
+  const hidden = order.filter((id) => layoutOf(id).hidden);
+  if (hidden.length) lines.push("# Hidden here, and still in the app: " + hidden.join(", "));
+  for (const id of order) {
+    const l = layoutOf(id);
+    const shown = prune({ columns: l.columns, height: l.height, accent: l.accent });
+    if (!Object.keys(shown).length) continue;
+    lines.push("", "# in the [[pane]] whose id is " + JSON.stringify(id) + ":");
+    lines.push("layout = { " + kv(shown) + " }");
+  }
+  return lines.join("\n") + "\n";
+}
+
+// Drag to reorder, on the page's panes and on the drawer's list alike. The id travels in the
+// drag data, so a drop only ever moves a pane this page already has.
+const DRAG_TYPE = "application/x-dagpane-pane";
+function dragSource(node, id) {
+  node.addEventListener("dragstart", (ev) => {
+    if (node.classList.contains("pane") && !editing) return ev.preventDefault();
+    ev.dataTransfer.setData(DRAG_TYPE, id);
+    ev.dataTransfer.effectAllowed = "move";
+    node.classList.add("dragging");
+  });
+  node.addEventListener("dragend", () => node.classList.remove("dragging"));
+  node.addEventListener("dragover", (ev) => {
+    if (!ev.dataTransfer.types.includes(DRAG_TYPE)) return;
+    ev.preventDefault();
+    node.classList.add("drop-target");
+  });
+  node.addEventListener("dragleave", () => node.classList.remove("drop-target"));
+  node.addEventListener("drop", (ev) => {
+    node.classList.remove("drop-target");
+    const moved = ev.dataTransfer.getData(DRAG_TYPE);
+    if (!moved || moved === id || !panes.has(moved)) return;
+    // A pane's section is the app's to choose: a drop onto another section's pane is refused.
+    if (author.membership.get(moved) !== author.membership.get(id)) return;
+    ev.preventDefault();
+    move(moved, id);
+  });
+}
+
+function toggleCustomize(open) {
+  editing = open;
+  const box = document.getElementById("customize");
+  const button = document.getElementById("customize-toggle");
+  box.hidden = !open;
+  document.body.classList.toggle("customizing", open);
+  button.setAttribute("aria-pressed", String(open));
+  if (open) renderCustomize();
+  applyLook();
+}
+document.getElementById("customize-toggle").addEventListener("click", () =>
+  toggleCustomize(document.getElementById("customize").hidden));
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape" && editing) toggleCustomize(false);
+});
+// Another tab of this app saved or reset its look. Adopt it, so this tab's next change starts
+// from the newest save instead of writing its own older copy back over it. `key === null` is
+// storage being cleared outright.
+window.addEventListener("storage", (ev) => {
+  if (!lookKey || EMBED || (ev.key !== null && ev.key !== lookKey)) return;
+  look = readLook();
+  applyLook();
+  if (editing) renderCustomize();
+});
+
 function buildPanes(specs) {
   const root = document.getElementById("panes");
   root.textContent = "";
@@ -857,6 +2273,8 @@ function buildPanes(specs) {
       spec.pane === "line" ||
       (spec.pane === "custom" && (!spec.options || spec.options.wide !== false));
     card.className = "pane" + (wide ? " wide" : "");
+    card.dataset.id = spec.id;
+    dragSource(card, spec.id);
     if (spec.title) {
       const h = document.createElement("h2");
       h.textContent = spec.title;
@@ -972,7 +2390,13 @@ function paint(update, flash) {
   const pane = panes.get(update.id);
   if (!pane) return;
   pane.body.textContent = "";
-  pane.body.appendChild(build(update.view, pane.spec));
+  const drawn = build(update.view, pane.spec);
+  pane.body.appendChild(drawn);
+  if (update.view.view === "metric" && typeof update.view.number === "number") {
+    const before = rememberMetric(pane.spec, update.view);
+    // Under the label, above any target line.
+    if (before) drawn.insertBefore(changeLine(pane.spec, update.view, before), drawn.querySelector(".metric-target"));
+  }
   if (flash) {
     pane.card.classList.remove("flash");
     void pane.card.offsetWidth;
@@ -992,6 +2416,7 @@ function build(view, spec) {
       l.className = "metric-label";
       l.textContent = view.label;
       box.append(v, l);
+      if (view.target && typeof view.target.text === "string") box.appendChild(buildTarget(view.target));
       return box;
     }
     case "text": {
@@ -1053,11 +2478,47 @@ function buildCustom(view, spec) {
   return box;
 }
 
+// A metric against its target: "88% of $150,000 target" and a bar to it, green or red when the
+// app said which way is good news, and neutral when it did not. Everything here arrives
+// formatted: the page shows the server's text and draws the server's fill.
+function buildTarget(t) {
+  const row = document.createElement("div");
+  row.className = "metric-target";
+  if (t.met === true) row.classList.add("good");
+  if (t.met === false) row.classList.add("bad");
+  const words = document.createElement("div");
+  words.className = "target-words";
+  // The verdict in words, not only in the bar's colour: a target of zero has no bar.
+  const verdict = t.met === true ? " — met" : t.met === false && typeof t.fill !== "number" ? " — missed" : "";
+  words.textContent = (typeof t.percent === "string" ? t.percent + " of " : "Target ") + t.text +
+    (typeof t.percent === "string" ? " target" : "") + verdict;
+  row.appendChild(words);
+  if (typeof t.fill === "number" && isFinite(t.fill)) {
+    const track = document.createElement("div");
+    track.className = "target-track";
+    const fill = document.createElement("div");
+    fill.className = "target-fill";
+    fill.style.width = (Math.max(0, Math.min(1, t.fill)) * 100).toFixed(0) + "%";
+    track.appendChild(fill);
+    row.appendChild(track);
+    track.setAttribute("role", "img");
+    track.setAttribute("aria-label", words.textContent);
+  }
+  return row;
+}
+
 function buildTable(view) {
   const wrap = document.createElement("div");
   wrap.className = "scroll";
   const table = document.createElement("table");
   const numeric = view.head.map((h) => h.type === "int" || h.type === "float");
+  // A decimal column with any fraction in it writes every value to two places, so `816`
+  // and `771.40` line up as `816.00` and `771.40` rather than reading as different kinds of
+  // number.
+  const fixed = view.head.map((h, i) => h.type === "float" && view.rows.some((r) => {
+    const c = r[i];
+    return c && c.kind === "float" && typeof c.v === "number" && !Number.isInteger(c.v);
+  }));
 
   const thead = document.createElement("thead");
   const hr = document.createElement("tr");
@@ -1075,7 +2536,7 @@ function buildTable(view) {
     const tr = document.createElement("tr");
     row.forEach((cell, i) => {
       const td = document.createElement("td");
-      td.textContent = valueOf(cell);
+      td.textContent = numeric[i] ? shown(cell, view.head[i].name, fixed[i]) : valueOf(cell);
       if (numeric[i]) td.className = "num";
       tr.appendChild(td);
     });
@@ -1088,7 +2549,7 @@ function buildTable(view) {
     const note = document.createElement("div");
     note.className = "truncated";
     note.textContent =
-      "showing " + view.rows.length + " of " + view.total_rows + " rows";
+      "showing " + view.rows.length + " of " + grouped(String(view.total_rows)) + " rows";
     wrap.appendChild(note);
   }
   return wrap;
@@ -1110,7 +2571,7 @@ function buildBars(view) {
     track.appendChild(fill);
     const v = document.createElement("div");
     v.className = "bar-value";
-    v.textContent = format(view.values[i]);
+    v.textContent = idLike(view.value_label) ? format(view.values[i]) : grouped(format(view.values[i]));
     row.append(l, track, v);
     box.appendChild(row);
   });
@@ -1158,6 +2619,211 @@ function valueOf(v) {
 function format(n) {
   if (typeof n !== "number" || !isFinite(n)) return String(n);
   return Number.isInteger(n) ? String(n) : n.toFixed(2);
+}
+
+// A number as a table or a bar shows it: grouped by the rule the server uses for a metric
+// (`view::group_digits`) — a comma every three places once there are five before the point,
+// so 2026 is still a year — except in a column named like an id, where 10234 is a name and
+// not a quantity. `valueOf` stays ungrouped: it fills inputs, which must parse.
+function shown(v, column, fixed) {
+  const text = fixed && v && v.kind === "float" && typeof v.v === "number" && isFinite(v.v)
+    ? v.v.toFixed(2) : valueOf(v);
+  return idLike(column) ? text : grouped(text);
+}
+
+// `id` and `*_id` in any case; `Id` and `ID` as a suffix only as written, so `orderId` and
+// `customerID` are ids and `paid` and `valid` are not. The rule `dagpane new` uses.
+function idLike(name) {
+  return typeof name === "string" && (/(^id$|_id$)/i.test(name) || /(Id|ID)$/.test(name));
+}
+
+function grouped(text) {
+  const m = /^(-?)(\d+)(\.\d+)?$/.exec(text);
+  if (!m || m[2].length < 5) return text;
+  return m[1] + m[2].replace(/\B(?=(\d{3})+$)/g, ",") + (m[3] || "");
+}
+
+// ── what this viewer saw before ───────────────────────────────────────────────────────
+//
+// The question a dashboard opened every morning is asked to answer first is "what moved?".
+// So a metric says how far it has come since this viewer last looked on an earlier day:
+// "▲ 4.1% since yesterday 17:42". What they saw is kept here, in their browser, per app,
+// pane and filter — never sent anywhere, and never compared across filters, because the
+// north region today against every region yesterday is not a change, it is a different
+// question.
+//
+// Per key, two readings: the last one today, and the last one from the day before that. A
+// reading from an earlier day becomes the baseline when the first one of a new day is taken,
+// so reloading at 09:01 and again at 09:05 still compares with yesterday, not with 09:01.
+const SEEN_LIMIT = 400;
+let seenKey = null;
+let seen = Object.create(null);
+let seenWrite = null;
+let seenFresh = false;
+
+function openSeen(title) {
+  const key = "dagpane.seen:" + location.pathname + ":" + title;
+  if (key === seenKey) return;
+  seenKey = key;
+  seen = readSeen();
+}
+
+function readSeen() {
+  const out = Object.create(null);
+  if (EMBED) return out;
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(seenKey) || "null"); } catch (_) { return out; }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  const reading = (r) => r && typeof r === "object" && typeof r.v === "number" && isFinite(r.v) &&
+    typeof r.at === "number" && typeof r.s === "string" ? { v: r.v, s: r.s, at: r.at } : null;
+  for (const k of Object.keys(raw)) {
+    const t = reading(raw[k] && raw[k].t);
+    if (!t) continue;
+    const b = reading(raw[k].b);
+    out[k] = b ? { t, b } : { t };
+  }
+  return out;
+}
+
+function dayOf(ms) {
+  const d = new Date(ms);
+  return d.getFullYear() + "-" + d.getMonth() + "-" + d.getDate();
+}
+
+// The filters this pane was computed under: every control's *effective* value, in a fixed
+// order. Not the URL's state, which holds only what the viewer has touched — choosing "all"
+// again after "north" puts `region: "all"` there, and that is the same filter as the
+// untouched default, so it must be the same key.
+let shownControls = [];
+// The filters the server last computed with: set by the opening frame and by each `set` as
+// it is sent. A patch answers the last one, and a refresh recomputes under it.
+let sentKey = "[]";
+function filterKey() {
+  return JSON.stringify(
+    shownControls.map((w) => [w.cell, current(w)]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
+}
+
+// Record what this metric shows now, and return what it showed on the viewer's last earlier
+// day under the same filters — or null, the first time, or in an embed (which keeps nothing).
+function rememberMetric(spec, view) {
+  if (EMBED || seenKey === null) return null;
+  const key = spec.id + "\u0000" + spec.cell + "\u0000" + sentKey;
+  const now = Date.now();
+  const today = dayOf(now);
+  // What other tabs have written, merged in *before* the baseline is chosen. The `storage`
+  // listener below is not enough on its own: a browser queues that event as a task, so a frame
+  // can be painted here before it runs, and a change line drawn from a stale baseline stays on
+  // the screen after the history is corrected. Read once per frame — every metric a frame
+  // repaints is remembered in the same task, and the flag clears when it ends.
+  if (!seenFresh) {
+    seenFresh = true;
+    mergeSeen(readSeen());
+    queueMicrotask(() => { seenFresh = false; });
+  }
+  const had = seen[key];
+  const reading = { v: view.number, s: view.value, at: now };
+  let before = null;
+  if (!had) seen[key] = { t: reading };
+  else if (dayOf(had.t.at) === today) {
+    before = had.b || null;
+    seen[key] = had.b ? { t: reading, b: had.b } : { t: reading };
+  } else {
+    before = had.t;
+    seen[key] = { t: reading, b: had.t };
+  }
+  if (seenWrite === null) seenWrite = setTimeout(writeSeen, 400);
+  return before;
+}
+
+function writeSeen() {
+  seenWrite = null;
+  if (EMBED || seenKey === null) return;
+  // Another tab of this app may have written since this one read.
+  mergeSeen(readSeen());
+  const keys = Object.keys(seen);
+  if (keys.length > SEEN_LIMIT) {
+    keys.sort((a, b) => seen[a].t.at - seen[b].t.at);
+    for (const k of keys.slice(0, keys.length - SEEN_LIMIT)) delete seen[k];
+  }
+  try { localStorage.setItem(seenKey, JSON.stringify(seen)); } catch (_) { /* off or full */ }
+}
+
+// Two entries for one key, from two tabs: the newest reading of all, and as its baseline the
+// newest one from an earlier day than that. Keeping "the entry with the newer reading" instead
+// would let a tab open since yesterday, holding an older yesterday, replace another tab's
+// later one as the baseline.
+function mergeEntry(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  const all = [a.t, a.b, b.t, b.b].filter(Boolean);
+  const t = all.reduce((x, y) => (y.at > x.at ? y : x));
+  const day = dayOf(t.at);
+  const earlier = all.filter((r) => dayOf(r.at) !== day);
+  const base = earlier.length ? earlier.reduce((x, y) => (y.at > x.at ? y : x)) : null;
+  return base ? { t, b: base } : { t };
+}
+
+function mergeSeen(theirs) {
+  for (const k of Object.keys(theirs)) seen[k] = mergeEntry(seen[k], theirs[k]);
+}
+
+// What another tab of this app records reaches this one as it is written.
+window.addEventListener("storage", (e) => {
+  if (seenKey !== null && e.key === seenKey && !EMBED) mergeSeen(readSeen());
+});
+
+// A tab closed within the write's delay still keeps what it showed.
+window.addEventListener("pagehide", () => {
+  if (seenWrite !== null) { clearTimeout(seenWrite); writeSeen(); }
+});
+
+function changeLine(spec, view, before) {
+  const line = document.createElement("div");
+  line.className = "metric-change";
+  const delta = view.number - before.v;
+  const when = sinceWhen(before.at);
+  line.title = "was " + before.s + " on " +
+    new Date(before.at).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  if (delta === 0) {
+    line.textContent = "no change since " + when;
+    return line;
+  }
+  const up = delta > 0;
+  const pct = before.v !== 0 ? Math.abs(delta / before.v) * 100 : null;
+  const amount = pct === null ? "from " + before.s
+    : pct < 0.1 ? "<0.1%"
+    : grouped(pct < 10 ? pct.toFixed(1) : pct.toFixed(0)) + "%";
+  line.textContent = (up ? "▲ " : "▼ ") + amount + " since " + when;
+  line.setAttribute("aria-label", (up ? "up " : "down ") + amount + " since " + when);
+  if (spec.better === "up" || spec.better === "down") {
+    line.classList.add(up === (spec.better === "up") ? "good" : "bad");
+  }
+  return line;
+}
+
+function sinceWhen(at) {
+  const then = new Date(at);
+  const time = then.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  const days = Math.ceil((midnight - then) / 86400000);
+  if (days <= 1) return "yesterday " + time;
+  if (days < 7) return then.toLocaleDateString(undefined, { weekday: "short" }) + " " + time;
+  return then.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+// A bare address opens on the view this viewer chose to open with, if they chose one — put in
+// the state *before* the socket opens, so the server's first pass is that view and the page is
+// not drawn once at the defaults and again a moment later. A link that carries state wins: it
+// is somebody showing them something. Here, at the end, because it uses the views code above.
+const openedBare = Object.keys(saved).length === 0 && !EMBED;
+if (openedBare) {
+  const start = readViews().start;
+  if (start && !start.dormant && fitsResume(start.set)) {
+    saved = Object.assign({}, start.set);
+    openedWith = { name: start.name, owner: start.owner };
+    writeSaved();
+  }
 }
 
 // An engine in this tab needs no front door: there is no server to be refused by, and the

@@ -21,8 +21,10 @@
 
 pub mod declared;
 pub mod embed;
+pub mod look;
 pub mod manifest;
 pub mod order;
+pub mod preset;
 pub mod refresh;
 pub mod resume;
 pub mod sql;
@@ -46,13 +48,17 @@ pub use dagpane_connect::{
     Source, SourceError, Version,
 };
 
+pub use look::{
+    Arrangement, Color, Columns, Density, Height, PageLayout, PaneLayout, Scheme, Section,
+    SectionMode, Theme,
+};
 pub use manifest::{
     compile, compile_with, load, source_builder, Manifest, ManifestError, Renderer, Sources,
 };
 pub use refresh::{Reading, Refresh, RefreshOutcome, SourceRefresh};
 pub use resume::{Dropped, ResumeError};
 pub use session::AppSession;
-pub use view::{render, CustomData, Pane, PaneKind, View};
+pub use view::{render, Better, CustomData, NumberFormat, Pane, PaneKind, TargetView, View};
 pub use widget::{Widget, WidgetKind};
 pub use wire::{
     BoundaryValue, ClientHalf, ClientMessage, ColumnSpec, FailureReason, PaneUpdate, PassStats,
@@ -101,6 +107,16 @@ pub struct App {
     /// a real cut by asking [`Cut::is_split`] — see `dagpane_core::placement` for the
     /// protocol obligation it takes on when the answer is yes.
     pub cut: Cut,
+    /// The theme the page opens with, from `[app.theme]` — `None` for an app that wrote none,
+    /// or wrote one that changes nothing. Presentation only: see [`look`] for why nothing
+    /// here can change what a session computes or sends.
+    pub theme: Option<Theme>,
+    /// The page's sections, from `[[section]]` and `[app.layout]` — `None` for an app that
+    /// declares none. Presentation only, like [`App::theme`].
+    pub arrangement: Option<Arrangement>,
+    /// The views the page offers, from `[[view]]`, each checked against the controls it sets —
+    /// see [`preset`]. Empty for an app that declares none.
+    pub presets: Vec<preset::Preset>,
     /// The two halves, built once when the app compiled — `None` unless [`App::cut`] splits.
     ///
     /// Built here rather than per session, and that is the whole reason this field exists on
@@ -219,6 +235,12 @@ impl App {
         };
         let graph = Arc::new(graph);
         Ok(Some(App {
+            // The look is the manifest's, not the data's: new rows keep it.
+            theme: self.theme.clone(),
+            // The sections are the manifest's too: new rows keep them.
+            arrangement: self.arrangement.clone(),
+            // The views are the manifest's too.
+            presets: self.presets.clone(),
             title: self.title.clone(),
             subtitle: self.subtitle.clone(),
             split: self

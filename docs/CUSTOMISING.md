@@ -5,9 +5,12 @@ here was read out of the manifest compiler, the CLI and the embedded client in t
 repository, and every command shown was run against the binary built from it.
 
 **The short version.** A dashboard is one TOML file. A viewer moves the controls its author
-declared and can send the result to somebody as a link; an author changes the file and
-restarts. Layout, colours and number formatting beyond a metric's own options are not
-configurable in this version.
+declared and can send the result to somebody as a link; an author starts from a CSV with
+`dagpane new`, edits the file under `dagpane run --watch`, and sees each save in the open page.
+The author sets the page's theme and each pane's width, height and accent
+(§5c); a viewer can then rearrange, resize, hide and recolour the page for themselves, in
+their own browser, without changing anything for anybody else. Fonts, branding and number
+formatting beyond a metric's own options are not configurable in this version.
 
 ---
 
@@ -26,25 +29,127 @@ to somebody. Two consequences worth knowing:
   request line and do not land in a proxy log.
 
 Reloading the page restores whatever is in the URL, and a bare URL restores the manifest's
-defaults.
+defaults — or the viewer's chosen view, below.
+
+**Their views are one click away.** Above the controls, the page lists the app's views (§5e)
+and the viewer's own: each is a whole state of the controls under a name, and clicking it sets
+every control at once — what it names, and every other control back to its default. The one
+that matches what is on screen is highlighted. **Save current view…** keeps the current
+filters under a name in this browser (saving under a name already used replaces that view),
+**×** deletes one of theirs, and **☆** makes a view the one this page **opens with**: a bare
+address then opens straight on it, in the server's first pass rather than after it. A link
+that carries filters still opens on exactly those — somebody is showing them something. If
+an author's view they open with changes, the page opens on it as it is now; while the server
+does not offer it — removed, or an older release mid-rollout — the page opens at the defaults,
+and opens with it again if it comes back. The star remembers whose view it is, so a view of
+their own keeps its star if the author later adds one of the same name. A view that sets more
+than the 4 KB of filters a page can open with can still be chosen, but not starred. Like their
+layout, their views never leave their browser.
+
+**Their layout is in their browser.** The **Customize** button opens a drawer where a viewer
+can:
+
+* switch the scheme (system, light or dark), the density (comfortable or compact) and the
+  accent colour;
+* set any pane's width (1 to 12 columns, or the page's own choice), height, and accent;
+* hide a pane, and reorder panes — by dragging them on the page or with the list's arrows;
+* where the app has sections (§5d): switch between tabs and stacked, collapse a section, or hide
+  a whole one. Panes reorder within their own section; which section a pane is in is the
+  author's;
+* **Copy layout** as JSON and **Load layout** in another browser, to hand an arrangement to a
+  colleague. A pasted layout is all or nothing: anything the page would have to drop — an
+  unknown key, a colour that is not hex, a width of 13 — refuses the whole paste with the
+  reason, and the arrangement on screen is kept;
+* **Copy as manifest**: the same choices as TOML for the app's author to paste in, which is how
+  one analyst's arrangement becomes everybody's default (§5c);
+* **Reset to app's**, back to exactly what the manifest says.
+
+**Sharing what they see.** **Share** in the header copies the page's link — which carries
+their filters, so it opens what they are looking at — or, on a phone, opens the phone's own
+share sheet; it says which filters the link opens. Where the browser refuses the clipboard (a
+page served without TLS on a LAN), the link is shown selected to copy by hand. **Print or save
+as PDF** lays the page out for paper: every section, stacked and open, under a line naming the
+app, the filters and when it was printed, without the controls, buttons or stats line. Panes and
+sections they hid stay hidden. Their layout is not in the link: how a page is arranged stays
+theirs.
+
+**On a phone, the panes come first.** Below 760px wide the page is one column: the panes, full
+width, under a single **Filters & views** line that says what is applied — the view the screen
+shows, or how many filters are set — and opens the views and controls when tapped. Choosing a
+view folds them away again to show the result. Nothing about a wide screen changes.
+
+**What moved since they last looked.** Each headline number says how it changed since that
+viewer last saw it on an earlier day — `▲ 4.1% since yesterday 17:42` — under the same filters
+(§5). It is theirs alone, like their layout: kept in their browser and never sent.
+
+What they choose sits on top of the author's defaults, is kept in that browser's
+`localStorage` for that app at that address, and is **never sent to the server**. Two things
+follow, and both are deliberate. One viewer widening a table does not rearrange it for anybody
+else. And no layout can change what an interaction computes or sends: a hidden pane is still
+on the wire when its cell moves, so the stats bar's "panes sent" stays the truth about the
+engine rather than about the screen. A page embedded in another site (`?embed=`) shows no
+Customize button — the embedding page owns that layout.
+
+Two tabs of the same app share one saved layout and keep each other current, so a change made
+in one is never written back over by an older copy in the other. A viewer's change to a pane is
+remembered with the cell that pane showed: if an author later reuses the pane's `id` for a
+different cell, the old change does not follow it onto the new pane.
 
 What a viewer still **cannot** do:
 
-* rearrange, resize or hide panes;
 * add a chart, or change a chart's type;
-* choose a colour scheme — the page follows the operating system's light or dark setting and
-  offers no toggle;
-* save a named view. The link is the only thing they can keep.
+* save more than one arrangement per app — the browser keeps one, and *Copy layout* is how to
+  keep another;
+* carry their arrangement to another browser except by copying it: it is not tied to their
+  sign-in.
 
 ---
 
 ## The author
 
-The author edits the manifest and restarts. `dagpane run` reads sources at start-up — and again
-every `refresh_secs`, for a source that names one — and shares them across every session,
-which is what makes a hundred viewers a hundred vectors of values over one allocation per
-source — the *source*, measured; the frames a cell computes are per viewer and are not free.
-There is no hot reload of the manifest.
+`dagpane run` reads sources at start-up — and again every `refresh_secs`, for a source that
+names one — and shares them across every session, which is what makes a hundred viewers a
+hundred vectors of values over one allocation per source — the *source*, measured; the frames
+a cell computes are per viewer and are not free.
+
+**Start from the data.** `dagpane new <dir> --from data.csv` writes `<dir>/app.toml`, chosen
+from the CSV's columns:
+
+* a dropdown for the first text column with 2 to 20 values, and a "minimum" slider for the
+  first decimal column (a whole-number one only if there is none; a column named like an id,
+  or with every value different, is never a measure);
+* headline numbers — the row count and the measure's total;
+* a breakdown by the dropdown's column, and a trend when a column holds ISO dates;
+* 25 rows of the data — the largest first, when there is a measure to sort by;
+* in three sections, with each pane's width set, and the source re-read every 5 minutes.
+
+It is compiled against the CSV before it is written, so what it leaves behind always works, and
+it never overwrites an existing manifest. The CSV is **referenced, not copied** — relative to
+the manifest where they share a parent directory, absolute where they share nothing but the
+root — and by the path you gave, so a `current.csv` symlink a pipeline repoints each morning
+stays `current.csv`, and the dashboard shows that morning's file. If the dropdown's column has
+a value `all`, "everything" is spelled another way so both stay selectable, and a column whose
+name would repeat one of the starter's own (`data`, `total`, `min_amount`…) gets a suffix.
+Everything it writes is ordinary TOML, commented, meant to be edited.
+
+**Edit with the page open.** `dagpane run app.toml --watch` reloads on save: the manifest, the
+renderer scripts it names, and the local files its sources read. A save that compiles reaches
+every open page within about a second — it is the reconnect a page already makes when a
+server restarts, so the page keeps its filters and its viewer's layout, including through a
+rename of the app. A save that does **not** compile is printed with its line and the last
+version that compiled keeps serving; the next save tries again. So does a save that compiles
+but cannot read a source the open pages are showing — a database that blinks mid-save does not
+empty a pane. A changed **renderer script** reaches open pages too: a page imports its
+renderers again when it reconnects. Without `--watch`, a change to the manifest needs a restart.
+
+```console
+$ dagpane new dash --from examples/sales.csv
+dagpane: wrote dash/app.toml — 5 panes in 3 sections, 9 cells, from examples/sales.csv (600 rows, 6 columns)
+  control: Region (region, 4 values)
+  control: Minimum amount (amount, 0.0 to 850.0)
+next:
+  dagpane run dash/app.toml --watch    # edit it; open pages show each save
+```
 
 ```console
 $ cd examples
@@ -487,7 +592,7 @@ Panes appear **in the order they are written**. Every pane names a `cell` and ma
 
 | pane | options |
 |---|---|
-| `metric` | `label`, `decimals`, `prefix`, `suffix` |
+| `metric` | `label`, `decimals`, `prefix`, `suffix`, `format`, `better`, `change`, `target` — see below |
 | `table` | `max_rows` (50 by default — a wire cap; a truncated table says so) |
 | `bar` | `label_column`, `value_column` |
 | `line` | `x_column`, `y_column` — the `sort` step decides the line's direction. `x_column` is numeric, or text holding ISO-8601 dates (`2026-11-09`, `2026-11`, `2026-11-09T12:00:00Z`), spaced by time so a missing month is a gap |
@@ -504,6 +609,46 @@ cell = "per_week"
 title = "Revenue by week"
 line = { x_column = "week", y_column = "revenue" }
 ```
+
+**How a metric writes its number, and what it says moved.** `format` is `"grouped"` (the
+default: `15,418,974` — digits grouped once there are five before the point, so a year stays
+`2026`), `"plain"` (`15418974`) or `"compact"` (`15.4M`, three significant digits). A negative
+number's sign goes before the prefix: `-$1,250`.
+
+Under the number, each viewer sees how it moved since **they** last looked on an earlier day —
+`▲ 4.1% since yesterday 17:42`, with the old value on hover. Nothing about it reaches the
+server: what a viewer saw is kept in their browser, per app, pane and filter, and a filter they
+have not looked at before has nothing to compare with yet. An embed draws no change line, and
+is sent each metric exactly as it is shown — never the raw number behind a `compact` one. It is drawn in a neutral colour,
+because the page cannot tell revenue from cost; `better = "up"` or `"down"` says which way is
+good news and colours it. `change = false` turns it off for a number where "since yesterday"
+means nothing — a control's own value, or a fixed target.
+
+**A target says how far there is to go.** `target = 150000` puts "88% of $150,000 target" and a
+bar to it under the number, the target written the way the metric is. With `better`, reaching
+it is green and falling short is red — for `better = "down"` the target is a budget, met by
+staying at or under it, so `target = 0` with `better = "down"` is "no errors"; without `better`
+the bar is neutral, since 112% of a cost budget is not good news. What the page is sent is what
+it draws — the target's text, a whole percent and a bar's fill — so an embed is told no more
+than it shows.
+
+```toml
+[[pane]]
+cell = "revenue_qtd"
+metric = { label = "Revenue this quarter", prefix = "$", format = "compact", target = 4500000, better = "up" }
+
+[[pane]]
+cell = "p99_ms"
+metric = { label = "p99 latency", suffix = " ms", decimals = 0, better = "down" }
+
+[[pane]]
+cell = "arr"
+metric = { label = "ARR", prefix = "$", format = "compact", better = "up" }
+```
+
+Tables and bar charts group digits by the same rule, except in a column named like an id
+(`id`, `order_id`, `customerId`), where `10234` is a name rather than a quantity. A decimal
+column with any fraction in it writes every value to two places, so its values line up.
 
 ### 5b. A drawing the runtime does not have
 
@@ -553,9 +698,131 @@ Four things to know, because they are the difference between an extension point 
 
 Scripts are read when the app is compiled, so `dagpane check` fails on one that is missing
 rather than a page loading with a blank card — and a restart picks up an edit, the same way a
-manifest edit needs one. A renderer path must be relative, must not climb out of the app's
+manifest edit needs one (`--watch` restarts for you). A page imports its renderers again each
+time it connects, so after a restart or a deploy an open page draws with the new code; keep a
+script to its `dagpane.renderer(...)` call and functions, because anything else it does at the
+top level runs again on every reconnect. A renderer path must be relative, must not climb out of the app's
 directory, and must not be a URL: a renderer is served with the app, never fetched from
 somewhere else.
+
+### 5c. How the page looks
+
+Two optional pieces of the manifest set the page a viewer opens. Neither changes what any
+cell computes or what goes on the wire — that is tested, not promised: the same interaction on
+the plain and the styled example visits, runs and sends exactly the same things.
+
+```toml
+[app.theme]
+scheme  = "dark"        # "auto" (the default: follow the viewer's system), "light", "dark"
+density = "compact"     # "comfortable" (the default) or "compact"
+accent  = "#b4532a"     # bars, lines, emphasis and the repaint flash
+
+[[pane]]
+cell   = "revenue"
+metric = { label = "Revenue", prefix = "$", decimals = 2 }
+layout = { columns = 6, accent = "#2f6f4f" }
+
+[[pane]]
+cell   = "region_totals"
+title  = "Revenue by region"
+bar    = { label_column = "region", value_column = "revenue" }
+layout = { columns = 8, height = 320 }
+```
+
+| key | values | without it |
+|---|---|---|
+| `[app.theme] scheme` | `auto`, `light`, `dark` | `auto` |
+| `[app.theme] density` | `comfortable`, `compact` | `comfortable` |
+| `[app.theme] accent` | `#rgb` or `#rrggbb` | the page's own green, chosen to read in both schemes |
+| `layout.columns` | 1 to 12, of a twelve-column grid | 12 for a table, line or custom pane (a renderer may opt out with `options.wide = false`); 4 for the rest |
+| `layout.height` | 80 to 2000, in pixels; taller content scrolls inside the pane | as tall as its content |
+| `layout.accent` | `#rgb` or `#rrggbb`; marks the pane's top edge too | the theme's |
+
+**Colours are hex and nothing else.** A colour lands in a CSS custom property, and a property
+that took any string would take `url(https://…)` — a page that loads from wherever the string
+pointed. So `red`, `rgb(…)` and `var(…)` are refused at `check` time with the line number, the
+server refuses them in a frame, and the page refuses them in a pasted layout. A colour picked
+for a light page can vanish on a dark one, which is why the default accent is not a single
+colour and why leaving `accent` out is often the right choice.
+
+Every other value is checked the same way: `columns = 13`, `height = 20000` or an unknown key
+fails `dagpane check` rather than being clamped or ignored. An empty `[app.theme]` or
+`layout = {}` is the same as leaving it out, and an app that sets neither sends the opening
+frame it always sent.
+
+Panes are drawn in the order their `[[pane]]` blocks are written, so there is no `order` key:
+reordering the blocks is reordering the page. A viewer's **Copy as manifest** writes the order
+they chose as a comment, for exactly that reason.
+
+### 5d. Sections and tabs
+
+A page with many panes can group them. Each `[[section]]` names its panes, in the order it
+draws them; `[app.layout]` says whether the sections are stacked down the page or shown one at
+a time as tabs.
+
+```toml
+[app.layout]
+sections = "tabs"        # "stacked" (the default) or "tabs"
+
+[[section]]
+title = "Headline"
+panes = ["revenue", "order_count", "channel_count"]
+
+[[section]]
+id = "by-region"         # optional: derived from the title when left out
+title = "By region"
+panes = ["region_totals"]
+collapsed = true         # stacked only: opens with its heading folded
+```
+
+| key | values | without it |
+|---|---|---|
+| `[app.layout] sections` | `stacked`, `tabs` | `stacked` |
+| `[[section]] title` | the heading, or the tab's label; required | — |
+| `[[section]] id` | `a-z`, `0-9`, `-`, `_`, 1 to 64 of them | the title, lower-cased, with every other run of characters as one `-`: "Revenue & Orders" is `revenue-orders` |
+| `[[section]] panes` | pane ids, at least one | — |
+| `[[section]] collapsed` | `true` | open |
+
+**A pane no section lists is still drawn**, after the last section under **Other** — so a pane
+added to the manifest and forgotten in the lists does not disappear. A pane listed in two
+sections, an id that names no pane, two sections with one id, a section with no panes, and
+`sections = "tabs"` with no `[[section]]` to make tabs from are each refused by `dagpane check`,
+naming the section.
+
+The section id is what a viewer's choices about it are kept under. A title with nothing to
+derive an id from — one written entirely outside ASCII — needs an explicit `id`, and `check`
+says so.
+
+Sections change nothing an interaction computes or sends: a pane in a collapsed section or an
+unchosen tab is still sent when its cell moves, and still counted in "panes sent". That is
+tested — the same interaction on the plain and the sectioned example produces the same trace
+and the same patch.
+
+### 5e. Views
+
+A `[[view]]` is a name and the control values it sets, offered above the controls as one
+click. It is how an author says "these are the slices people come here for":
+
+```toml
+[[view]]
+name = "North, this quarter"
+set = { region = "north", since = "2026-10-01" }
+
+[[view]]
+name = "Everything"            # a view of the defaults is a view: one click back
+```
+
+Choosing a view sends exactly the `set` moving those controls by hand would have — the server
+checks it the same way, so a view can show nothing the controls could not, and an embed's
+locks hold against one. A control a view does not name goes back to its default, so choosing
+one view after another never keeps half of the first.
+
+Each view is checked when the app compiles, against the controls it sets, with the same rule
+the server applies to a value from a browser: a view naming an input that is not there, an
+option that does not exist, or a number outside its slider fails `dagpane check` naming the
+view, rather than failing the first viewer who clicks it. A slider takes `400` or `400.0`
+alike, and refuses `nan` and `inf`. Names are unique (ignoring case), at most 60 characters; an app may declare up to 24.
+`dagpane new` writes one, for the first value of its dropdown, so there is one to copy.
 
 ---
 
@@ -604,20 +871,26 @@ before anyone else sees the page.
 
 Each of these is a question somebody asks on the first day.
 
-**Layout.** The controls column is a fixed 260px and panes flow into an automatic grid. A
-table or line pane always spans the full width; a metric or bar pane takes one column. Pane
-width, height, position and grouping are not settable.
+**Layout, beyond width, height, order and sections.** Panes sit on a twelve-column grid (§5c),
+can be grouped into sections shown stacked or as tabs (§5d), and a viewer can reorder and hide
+them. What there is not: a section inside a section, moving a pane to another section from the
+page (that is the author's), placing two panes side by side regardless of the order they come
+in, or moving the controls — the controls column is a fixed 260px on the left. Below 760px
+every pane is full width, whatever its `columns` say, and the controls fold into one line above
+the panes.
 
-**Colours, fonts and branding.** The whole front end is one HTML file compiled into the
-binary. There is no stylesheet to override, no CSS injection and no theme setting. Changing
-the look means editing `crates/serve/src/client.html` and rebuilding — with one exception:
-a `custom` pane's renderer owns its own appearance and can inject a stylesheet for itself,
-which is what `examples/renderers/heatmap.js` does.
+**Fonts and branding.** A theme is a scheme, a density and one accent colour, and a pane may
+have its own accent; that is the whole vocabulary. There is no font setting, no logo and no
+stylesheet to override — on purpose, because an arbitrary stylesheet value is a way to make
+the page load something (§5c). Beyond the theme, changing the look still means editing
+`crates/serve/src/client.html` and rebuilding — or a `custom` pane, whose renderer owns its
+own appearance and can inject a stylesheet for itself, which is what
+`examples/renderers/heatmap.js` does.
 
-**Number formatting beyond a metric's own options.** A `metric` takes `decimals`, `prefix`
-and `suffix`; nothing else does. Tables and bar charts print non-integers to two decimal
-places, and there are no thousands separators anywhere — a large metric renders as
-`$15418974`, not `$15,418,974`.
+**Number formatting beyond a metric's own options.** A `metric` takes `decimals`, `prefix`,
+`suffix` and `format` (§5); nothing else does. Tables and bar charts print non-integers to two
+decimal places and group large numbers with commas — there is no per-column format, no other
+separator for other locales, and no percentage or currency type a column can be declared as.
 
 **Charts, out of the box.** The five built-in panes take no series colours, axis titles,
 stacked or multi-series options, and there is no pie chart. What there *is* instead of a

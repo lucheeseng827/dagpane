@@ -182,6 +182,9 @@ mod tests {
         });
         let graph = b.build().unwrap();
         App {
+            theme: None,
+            arrangement: None,
+            presets: Vec::new(),
             title: "t".into(),
             subtitle: None,
             // Hand-built and undivided: nothing here is placed anywhere but the server.
@@ -219,6 +222,9 @@ mod tests {
         b.cell("double", ["min_amount"], |i| Ok(Value::int(i.int(0)? * 2)));
         let graph = b.build().unwrap();
         let app = App {
+            theme: None,
+            arrangement: None,
+            presets: Vec::new(),
             title: "t".into(),
             subtitle: None,
             cut: dagpane_core::Cut::whole(&graph),

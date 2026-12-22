@@ -30,6 +30,22 @@ pub enum PaneKind {
         /// Written after it — a unit or a `%`.
         #[serde(default)]
         suffix: String,
+        /// How the digits are written. Omitted from the encoding at its default, `grouped`.
+        #[serde(default, skip_serializing_if = "NumberFormat::is_grouped")]
+        format: NumberFormat,
+        /// Whether the page shows how the number moved since the viewer last looked. On by
+        /// default, and omitted from the encoding then; see [`View::Metric::number`].
+        #[serde(default = "yes", skip_serializing_if = "is_true")]
+        change: bool,
+        /// Which way is good news, so the page can colour a change. `None` — the default,
+        /// and the right one for most numbers — draws it in a neutral colour: a cost going up
+        /// is not good news, and the page cannot know which kind of number this is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        better: Option<Better>,
+        /// A number to measure the metric against — a quarter's revenue goal, an error budget.
+        /// `None`, the default, is omitted from the encoding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<f64>,
     },
     /// A table, truncated to `max_rows` with the true row count kept beside it — a user is
     /// always told what they are not being shown.
@@ -108,6 +124,145 @@ pub enum PaneKind {
     },
 }
 
+fn yes() -> bool {
+    true
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// How a metric writes its digits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NumberFormat {
+    /// Thousands separated once a number has five digits before the point: `15,418,974`,
+    /// but `2026` — a year, or a four-digit count, reads better without one.
+    #[default]
+    Grouped,
+    /// The digits as they are: `15418974`.
+    Plain,
+    /// Three significant digits and a unit from `K` upward: `15.4M`, `2.05K`, `950`.
+    Compact,
+}
+
+impl NumberFormat {
+    fn is_grouped(&self) -> bool {
+        *self == NumberFormat::Grouped
+    }
+}
+
+/// A metric against its target, as shown — and only as shown: the percent is whole and the bar's
+/// fill is to the hundredth, so a page (an embed included) is sent no finer a reading of the
+/// number than it draws. A metric written `131K` is not also sent as a ratio its target would
+/// turn back into `131,255.70`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TargetView {
+    /// The target, written the way the metric is: `$150,000`.
+    pub text: String,
+    /// The value as a share of the target, in whole percents: `87%`, `112%`, `<1%`. Absent when
+    /// the target is zero, or the cell holds no number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<String>,
+    /// How full the bar is, 0 to 1 in hundredths. Absent with `percent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<f64>,
+    /// Whether the target is met — at or above it if a rise is good news, at or below it if a
+    /// fall is. Absent for a metric that has not said which way is better: the page cannot
+    /// know whether 112% of a cost budget is good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub met: Option<bool>,
+}
+
+/// `value` against `target`, for a metric written with `decimals`, `format`, `prefix` and
+/// `suffix`, where `better` says which way is good news.
+pub fn target_view(
+    value: &Value,
+    target: f64,
+    better: Option<Better>,
+    decimals: Option<usize>,
+    format: NumberFormat,
+    prefix: &str,
+    suffix: &str,
+) -> TargetView {
+    let text = metric_text(&Value::float(target), decimals, format, prefix, suffix);
+    let Some(n) = value.as_float().filter(|n| n.is_finite()) else {
+        return TargetView {
+            text,
+            percent: None,
+            fill: None,
+            met: None,
+        };
+    };
+    // Compared exactly: an int above 2^53 widened to f64 can round across the target, and a
+    // verdict is the one thing on the line that must not be approximate.
+    let order = match value {
+        Value::Int { v } => cmp_int_float(*v, target),
+        _ => n.partial_cmp(&target).unwrap_or(std::cmp::Ordering::Equal),
+    };
+    let met = better.map(|b| match b {
+        Better::Up => order.is_ge(),
+        Better::Down => order.is_le(),
+    });
+    if target == 0.0 {
+        return TargetView {
+            text,
+            percent: None,
+            fill: None,
+            met,
+        };
+    }
+    let ratio = n / target;
+    let whole = (ratio * 100.0).round();
+    // A tiny target against a large value overflows, or prints a percent hundreds of digits
+    // long; past a million percent, "more than" is all a reader can use.
+    const MOST: f64 = 999_999.0;
+    let percent = if whole > MOST {
+        ">999,999%".to_string()
+    } else if whole < -MOST {
+        "<-999,999%".to_string()
+    } else if ratio > 0.0 && whole == 0.0 {
+        "<1%".to_string()
+    } else {
+        format!("{}%", group_digits(&format!("{whole:.0}")))
+    };
+    TargetView {
+        text,
+        percent: Some(percent),
+        fill: Some((ratio.clamp(0.0, 1.0) * 100.0).round() / 100.0),
+        met,
+    }
+}
+
+/// How `int` compares with the finite `float`, exactly — with no rounding of `int` to `f64`.
+fn cmp_int_float(int: i64, float: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // 2^63 is exact in f64; every i64 is below it and at or above its negation.
+    const TWO_63: f64 = 9_223_372_036_854_775_808.0;
+    if float >= TWO_63 {
+        return Ordering::Less;
+    }
+    if float < -TWO_63 {
+        return Ordering::Greater;
+    }
+    let whole = float.floor();
+    // `whole` is an integer in [-2^63, 2^63): exactly an i64.
+    match int.cmp(&(whole as i64)) {
+        Ordering::Equal if float > whole => Ordering::Less,
+        other => other,
+    }
+}
+
+/// Which direction of change is good news for a metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Better {
+    /// A rise is good: revenue, sign-ups.
+    Up,
+    /// A fall is good: cost, latency, errors.
+    Down,
+}
+
 fn default_max_rows() -> usize {
     50
 }
@@ -137,6 +292,11 @@ pub struct Pane {
     /// the encoding when empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// Where the pane sits and how wide it is, from its `layout` in the manifest. `None`
+    /// keeps the page's own choice and is omitted from the encoding, so an app that lays out
+    /// nothing sends the opening frame it always sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::look::PaneLayout>,
     /// How to present the cell's value.
     #[serde(flatten)]
     pub kind: PaneKind,
@@ -169,6 +329,18 @@ pub enum View {
         label: String,
         /// The number, already formatted with the pane's decimals, prefix and suffix.
         value: String,
+        /// The number itself, for a page to compare with what this viewer saw before.
+        ///
+        /// Sent only for a pane that shows a change and a cell that holds a number, so a
+        /// metric with `change = false` is exactly what it was before this existed. The page
+        /// keeps what it saw in the viewer's own browser and never sends it back: the server
+        /// has no idea what anybody looked at yesterday, and does not need to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        number: Option<f64>,
+        /// How far it is toward its pane's target, as the page shows it. Absent for a pane with
+        /// no target, so such a metric is sent exactly what it was before targets existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<TargetView>,
     },
     /// A table, possibly truncated.
     Table {
@@ -269,16 +441,17 @@ pub fn render(pane: &Pane, outcome: &Outcome) -> View {
             decimals,
             prefix,
             suffix,
-        } => {
-            let body = match (value.as_float(), decimals) {
-                (Some(n), Some(d)) => format!("{n:.*}", *d),
-                _ => format_scalar(value),
-            };
-            View::Metric {
-                label: label.clone(),
-                value: format!("{prefix}{body}{suffix}"),
-            }
-        }
+            format,
+            change,
+            better,
+            target,
+        } => View::Metric {
+            label: label.clone(),
+            value: metric_text(value, *decimals, *format, prefix, suffix),
+            number: value.as_float().filter(|n| *change && n.is_finite()),
+            target: target
+                .map(|t| target_view(value, t, *better, *decimals, *format, prefix, suffix)),
+        },
         PaneKind::Table { max_rows } => match value.as_frame() {
             Some(t) => table_view(t, *max_rows),
             None => wrong_shape(pane, "a table", value),
@@ -379,6 +552,86 @@ fn wrong_shape(pane: &Pane, expected: &str, got: &Value) -> View {
             got.type_name()
         ),
         cause: pane.cell.clone(),
+    }
+}
+
+/// A metric's text: the number in its `format`, with `decimals`, between `prefix` and
+/// `suffix`. A negative number's sign goes before the prefix — `-$1,250`, not `$-1,250` — and
+/// a value that is not a number is written as any other value is.
+pub fn metric_text(
+    value: &Value,
+    decimals: Option<usize>,
+    format: NumberFormat,
+    prefix: &str,
+    suffix: &str,
+) -> String {
+    let Some(n) = value.as_float().filter(|n| n.is_finite()) else {
+        return format!("{prefix}{}{suffix}", format_scalar(value));
+    };
+    // The digits of |n|, written as the pane asks. An int is written from the int, so a
+    // large one keeps every digit an f64 would round away.
+    let plain = |d: Option<usize>| match (value, d) {
+        (Value::Int { v }, None) => v.unsigned_abs().to_string(),
+        (_, Some(d)) => format!("{:.*}", d, n.abs()),
+        _ => format_scalar(&Value::float(n.abs())),
+    };
+    let body = match format {
+        NumberFormat::Plain => plain(decimals),
+        NumberFormat::Grouped => group_digits(&plain(decimals)),
+        NumberFormat::Compact => compact(n.abs()).unwrap_or_else(|| group_digits(&plain(decimals))),
+    };
+    // `-0.00` is zero, not a loss.
+    let negative = n < 0.0 && body.chars().any(|c| c.is_ascii_digit() && c != '0');
+    format!("{}{prefix}{body}{suffix}", if negative { "-" } else { "" })
+}
+
+/// `digits` with a comma every three places before the point, once there are five or more
+/// of them. Anything that is not plain digits — `inf`, a word — comes back as it was.
+pub fn group_digits(digits: &str) -> String {
+    let (int, rest) = digits.split_at(digits.find('.').unwrap_or(digits.len()));
+    if int.len() < 5 || !int.bytes().all(|b| b.is_ascii_digit()) {
+        return digits.to_string();
+    }
+    let mut out = String::with_capacity(digits.len() + int.len() / 3);
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `n` (not negative) in three significant digits and a unit — `None` under 10,000, which is
+/// written in full: `9,500` is no longer than `9.5K` and says more.
+fn compact(n: f64) -> Option<String> {
+    if n < 10_000.0 {
+        return None;
+    }
+    let units = [(1e3, "K"), (1e6, "M"), (1e9, "B"), (1e12, "T")];
+    let mut at = units.iter().rposition(|(scale, _)| n >= *scale)?;
+    loop {
+        let x = n / units[at].0;
+        let places = if x < 10.0 {
+            2
+        } else if x < 100.0 {
+            1
+        } else {
+            0
+        };
+        let text = format!("{x:.places$}");
+        // 999,950 rounds to "1000K": that is 1.00M.
+        if text.starts_with("1000") && at + 1 < units.len() {
+            at += 1;
+            continue;
+        }
+        let text = if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            text
+        };
+        return Some(format!("{text}{}", units[at].1));
     }
 }
 
@@ -602,6 +855,7 @@ mod tests {
 
     fn pane(kind: PaneKind) -> Pane {
         Pane {
+            layout: None,
             id: "p".into(),
             cell: "c".into(),
             title: None,
@@ -657,6 +911,10 @@ mod tests {
                 decimals: Some(2),
                 prefix: "$".into(),
                 suffix: String::new(),
+                format: NumberFormat::Grouped,
+                change: true,
+                better: None,
+                target: None,
             }),
             &Outcome::ok(Value::float(1234.5)),
         );
@@ -664,9 +922,90 @@ mod tests {
             v,
             View::Metric {
                 label: "Revenue".into(),
-                value: "$1234.50".into()
+                value: "$1234.50".into(),
+                number: Some(1234.5),
+                target: None,
             }
         );
+    }
+
+    fn metric(v: Value, decimals: Option<usize>, format: NumberFormat) -> String {
+        metric_text(&v, decimals, format, "$", "")
+    }
+
+    #[test]
+    fn large_numbers_are_grouped_and_years_are_not() {
+        let g = NumberFormat::Grouped;
+        assert_eq!(metric(Value::int(15_418_974), None, g), "$15,418,974");
+        assert_eq!(metric(Value::int(2026), None, g), "$2026");
+        assert_eq!(metric(Value::int(12_345), None, g), "$12,345");
+        assert_eq!(
+            metric(Value::float(1_234_567.891), Some(2), g),
+            "$1,234,567.89"
+        );
+        assert_eq!(metric(Value::float(15_418_974.0), None, g), "$15,418,974");
+        // Every digit of an int an f64 cannot hold.
+        assert_eq!(
+            metric(Value::int(9_007_199_254_740_993), None, g),
+            "$9,007,199,254,740,993"
+        );
+        assert_eq!(
+            metric(Value::int(15_418_974), None, NumberFormat::Plain),
+            "$15418974"
+        );
+    }
+
+    #[test]
+    fn a_negative_number_puts_its_sign_before_the_prefix() {
+        let g = NumberFormat::Grouped;
+        assert_eq!(metric(Value::int(-1_250_000), None, g), "-$1,250,000");
+        assert_eq!(metric(Value::float(-12.5), Some(2), g), "-$12.50");
+        assert_eq!(
+            metric(Value::float(-0.001), Some(2), g),
+            "$0.00",
+            "zero is not a loss"
+        );
+    }
+
+    #[test]
+    fn compact_is_three_significant_digits_and_a_unit() {
+        let c = NumberFormat::Compact;
+        assert_eq!(metric(Value::int(15_418_974), None, c), "$15.4M");
+        assert_eq!(metric(Value::int(950), None, c), "$950");
+        assert_eq!(metric(Value::int(9_500), None, c), "$9500");
+        assert_eq!(metric(Value::int(20_500), None, c), "$20.5K");
+        assert_eq!(metric(Value::int(250_000), None, c), "$250K");
+        assert_eq!(metric(Value::int(1_500_000), None, c), "$1.5M");
+        assert_eq!(metric(Value::int(999_950), None, c), "$1M", "not 1000K");
+        assert_eq!(metric(Value::float(-2.05e9), None, c), "-$2.05B");
+    }
+
+    #[test]
+    fn what_is_not_a_number_is_written_as_itself() {
+        let g = NumberFormat::Grouped;
+        assert_eq!(metric_text(&Value::Null, None, g, "$", ""), "$—");
+        assert_eq!(metric(Value::float(f64::NAN), Some(2), g), "$NaN");
+        assert_eq!(group_digits("inf"), "inf");
+        assert_eq!(group_digits("12345.678"), "12,345.678");
+    }
+
+    #[test]
+    fn a_metric_without_change_sends_no_number() {
+        let v = render(
+            &pane(PaneKind::Metric {
+                label: "n".into(),
+                decimals: None,
+                prefix: String::new(),
+                suffix: String::new(),
+                format: NumberFormat::Grouped,
+                change: false,
+                better: None,
+                target: None,
+            }),
+            &Outcome::ok(Value::int(5)),
+        );
+        let json = serde_json::to_string(&v).unwrap();
+        assert_eq!(json, r#"{"view":"metric","label":"n","value":"5"}"#);
     }
 
     #[test]
@@ -967,5 +1306,120 @@ mod tests {
     fn a_whole_float_prints_without_a_trailing_point() {
         assert_eq!(format_scalar(&Value::float(3.0)), "3");
         assert_eq!(format_scalar(&Value::float(3.25)), "3.25");
+    }
+
+    fn toward(v: Value, target: f64, better: Option<Better>) -> TargetView {
+        target_view(&v, target, better, None, NumberFormat::Grouped, "$", "")
+    }
+
+    #[test]
+    fn a_target_is_written_like_its_metric_and_shown_in_whole_percents() {
+        let t = toward(Value::float(131_255.7), 150_000.0, Some(Better::Up));
+        assert_eq!(t.text, "$150,000");
+        assert_eq!(t.percent.as_deref(), Some("88%"));
+        assert_eq!(t.fill, Some(0.88));
+        assert_eq!(t.met, Some(false));
+        let over = toward(Value::int(180_000), 150_000.0, Some(Better::Up));
+        assert_eq!(
+            (over.percent.as_deref(), over.fill, over.met),
+            (Some("120%"), Some(1.0), Some(true))
+        );
+        let tiny = toward(Value::int(3), 150_000.0, None);
+        assert_eq!(
+            (tiny.percent.as_deref(), tiny.met),
+            (Some("<1%"), None),
+            "no direction, no verdict"
+        );
+    }
+
+    #[test]
+    fn a_budget_is_met_by_staying_under_it() {
+        let under = toward(Value::float(80.0), 100.0, Some(Better::Down));
+        assert_eq!(under.met, Some(true));
+        let over = toward(Value::float(120.0), 100.0, Some(Better::Down));
+        assert_eq!(over.met, Some(false));
+        // A target of zero — no errors at all — has no percent, but is met or not.
+        let zero = toward(Value::int(0), 0.0, Some(Better::Down));
+        assert_eq!(
+            (zero.percent, zero.fill, zero.met),
+            (None, None, Some(true))
+        );
+    }
+
+    #[test]
+    fn a_cell_without_a_number_still_shows_its_target_and_nothing_else() {
+        let t = toward(Value::Null, 150_000.0, Some(Better::Up));
+        assert_eq!(t.text, "$150,000");
+        assert_eq!((t.percent, t.fill, t.met), (None, None, None));
+    }
+
+    #[test]
+    fn a_metric_without_a_target_is_sent_as_before() {
+        let v = render(
+            &pane(PaneKind::Metric {
+                label: "n".into(),
+                decimals: None,
+                prefix: String::new(),
+                suffix: String::new(),
+                format: NumberFormat::Grouped,
+                change: false,
+                better: Some(Better::Up),
+                target: None,
+            }),
+            &Outcome::ok(Value::int(5)),
+        );
+        assert_eq!(
+            serde_json::to_string(&v).unwrap(),
+            r#"{"view":"metric","label":"n","value":"5"}"#
+        );
+    }
+
+    #[test]
+    fn a_verdict_on_a_large_integer_is_exact() {
+        // Both of these round to the other side of the target as f64.
+        let over = toward(
+            Value::int(9_007_199_254_740_993),
+            9_007_199_254_740_992.0,
+            Some(Better::Down),
+        );
+        assert_eq!(over.met, Some(false), "one over the budget is over it");
+        let under = toward(
+            Value::int(9_007_199_254_740_995),
+            9_007_199_254_740_996.0,
+            Some(Better::Up),
+        );
+        assert_eq!(
+            under.met,
+            Some(false),
+            "one short of the target is short of it"
+        );
+        assert_eq!(cmp_int_float(5, 5.5), std::cmp::Ordering::Less);
+        assert_eq!(cmp_int_float(-5, -5.5), std::cmp::Ordering::Greater);
+        assert_eq!(cmp_int_float(i64::MAX, 9.3e18), std::cmp::Ordering::Less);
+        assert_eq!(
+            cmp_int_float(i64::MIN, -9.3e18),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(cmp_int_float(7, 7.0), std::cmp::Ordering::Equal);
+    }
+
+    #[test]
+    fn a_percent_too_large_to_read_says_so() {
+        let huge = toward(Value::float(1e300), 1e-300, Some(Better::Up));
+        assert_eq!(
+            huge.percent.as_deref(),
+            Some(">999,999%"),
+            "not inf%, nor 600 digits"
+        );
+        assert_eq!((huge.fill, huge.met), (Some(1.0), Some(true)));
+        let below = toward(Value::float(-1e300), 1e-300, None);
+        assert_eq!(
+            (below.percent.as_deref(), below.fill),
+            (Some("<-999,999%"), Some(0.0))
+        );
+        assert_eq!(
+            toward(Value::int(1_000), 0.5, None).percent.as_deref(),
+            Some("200,000%")
+        );
     }
 }

@@ -19,7 +19,7 @@ computed. What that saves is not an estimate — every pass returns a record of 
 [![Image size](https://img.shields.io/docker/image-size/mancube/dagpane?sort=semver&label=image)](https://hub.docker.com/r/mancube/dagpane)
 [![Platforms](https://img.shields.io/badge/platform-linux%2Famd64-informational)](https://hub.docker.com/r/mancube/dagpane)
 
-**Status: released.** The current release is **0.3.0**. Each tagged release publishes the
+**Status: released.** The current release is **0.4.0**. Each tagged release publishes the
 `mancube/dagpane` image — `linux/amd64`, `scratch` plus one static musl binary — tagged with
 its version and `latest`, built and pushed by this repository from the tagged source
 ([below](#in-a-container)).
@@ -117,6 +117,11 @@ One static binary. No Python, no Node, no package manager, no build step for the
 
 ## Start here
 
+**Building one of your own** is two commands: `dagpane new dash --from your.csv` writes a
+working dashboard chosen from the CSV's columns, and `dagpane run dash/app.toml --watch` serves
+it and shows every save in the open page, keeping the viewer's filters and layout. A save
+that does not compile keeps the last good version up. `docs/CUSTOMISING.md` has both.
+
 ```console
 $ cargo install --path crates/cli          # or run it out of the workspace
 $ dagpane check examples/sales.toml
@@ -176,12 +181,12 @@ from anywhere else needs `--wasm` and the path to one.
 ## In a container
 
 ```sh
-docker pull mancube/dagpane:0.3.0
+docker pull mancube/dagpane:0.4.0
 
 # run these from the directory holding your app manifest and its data
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.3.0 check /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.4.0 check /app/your-app.toml
 docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
-  mancube/dagpane:0.3.0 serve /app/your-app.toml --origin http://localhost:8787
+  mancube/dagpane:0.4.0 serve /app/your-app.toml --origin http://localhost:8787
 ```
 
 `scratch` plus one static musl binary: no shell, no package manager, no libc. The app is
@@ -199,7 +204,7 @@ this in full.
 they arrived in 0.2.0 — so it serves only as `run --host 0.0.0.0`, which allows only the
 origin `http(s)://0.0.0.0:8787`. A browser at `http://localhost:8787` gets the page and a
 refused socket: dead controls, and nothing in the log, unless a proxy in front allowlists
-`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.3.0 and replace
+`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.4.0 and replace
 `run --host 0.0.0.0` with the `serve … --origin` line above.
 
 `linux/amd64` only. The build pins the `x86_64-unknown-linux-musl` target, and an `arm64`
@@ -379,6 +384,34 @@ each way and asserts they render identically.
 Nothing scans the text, so a table name inside a comment or a string literal is not a
 dependency — which is the reason SQL was the last thing on the roadmap and the reason the
 grammar is closed rather than borrowed. ADR-0005 has the argument.
+
+### And how it looks
+
+An author sets the page's theme and where each pane sits; a viewer can then change all of it
+for themselves, in their own browser:
+
+```toml
+[app.theme]
+scheme = "dark"           # auto | light | dark
+density = "compact"       # comfortable | compact
+accent = "#b4532a"
+
+[[pane]]
+cell = "region_totals"
+bar = { label_column = "region", value_column = "revenue" }
+layout = { columns = 8, height = 320 }   # of a twelve-column grid; pixels
+```
+
+The page's **Customize** drawer lets a viewer switch the scheme, density and accent, resize,
+recolour, hide and drag panes into a new order, and copy the result as JSON for a colleague or
+as TOML for the author. None of it is sent to the server, so none of it can change what an
+interaction recomputes or what goes on the wire — a hidden pane is still counted in "panes
+sent" when its cell moves. Colours are hex or refused, because a stylesheet value that took any
+string would take a `url(…)`.
+
+A long page can be grouped: each `[[section]]` lists its panes, and `[app.layout] sections =
+"tabs"` shows one section at a time instead of stacking them. A pane no section lists still
+appears, under "Other". `docs/CUSTOMISING.md` §5c and §5d have every key and its limits.
 
 ## Columns, not tables
 
@@ -591,7 +624,7 @@ in production, so they are stated here too:
 
 ## How it is checked
 
-746 tests. The one that decides whether any of the above is true is
+878 tests. The one that decides whether any of the above is true is
 `crates/core/tests/oracle.rs`.
 
 Every other test asserts a *count*, and a count asserted on a graph the author drew is a
@@ -693,7 +726,7 @@ says. `ARCHITECTURE.md` §2 has the whole graph.
 
 ```sh
 cargo build --release                 # the `dagpane` binary
-cargo test --workspace                # default features: 746 tests
+cargo test --workspace                # default features: 878 tests
 cargo test -p dagpane-connect --features http,sql,bucket,parquet   # the sources' feature-gated tests too
 cargo test -p dagpane-core            # the reactive semantics, no browser needed
 cargo test -p dagpane-serve --test socket   # the real wire, over a real socket

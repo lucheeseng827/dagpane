@@ -64,6 +64,14 @@ pub struct Manifest {
     /// `[[pane]]` entries: what the page shows, in display order.
     #[serde(default)]
     pub pane: Vec<PaneSpec>,
+    /// `[[section]]` entries: named groups of panes, drawn stacked or as tabs. Omitted when
+    /// re-emitted if there are none, so an app that never had sections keeps its bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub section: Vec<crate::look::SectionSpec>,
+    /// `[[view]]` entries: named sets of control values, offered above the panes. Omitted
+    /// when re-emitted if there are none, like `section`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub view: Vec<crate::preset::PresetSpec>,
 }
 
 /// The `[app]` table.
@@ -89,6 +97,17 @@ pub struct AppMeta {
     /// out of the app's directory is refused.
     #[serde(default)]
     pub renderers: Vec<PathBuf>,
+    /// `[app.theme]` — the scheme, density and accent the page opens with. A viewer can
+    /// change any of it for themselves in the page; this is only where they start.
+    ///
+    /// Omitted when re-emitted if absent, so a manifest that never had one keeps its bytes —
+    /// and a manifest's bytes are the identity the browser half of a split app compiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<crate::look::Theme>,
+    /// `[app.layout]` — `sections = "stacked"` or `"tabs"`. Only meaningful with a
+    /// `[[section]]`; asking for tabs without one is refused rather than ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::look::PageLayout>,
 }
 
 /// Data loaded when the app compiles, re-read on `refresh_secs` if it names one, and shared by
@@ -809,6 +828,10 @@ pub struct PaneSpec {
     /// A drawing this crate does not know about, done by a script the client loaded.
     #[serde(default)]
     pub custom: Option<CustomSpec>,
+    /// `layout = { columns = 6, height = 320, accent = "#a4432b" }` — where the pane sits.
+    /// Every field optional; see [`crate::look::PaneLayout`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<crate::look::PaneLayout>,
 }
 
 /// A headline number with a caption.
@@ -826,6 +849,18 @@ pub struct MetricSpec {
     /// Written after it — a unit or a `%`.
     #[serde(default)]
     pub suffix: String,
+    /// `grouped` (the default: `15,418,974`), `plain` (`15418974`) or `compact` (`15.4M`).
+    #[serde(default)]
+    pub format: crate::view::NumberFormat,
+    /// Show how the number moved since the viewer last looked. On unless set to `false`.
+    #[serde(default)]
+    pub change: Option<bool>,
+    /// `"up"` or `"down"`: which way is good news, to colour a change. Neutral if unset.
+    #[serde(default)]
+    pub better: Option<crate::view::Better>,
+    /// A number to measure the metric against: the page shows how far it is toward it.
+    #[serde(default)]
+    pub target: Option<f64>,
 }
 
 /// A table pane.
@@ -1015,6 +1050,22 @@ pub enum ManifestError {
     /// Two panes resolved to the same id. Ids address panes on the wire, so a duplicate would
     /// send one pane's view to the other. Carries the id.
     DuplicatePane(String),
+    /// A `[[section]]`, or `[app.layout]`, that cannot be drawn as written: see
+    /// [`crate::look::arrange`] for every case.
+    Section {
+        /// Which section, as the manifest names it.
+        at: String,
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A `[[view]]` that sets something its controls would refuse: see
+    /// [`crate::preset::compile`].
+    View {
+        /// Which view, as the manifest names it.
+        at: String,
+        /// What is wrong with it.
+        reason: String,
+    },
     /// A step that follows a `scalar` or `count`.
     StepAfterScalar {
         /// The cell whose pipeline continues past a scalar.
@@ -1082,6 +1133,8 @@ impl fmt::Display for ManifestError {
                  `from` is the table its steps reshape"
             ),
             ManifestError::DuplicatePane(id) => write!(f, "two panes are named `{id}`"),
+            ManifestError::Section { at, reason } => write!(f, "{at}: {reason}"),
+            ManifestError::View { at, reason } => write!(f, "{at}: {reason}"),
             ManifestError::StepAfterScalar { cell } => write!(
                 f,
                 "cell `{cell}`: `scalar` and `count` produce a number, so nothing can follow them"
@@ -1653,6 +1706,14 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
         }
         panes.push(pane);
     }
+    let arrangement = crate::look::arrange(
+        &manifest.section,
+        manifest.app.layout.as_ref(),
+        &panes.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+    )
+    .map_err(|(at, reason)| ManifestError::Section { at, reason })?;
+    let presets = crate::preset::compile(&manifest.view, &widgets)
+        .map_err(|(at, reason)| ManifestError::View { at, reason })?;
     // Which sources each pane reads, from the graph's own edges: every cell a source's rows
     // reach is in that source's closure. Data sources only — a control is a source of the
     // graph too, but its value has no age to label.
@@ -1702,6 +1763,9 @@ pub fn compile_with(manifest: &Manifest, sources: Sources<'_>) -> Result<App, Ma
         client_half,
         cut,
         flow: Arc::new(flow),
+        theme: manifest.app.theme.clone().filter(|t| !t.is_default()),
+        arrangement,
+        presets,
     })
 }
 
@@ -2934,11 +2998,22 @@ fn compile_pane(spec: &PaneSpec) -> Result<Pane, ManifestError> {
     )?;
 
     let kind = if let Some(m) = &spec.metric {
+        // TOML has `nan` and `inf`; a target is something a number can reach.
+        if m.target.is_some_and(|t| !t.is_finite()) {
+            return Err(ManifestError::Parse(format!(
+                "pane over `{}`: a metric's `target` must be a finite number",
+                spec.cell
+            )));
+        }
         PaneKind::Metric {
             label: m.label.clone(),
             decimals: m.decimals,
             prefix: m.prefix.clone(),
             suffix: m.suffix.clone(),
+            format: m.format,
+            change: m.change.unwrap_or(true),
+            better: m.better,
+            target: m.target,
         }
     } else if let Some(t) = &spec.table {
         PaneKind::Table {
@@ -2971,6 +3046,8 @@ fn compile_pane(spec: &PaneSpec) -> Result<Pane, ManifestError> {
         title: spec.title.clone(),
         // Filled in once the graph exists: see `compile_with`.
         sources: Vec::new(),
+        // An empty `layout = {}` is no layout, so the frame stays byte-identical.
+        layout: spec.layout.clone().filter(|l| !l.is_empty()),
         kind,
     })
 }

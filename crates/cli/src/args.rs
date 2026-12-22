@@ -17,6 +17,21 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Start a dashboard from a CSV: writes `<DIR>/app.toml` with controls, headline numbers,
+    /// a breakdown, a trend when there is a date column, and the rows, in sections — chosen
+    /// from the data's columns. Compiled before it is written; never overwrites a manifest.
+    New {
+        /// Where to write `app.toml`. Created if it does not exist.
+        dir: PathBuf,
+        /// The CSV to build it from. Referenced, not copied, so a file a pipeline rewrites is
+        /// what the dashboard shows.
+        #[arg(long = "from", value_name = "CSV")]
+        from: PathBuf,
+        /// The dashboard's title. Defaults to the CSV's name.
+        #[arg(long)]
+        title: Option<String>,
+    },
+
     /// Compile an app and report what is wrong with it. Exits non-zero on any error.
     Check {
         /// The app manifest. Paths inside it resolve against its own directory.
@@ -111,6 +126,12 @@ pub enum Command {
         /// `--auth-jwks` prints a warning saying who can reach it.
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
+        /// Reload on save: when the manifest, a renderer it loads or a local file a source
+        /// reads changes and still compiles, open pages show the new version within a second,
+        /// keeping their filters and layout. A save that does not compile is printed and the
+        /// last version that did keeps serving.
+        #[arg(long)]
+        watch: bool,
         #[command(flatten)]
         liveness: LivenessArgs,
         #[command(flatten)]

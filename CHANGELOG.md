@@ -20,6 +20,132 @@ anywhere and no number here supports it.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-22
+
+A dashboard somebody opens every morning.
+
+0.3.0 kept a page right while its data changed; this release is about the person reading it
+and the one building it. An author groups panes into sections or tabs, sets a theme, names
+the views people come for and gives a metric a target; a viewer rearranges the page, saves
+views of their own, sees what moved since they last looked, reads it on a phone, and shares
+or prints it. `dagpane new` writes a working app from a CSV, and `run --watch` reloads it on
+save.
+
+**Upgrading from 0.3.0:** an existing app's large numbers are written differently — see
+*Numbers are written to be read* below; `format = "plain"` keeps a metric's old digits.
+
+### Changed
+
+- **Numbers are written to be read.** A metric groups its digits once there are five before
+  the point — `$15,418,974`, where it printed `$15418974`; `2026` stays a year — and a negative
+  one puts its sign before the prefix, `-$1,250`, not `$-1,250`. Tables and bar charts group by
+  the same rule, except in a column named like an id; and a decimal column with any fraction in
+  it writes every value to two places, so `816` and `771.40` line up as `816.00` and `771.40`.
+  A metric that wants the old digits sets `format = "plain"`. An existing app's metric text
+  changes where its number is that large; nothing else on the wire does.
+
+### Added
+
+- **Targets: are we on track?** A metric takes `target = 150000`, and the page shows "88% of
+  $150,000 target" and a bar under the number — green when met and red when not, by `better`
+  (for `"down"` a target is a budget, met at or under it), neutral without it. The server sends
+  the target already formatted as the metric is, a whole percent and the bar's fill to the
+  hundredth: what the page draws and no finer. An embed is not sent the configured target in
+  its opening frame's pane definitions either, so it learns nothing it does not show. A missed
+  target says so in words and colour even without a bar (`target = 0`). The verdict on an
+  integer is exact, with no rounding through `f64`. A `nan` or `inf` target is refused when the
+  app compiles. Wire: `View::Metric` gains `target`
+  (`TargetView`), omitted for a metric with none.
+
+- **Share what you see, and print it.** A **Share** button copies the page's link (which
+  carries the filters) or opens a phone's share sheet, and says which filters the link opens;
+  where the clipboard is refused, the link is shown selected. **Print or save as PDF** lays out
+  every section stacked and open under a header naming the app, the filters applied and the
+  time, without controls, buttons or the stats line; tabs and collapsed sections return as
+  they were afterwards, and what the viewer hid stays hidden. Hidden in embeds.
+
+- **A dashboard that reads on a phone.** Below 760px the page is one column, the panes first and
+  full width, and the views and controls fold into one **Filters & views** line that says what
+  is applied — the view on screen, or how many filters are set — and opens on a tap; choosing a
+  view folds it again. The page no longer overflows a phone's width (a 390px screen had been
+  laid out 510px wide, with the controls column still beside 250px of panes and headline
+  numbers cut off), and the stats line stays on one line. Wide screens are unchanged.
+
+- **Views: the slice you come for, one click away — and the one you open with.** A `[[view]]`
+  is a name and the control values it sets (`set = { region = "north" }`), listed above the
+  controls; choosing one sets every control at once, sending the same `set` a hand on the
+  controls would, so the server checks it the same way. Views are checked when the app
+  compiles with `Widget::accepts`, so a renamed option fails `dagpane check` naming the view
+  (`crate::preset`). Viewers save their own beside the author's, kept in their browser, and
+  can star one to **open with**: a bare address opens straight on it, in the server's first
+  pass. A link carrying filters still wins. The view matching the screen is highlighted.
+  `dagpane new` writes one. Wire: `ServerMessage::Init` gains `presets`, omitted when empty.
+
+- **"What moved since I last looked", on every metric.** A metric now says how far it has
+  come since the viewer last saw it on an earlier day — `▲ 25% since yesterday 17:42`, the
+  old value on hover. It is the viewer's own: kept in their browser per app, pane and filter,
+  never sent to the server, never compared across filters, and not kept at all in an embed.
+  Each reading is recorded under the filters its answer was computed with, not the ones on
+  screen when it lands, and two open tabs share their readings as they take them.
+  Reloading through the morning keeps comparing with yesterday rather than with ten minutes
+  ago. Neutral by default — the page cannot know that a rising cost is bad news — and
+  `better = "up"` or `"down"` colours it; `change = false` turns it off and sends nothing
+  extra. `format = "compact"` writes `15.4M`. Wire: `View::Metric` gains `number`, present
+  only where a change is shown — and never to an embed, which is sent a metric exactly as it
+  is shown (`ServerMessage::strip_metric_numbers`, applied where every frame is written).
+
+- **`dagpane new` and `dagpane run --watch`: the builder's loop, shortened.** `new <dir> --from
+  data.csv` writes a working `app.toml` chosen from the CSV's columns — a dropdown, a minimum
+  slider, headline numbers, a breakdown, a trend when there are dates, the largest rows, in
+  sections — compiled against the CSV before it is written and never over an existing
+  manifest; the CSV is referenced with a 5-minute refresh, so a file a pipeline rewrites is
+  what the page shows. `run --watch` reloads on a save of the manifest, its renderers or a local
+  source file: a save that compiles reaches open pages within a second through the reconnect a
+  page already makes when its server restarts, keeping filters and layout; one that does not is
+  printed and the last good version keeps serving, as is one that cannot read a source the
+  open pages hold rows for. A page now imports its renderer scripts again on every reconnect,
+  so a changed renderer reaches open pages after a save or a deploy. Tested through the binary: `new` over every
+  bundled dataset, each passing `check`, and a watch that takes an open socket through a good
+  save, a broken one, a fix, a CSV save and a SIGTERM. A renamed app now keeps a viewer's
+  layout in a tab that had one (at least half of the two apps' panes in common); an unrelated
+  app on the same address still starts fresh, even when it shares a generated id like `rows`. `dagpane-serve` gains `serve_on_until`, a server stopped by the caller's future.
+
+- **Sections and tabs.** `[[section]]` groups panes under a title, in the order it lists them;
+  `[app.layout] sections = "stacked" | "tabs"` shows them down the page or one at a time. A
+  section may open `collapsed`; its id is given or derived from the title. `dagpane check`
+  refuses a pane in two sections, an unknown pane id, a repeated or malformed section id, an
+  empty section, and tabs with no section to make them from — each by name. A pane no section
+  lists is drawn under "Other" rather than lost. In the page a viewer can switch tabs and
+  stacked, collapse or hide a section and reorder panes within one (arrow keys move between
+  tabs); kept with the rest of their look, in their browser. Presentation only, tested as such:
+  the same interaction on the plain and a sectioned `sales.toml` gives the same trace and patch.
+  Bar charts also stop losing their bars in a narrow pane: the label and value now give way
+  first, so a two-column bar pane still draws bars. `docs/CUSTOMISING.md` §5d.
+
+- **A dashboard's look, set by its author and changed by its viewer.** `[app.theme]` (`scheme`,
+  `density`, `accent`) and a pane's `layout = { columns, height, accent }` on a twelve-column
+  grid, checked at compile time — a colour is `#rgb` or `#rrggbb` and nothing else, since a CSS
+  value that took any string would take `url(…)`; `columns` is 1–12 and `height` 80–2000 px.
+  The page gains a **Customize** drawer: scheme, density and accent, and per pane width, height,
+  accent, visibility and order (drag on the page, or arrows in the list), kept in the browser's
+  `localStorage`, exportable as JSON or as a manifest snippet, and never sent to the server.
+  Presentation only, and tested as such: `crates/app/tests/look.rs` runs the same interaction
+  on the plain and a styled `sales.toml` and asserts the traces and patches are identical, and
+  that an app setting neither sends a byte-identical opening frame. Hidden by an `?embed=`.
+  `docs/CUSTOMISING.md` §5c.
+
+### Security
+
+- **quick-xml 0.39 → 0.42** (RUSTSEC-2026-0194, RUSTSEC-2026-0195: quadratic duplicate-attribute
+  check and unbounded namespace allocation on crafted XML). It parses a `bucket` source's S3
+  listing; the port keeps each key's text as the listing has it. A semver-compatible update of
+  the lock clears the rest of what `cargo audit` reported since 0.3.0 (`ctutils`, `thrift` via
+  parquet 58.4.2, `tokio`, `rustix`, arrow/parquet unsound notices, a yanked
+  `pin-project-lite`). `chrono` and `paste`, unmaintained and reached only through arrow and
+  parquet, are ignored with their reasons in `deny.toml`. The audit job pins cargo-deny 0.21.0
+  and cargo-audit 0.23.0 to the toolchain it runs, after an unpinned cargo-deny release needing
+  a newer rustc turned it red for a reason in neither the code nor its dependencies.
+
 ## [0.3.0] — 2026-12-05
 
 A page whose data keeps changing.

@@ -495,13 +495,22 @@ jobs:
       #
       # `deny.toml` is committed and mirrored. Without it this check has no licence allowlist
       # and would pass while asserting nothing — a control that looks like a control.
+      #
+      # Both tools are pinned, to versions whose `rust-version` the toolchain above meets. An
+      # unpinned `cargo install` takes the newest release, and the day it needs a newer rustc
+      # than the pinned one this job fails on every commit for a reason in neither the code nor
+      # its dependencies: cargo-deny 0.22.0 (rust 1.95) did exactly that to 0.3.0's run on main.
+      # Move a pin and the toolchain together.
       - name: cargo-deny
         run: |
           test -f deny.toml || { echo "::error::deny.toml is missing; the licence check would assert nothing"; exit 1; }
-          cargo install cargo-deny --locked
+          cargo install cargo-deny --version 0.21.0 --locked
           cargo deny check advisories bans licenses sources
 
       - name: cargo-audit
         run: |
-          cargo install cargo-audit --locked
-          cargo audit --deny warnings
+          cargo install cargo-audit --version 0.23.0 --locked
+          # The same two ignores as deny.toml's [advisories], for the same reasons written there:
+          # chrono and paste are unmaintained, reach the tree only through arrow and parquet, and
+          # carry no vulnerability. Keep the two lists the same.
+          cargo audit --deny warnings --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2024-0436

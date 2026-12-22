@@ -611,12 +611,31 @@ pub async fn serve_on_with(
     listener: tokio::net::TcpListener,
     options: Options,
 ) -> std::io::Result<()> {
+    serve_on_until(app, listener, options, lifecycle::stop_signal()).await
+}
+
+/// [`serve_on_with`], stopped when `until` completes instead of by the process's stop signal.
+///
+/// For a caller that stops a server in order to start another, which is what `dagpane run
+/// --watch` does when a manifest is saved. The stop is the same graceful one a signal gets:
+/// every page is told the server is **going away**, so it reconnects within half a second
+/// without backing off, keeps its filters and its viewer's layout, and draws whatever the
+/// next server sends — which is how a saved manifest reaches an open page with no reload and
+/// no code in the engine that knows a manifest can change.
+///
+/// The caller owns the signal handling as well: `until` is the only thing that stops this.
+pub async fn serve_on_until(
+    app: Arc<App>,
+    listener: tokio::net::TcpListener,
+    options: Options,
+    until: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
     let connections = Connections::new();
     let router = app_router(app, addr, options, connections.clone());
     let stopping = connections.clone();
     let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
-        lifecycle::stop_signal().await;
+        until.await;
         stopping.go_away();
     });
     connections.serve(serving.into_future(), || {}).await
@@ -1800,6 +1819,7 @@ async fn connection(
         socket,
         deadline: liveness.write_timeout,
         written: 0,
+        embedded,
     };
     let started = Instant::now();
     // Open on the newest rows the app has — unless they arrived after the token this
@@ -2159,6 +2179,10 @@ struct Wire {
     deadline: Option<Duration>,
     /// Bytes of data written so far, which the ping deadline allows a slow reader time for.
     written: u64,
+    /// An embed's page shows no change under a metric, so it is sent no metric's raw number —
+    /// see [`ServerMessage::strip_metric_numbers`]. Done here, where every frame passes, so no
+    /// path that builds a frame can forget it.
+    embedded: bool,
 }
 
 impl Wire {
@@ -2183,7 +2207,15 @@ impl Wire {
     }
 
     async fn send(&mut self, message: &ServerMessage) -> Result<(), Lost> {
-        let json = serde_json::to_string(message).map_err(|_| Lost::Socket)?;
+        let mut stripped = None;
+        if self.embedded {
+            let mut m = message.clone();
+            if m.strip_metric_numbers() {
+                stripped = Some(m);
+            }
+        }
+        let json = serde_json::to_string(stripped.as_ref().unwrap_or(message))
+            .map_err(|_| Lost::Socket)?;
         self.write(Message::Text(json.into())).await
     }
 

@@ -304,7 +304,7 @@ another origin; the air-gapped case still holds because none of the four is a th
 
 ## 8. What is checked, and what is not
 
-**Checked.** 609 tests. `crates/core/tests/oracle.rs` is the one that decides whether the
+**Checked.** 878 tests. `crates/core/tests/oracle.rs` is the one that decides whether the
 rest mean anything: 200 pseudo-random graphs from a seeded in-tree LCG, 12 interactions each,
 and after every one of the 2,400 commits both a correctness assertion against a full-recompute
 oracle and an economy assertion that the pass stayed inside the structural closure. A count

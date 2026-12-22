@@ -95,6 +95,22 @@ pub enum ServerMessage {
         /// sent before.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         renderers: Vec<String>,
+        /// The theme the page opens with. Omitted when the app set none, for the same
+        /// byte-identical-frame reason as `renderers`. Sent once, here, and never in a patch:
+        /// how a page looks cannot move when a cell does.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<crate::look::Theme>,
+        /// The page's sections and how they are drawn. Omitted for an app with none — the
+        /// byte-identical-frame rule again — and, like the theme, never in a patch.
+        /// Boxed, like `client_half`: an `Init` is sent once and every other message is far
+        /// smaller, so the enum is not made to carry this inline for all of them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        arrangement: Option<Box<crate::look::Arrangement>>,
+        /// The views the page offers above its panes. Omitted for an app with none — the
+        /// byte-identical-frame rule — and, like the theme, never in a patch. Boxed, like
+        /// `arrangement`, so the message the hot path moves is not widened to carry it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        presets: Option<Box<Vec<crate::preset::Preset>>>,
         /// What the page needs to compile and run its own half — absent unless this app
         /// declared a placement, so an app that named none sends what it always sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -239,6 +255,39 @@ pub enum ServerMessage {
     /// repaint nothing still move the view onto them, and this says how old they are, so every
     /// viewer of an app is labelled with the same age.
     SourceStatus(SourceFreshness),
+}
+
+impl ServerMessage {
+    /// Remove every exact number a metric carries beyond what it shows, for a page that is
+    /// shown no change line and so has no use for them — an embed: each view's raw
+    /// [`View::Metric::number`], and, in the opening frame, each metric pane's configured
+    /// `target`, whose drawn form arrives in the view as
+    /// [`crate::view::TargetView`]. What such a page is sent of a number is then exactly what
+    /// it shows: a metric written `15.4M` is not also sent as `15418974.0`, nor its target as
+    /// the value a percent would turn back into it. Returns whether anything was removed.
+    pub fn strip_metric_numbers(&mut self) -> bool {
+        let mut removed = false;
+        if let ServerMessage::Init { panes, .. } = self {
+            for pane in panes.iter_mut() {
+                if let crate::view::PaneKind::Metric { target, .. } = &mut pane.kind {
+                    removed |= target.take().is_some();
+                }
+            }
+        }
+        let views: &mut [PaneUpdate] = match self {
+            ServerMessage::Init { views, .. } => views,
+            ServerMessage::Patch { panes, .. }
+            | ServerMessage::Reloaded { panes, .. }
+            | ServerMessage::Refreshed { panes, .. } => panes,
+            _ => return removed,
+        };
+        for update in views {
+            if let View::Metric { number, .. } = &mut update.view {
+                removed |= number.take().is_some();
+            }
+        }
+        removed
+    }
 }
 
 /// Where one source stands: the version being served, when it was read, and whether the last

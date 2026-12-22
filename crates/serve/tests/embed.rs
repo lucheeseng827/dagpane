@@ -624,3 +624,111 @@ fn urlencode(text: &str) -> String {
         })
         .collect()
 }
+
+/// A metric's raw `number` is for the page's "since you last looked" line, which an embed does
+/// not draw — so an embed is sent what it shows and nothing finer, on the opening frame and on
+/// every patch, while a signed-in page on the host gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embed_is_sent_a_metric_as_it_is_shown_and_not_its_raw_number() {
+    let (idp, minter) = (Key::new(), Key::new());
+    let (_dir, addr) = start(&idp, Some(&minter)).await;
+    let number = |frame: &serde_json::Value, pane: &str| {
+        ["views", "panes"]
+            .iter()
+            .filter_map(|field| frame[*field].as_array())
+            .flatten()
+            .find(|u| u["id"] == pane)
+            .map(|u| u["view"].get("number").cloned())
+    };
+
+    let signed_in = idp.sign(serde_json::json!({
+        "sub": "alice", "iss": "https://idp.test", "aud": "dagpane", "exp": now() + 300,
+    }));
+    let (_page, init) = open(addr, &format!("dagpane, dagpane.auth.{signed_in}"))
+        .await
+        .expect("a signed-in page opens");
+    assert!(
+        matches!(number(&init, "total"), Some(Some(_))),
+        "the host's own page is sent the number: {init}"
+    );
+
+    let token = embed_token(&minter, "shop.test", "south");
+    let (mut embed, init) = open(addr, &format!("dagpane, dagpane.embed.{token}"))
+        .await
+        .expect("an embed opens");
+    assert_eq!(shown(&init, "total").as_deref(), Some("20"), "{init}");
+    assert_eq!(number(&init, "total"), Some(None), "{init}");
+    embed
+        .send(Message::Text(
+            serde_json::json!({ "type": "set", "seq": 1, "values": {
+                "floor": { "kind": "float", "v": 7.0 },
+            }})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let patch = next(&mut embed).await;
+    assert_eq!(shown(&patch, "floor").as_deref(), Some("7"), "{patch}");
+    assert_eq!(number(&patch, "floor"), Some(None), "{patch}");
+}
+
+/// A metric's configured `target` is an exact number too, and it rides the opening frame's pane
+/// definitions: an embed is told the target only as it is drawn — in the view's `target` — and
+/// a signed-in page on the host is told it as configured.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_embed_is_told_a_target_only_as_it_is_drawn() {
+    let (idp, minter) = (Key::new(), Key::new());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sales.csv"),
+        "region,amount\nnorth,10\nsouth,20\nnorth,5\n",
+    )
+    .unwrap();
+    let manifest = MANIFEST.replace(
+        "metric = { label = \"Total\" }",
+        "metric = { label = \"Total\", target = 40, better = \"up\" }",
+    );
+    assert_ne!(
+        manifest, MANIFEST,
+        "the fixture has the pane this test means"
+    );
+    let (_dir, addr) = serve(dir, &manifest, &idp, Some(&minter)).await;
+    let pane = |init: &serde_json::Value| {
+        init["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "total")
+            .cloned()
+            .unwrap()
+    };
+    let drawn = |init: &serde_json::Value| {
+        init["views"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["id"] == "total")
+            .map(|u| u["view"]["target"].clone())
+            .unwrap()
+    };
+
+    let signed_in = idp.sign(serde_json::json!({
+        "sub": "alice", "iss": "https://idp.test", "aud": "dagpane", "exp": now() + 300,
+    }));
+    let (_page, init) = open(addr, &format!("dagpane, dagpane.auth.{signed_in}"))
+        .await
+        .expect("a signed-in page opens");
+    assert_eq!(pane(&init)["target"], 40.0, "{init}");
+
+    let token = embed_token(&minter, "shop.test", "south");
+    let (_embed, init) = open(addr, &format!("dagpane, dagpane.embed.{token}"))
+        .await
+        .expect("an embed opens");
+    assert!(pane(&init).get("target").is_none(), "{init}");
+    assert_eq!(
+        drawn(&init),
+        serde_json::json!({ "text": "40", "percent": "50%", "fill": 0.5, "met": false }),
+        "{init}"
+    );
+}

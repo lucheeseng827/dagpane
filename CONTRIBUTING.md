@@ -3,7 +3,7 @@
 ## The short version
 
 ```console
-$ cargo test --workspace                       # default features: 746 tests on this checkout
+$ cargo test --workspace                       # default features: 878 tests on this checkout
 $ cargo test -p dagpane-core                   # the whole reactive semantics, no browser
 $ cargo test -p dagpane-serve --test socket    # the real wire, over a real socket
 $ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings

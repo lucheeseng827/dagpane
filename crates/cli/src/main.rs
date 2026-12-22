@@ -23,8 +23,10 @@ mod domain;
 mod explain;
 mod export;
 mod graph;
+mod new;
 mod origin;
 mod refresh;
+mod watch;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -351,6 +353,10 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
+        Command::New { dir, from, title } => {
+            println!("{}", new::run(&dir, &from, title.as_deref())?);
+            Ok(())
+        }
         Command::Check { app, embed_lock } => {
             // Said before anything is read, so a source that cannot be reached from here — a
             // database only the server can see — is still warned about. A manifest that does not
@@ -551,9 +557,13 @@ fn run(cli: Cli) -> Result<(), String> {
             app,
             port,
             host,
+            watch,
             liveness: liveness_args,
             auth: auth_args,
         } => {
+            // Under `--watch`, how the files looked *before* the compile: a save made while it
+            // runs is then a change from this, and reloads, rather than the starting point.
+            let before = watch.then(|| watch::before(&app));
             let compiled = Arc::new(load(&app)?);
             let addr: std::net::SocketAddr = format!("{host}:{port}")
                 .parse()
@@ -594,6 +604,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     eprintln!("{warning}");
                 }
                 println!("dagpane: http://{bound}");
+                if let Some(before) = before {
+                    let options =
+                        move || serving(app_name.clone(), door.clone(), Vec::new(), liveness);
+                    return watch::serve_watching(app, compiled, before, listener, options).await;
+                }
                 dagpane_serve::serve_on_with(
                     compiled,
                     listener,
