@@ -1,0 +1,472 @@
+# EVERYONE — "which chart, and what do I write to get it?"
+#
+# All twenty, over the files in `data/`, to look at and to copy from.
+# Every chart here is a cell that makes a small table and one line that draws it. Find the picture
+# you want on the page, look for its title below, and take the two. `docs/CHARTS.md` has every word.
+#
+# The mechanic: `region` reaches the charts of `weekly_view` and nothing else. Choose one, and those
+# are drawn again while the cells of all the others are not even looked at. `north` keeps its colour
+# when it is alone, because a colour belongs to a name and not to a place in a list.
+
+[app]
+title = "Chart gallery"
+subtitle = "Twenty charts over the example data, and what one word does"
+
+[[source]]
+name = "weekly"
+csv = "../data/weekly_metrics.csv"
+
+[[source]]
+name = "campaigns"
+csv = "../data/campaigns.csv"
+
+[[source]]
+name = "accounts"
+csv = "../data/accounts.csv"
+
+[[source]]
+name = "events"
+csv = "../data/web_events.csv"
+
+[[source]]
+name = "services"
+csv = "../data/service_slo.csv"
+
+[[source]]
+name = "builds"
+csv = "../data/ci_builds.csv"
+
+[[source]]
+name = "runs"
+csv = "../data/pipeline_runs.csv"
+
+[[source]]
+name = "nodes"
+csv = "../data/nodes.csv"
+
+[[source]]
+name = "queries"
+csv = "../data/warehouse_queries.csv"
+
+[[source]]
+name = "orders"
+csv = "../data/orders.csv"
+
+[[source]]
+name = "bridge"
+csv = "../data/bridge.csv"
+
+[[input]]
+name = "region"
+label = "Region"
+select = { options = ["all", "north", "south", "east", "west"], default = "all" }
+
+[[section]]
+title = "Along time"
+panes = ["line", "area", "stacked-area", "column", "stacked-column", "combo", "calendar"]
+
+[[section]]
+title = "Side by side"
+panes = ["bar", "radar", "histogram", "scatter", "heatmap"]
+
+[[section]]
+title = "Parts of a whole"
+panes = ["pie", "donut", "radial", "gauge", "treemap"]
+
+[[section]]
+title = "From one to the next"
+panes = ["waterfall", "funnel", "sankey"]
+
+[[section]]
+title = "What one word does"
+panes = ["curve", "stack", "color", "gradient", "hatched", "highlight", "provisional", "top", "brush", "together"]
+
+# ── along time ────────────────────────────────────────────────────────────────────────
+
+[[cell]]
+name = "weekly_view"
+from = "weekly"
+[[cell.step]]
+filter = { column = "region", op = "eq", param = "region", skip_when = "all" }
+
+[[cell]]
+name = "revenue_by_segment"
+from = "weekly_view"
+[[cell.step]]
+group_by = { by = ["week", "segment"], agg = [{ column = "revenue", agg = "sum", as = "revenue" }] }
+
+[[pane]]
+id = "line"
+cell = "revenue_by_segment"
+title = "Line: revenue by segment"
+layout = { columns = 8 }
+chart = { kind = "line", x = "week", y = "revenue", by = "segment", prefix = "$" }
+
+[[cell]]
+name = "signups_by_day"
+from = "campaigns"
+[[cell.step]]
+group_by = { by = ["day"], agg = [{ column = "signups", agg = "sum", as = "signups" }] }
+
+[[pane]]
+id = "area"
+cell = "signups_by_day"
+title = "Area: sign-ups a day"
+layout = { columns = 4 }
+chart = { kind = "area", x = "day", y = "signups" }
+
+[[cell]]
+name = "spend_by_channel"
+from = "campaigns"
+[[cell.step]]
+group_by = { by = ["day", "channel"], agg = [{ column = "spend", agg = "sum", as = "spend" }] }
+
+[[pane]]
+id = "stacked-area"
+cell = "spend_by_channel"
+title = "Stacked area: ad spend"
+layout = { columns = 4 }
+chart = { kind = "area", x = "day", y = "spend", by = "channel", stack = true, prefix = "$" }
+
+[[cell]]
+name = "accounts_by_week"
+from = "weekly_view"
+[[cell.step]]
+group_by = { by = ["week"], agg = [
+  { column = "new_accounts", agg = "sum", as = "new" },
+  { column = "churned_accounts", agg = "sum", as = "lost" },
+] }
+
+[[pane]]
+id = "column"
+cell = "accounts_by_week"
+title = "Column: new accounts"
+layout = { columns = 4 }
+chart = { kind = "column", x = "week", y = "new" }
+
+[[cell]]
+name = "revenue_by_region"
+from = "weekly_view"
+[[cell.step]]
+filter = { column = "week_index", op = "gt", value = 14 }
+[[cell.step]]
+group_by = { by = ["week", "region"], agg = [{ column = "revenue", agg = "sum", as = "revenue" }] }
+
+[[pane]]
+id = "stacked-column"
+cell = "revenue_by_region"
+title = "Stacked column: revenue"
+layout = { columns = 4 }
+chart = { kind = "column", x = "week", y = "revenue", by = "region", stack = true, prefix = "$" }
+
+[[pane]]
+id = "combo"
+cell = "accounts_by_week"
+title = "Combo: accounts won and lost"
+layout = { columns = 6 }
+chart = { kind = "combo", x = "week", y = "new", line = "lost" }
+
+[[cell]]
+name = "refunds_by_day"
+from = "orders"
+[[cell.step]]
+filter = { column = "status", op = "eq", value = "refunded" }
+[[cell.step]]
+group_by = { by = ["day"], agg = [{ agg = "count", as = "refunds" }] }
+
+[[pane]]
+id = "calendar"
+cell = "refunds_by_day"
+title = "Calendar: refunds a day"
+layout = { columns = 6 }
+chart = { kind = "calendar", x = "day", y = "refunds" }
+
+# ── side by side ──────────────────────────────────────────────────────────────────────
+
+[[cell]]
+name = "cost_by_team"
+from = "queries"
+[[cell.step]]
+group_by = { by = ["team"], agg = [{ column = "cost_usd", agg = "sum", as = "cost" }] }
+[[cell.step]]
+sort = { column = "cost", descending = true }
+
+[[pane]]
+id = "bar"
+cell = "cost_by_team"
+title = "Bar: query cost by team"
+layout = { columns = 4 }
+chart = { kind = "bar", x = "team", y = "cost", prefix = "$" }
+
+[[cell]]
+name = "budget_by_service"
+from = "services"
+[[cell.step]]
+derive = { name = "when", expr = "if(day_index < 14, 'first two weeks', 'last two weeks')" }
+[[cell.step]]
+group_by = { by = ["service", "when"], agg = [{ column = "budget_burn_pct", agg = "mean", as = "burned" }] }
+
+[[pane]]
+id = "radar"
+cell = "budget_by_service"
+title = "Radar: error budget used"
+layout = { columns = 4 }
+chart = { kind = "radar", x = "service", y = "burned", by = "when", suffix = "%", decimals = 0 }
+
+[[pane]]
+id = "histogram"
+cell = "builds"
+title = "Histogram: build times"
+layout = { columns = 4 }
+chart = { kind = "histogram", x = "duration_sec", suffix = " s", y_title = "builds" }
+
+[[cell]]
+name = "campaign_totals"
+from = "campaigns"
+[[cell.step]]
+group_by = { by = ["channel", "campaign"], agg = [
+  { column = "spend", agg = "sum", as = "spend" },
+  { column = "clicks", agg = "sum", as = "clicks" },
+  { column = "signups", agg = "sum", as = "signups" },
+] }
+[[cell.step]]
+sort = { column = "spend", descending = true }
+
+[[pane]]
+id = "scatter"
+cell = "campaign_totals"
+title = "Scatter: spend and sign-ups"
+layout = { columns = 5 }
+
+[pane.chart]
+kind = "scatter"
+x = "spend"
+y = "signups"
+by = "channel"
+size = "clicks"
+name = "campaign"
+x_title = "Spend"
+y_title = "Sign-ups"
+
+[[cell]]
+name = "hours_late"
+from = "runs"
+[[cell.step]]
+group_by = { by = ["day", "pipeline"], agg = [{ column = "hours_late", agg = "max", as = "hours" }] }
+
+[[pane]]
+id = "heatmap"
+cell = "hours_late"
+title = "Heatmap: hours late, by pipeline"
+layout = { columns = 7 }
+chart = { kind = "heatmap", x = "day", by = "pipeline", y = "hours", suffix = " h" }
+
+# ── parts of a whole ──────────────────────────────────────────────────────────────────
+
+[[cell]]
+name = "revenue_by_plan"
+from = "accounts"
+[[cell.step]]
+group_by = { by = ["plan"], agg = [{ column = "monthly_revenue", agg = "sum", as = "revenue" }] }
+[[cell.step]]
+sort = { column = "revenue", descending = true }
+
+[[pane]]
+id = "pie"
+cell = "revenue_by_plan"
+title = "Pie: revenue by plan"
+layout = { columns = 4 }
+chart = { kind = "pie", x = "plan", y = "revenue", prefix = "$" }
+
+[[cell]]
+name = "signups_by_channel"
+from = "campaigns"
+[[cell.step]]
+group_by = { by = ["channel"], agg = [{ column = "signups", agg = "sum", as = "signups" }] }
+[[cell.step]]
+sort = { column = "signups", descending = true }
+
+[[pane]]
+id = "donut"
+cell = "signups_by_channel"
+title = "Donut: sign-ups by channel"
+layout = { columns = 4 }
+chart = { kind = "donut", x = "channel", y = "signups", y_title = "sign-ups" }
+
+[[cell]]
+name = "pods_by_pool"
+from = "nodes"
+[[cell.step]]
+group_by = { by = ["pool"], agg = [
+  { column = "pods", agg = "sum", as = "pods" },
+  { column = "pod_capacity", agg = "sum", as = "room" },
+] }
+[[cell.step]]
+derive = { name = "full", expr = "pods / room * 100" }
+
+[[pane]]
+id = "radial"
+cell = "pods_by_pool"
+title = "Radial: how full each pool is"
+layout = { columns = 4 }
+chart = { kind = "radial", x = "pool", y = "full", max = 100, suffix = "%", decimals = 0 }
+
+[[cell]]
+name = "pass_rate"
+from = "builds"
+[[cell.step]]
+derive = { name = "passed", expr = "if(status == 'passed', 100, 0)" }
+[[cell.step]]
+group_by = { agg = [{ column = "passed", agg = "mean", as = "rate" }] }
+[[cell.step]]
+scalar = { column = "rate" }
+
+[[pane]]
+id = "gauge"
+cell = "pass_rate"
+title = "Gauge: builds that pass"
+layout = { columns = 4 }
+
+[pane.chart]
+kind = "gauge"
+max = 100
+suffix = "%"
+decimals = 0
+marks = [
+  { y = [0, 80], label = "Poor", color = "bad" },
+  { y = [80, 95], label = "Fair", color = "yellow" },
+  { y = [95, 100], label = "Good", color = "good" },
+]
+
+[[pane]]
+id = "treemap"
+cell = "campaign_totals"
+title = "Treemap: spend by campaign"
+layout = { columns = 8 }
+chart = { kind = "treemap", x = "campaign", y = "spend", by = "channel", prefix = "$", format = "compact" }
+
+# ── from one to the next ──────────────────────────────────────────────────────────────
+
+[[pane]]
+id = "waterfall"
+cell = "bridge"
+title = "Waterfall: from July to August"
+layout = { columns = 7 }
+chart = { kind = "waterfall", x = "step", y = "amount", totals = ["July", "August"], prefix = "$", format = "compact" }
+
+[[cell]]
+name = "sessions_by_step"
+from = "events"
+[[cell.step]]
+group_by = { by = ["step_order", "step"], agg = [{ column = "sessions", agg = "sum", as = "sessions" }] }
+[[cell.step]]
+sort = { column = "step_order" }
+
+[[pane]]
+id = "funnel"
+cell = "sessions_by_step"
+title = "Funnel: from a visit to a subscription"
+layout = { columns = 5 }
+chart = { kind = "funnel", x = "step", y = "sessions" }
+
+[[cell]]
+name = "revenue_flows"
+from = "accounts"
+[[cell.step]]
+group_by = { by = ["region", "plan", "segment"], agg = [{ column = "monthly_revenue", agg = "sum", as = "revenue" }] }
+
+[[pane]]
+id = "sankey"
+cell = "revenue_flows"
+title = "Sankey: where revenue comes from"
+chart = { kind = "sankey", x = ["region", "plan", "segment"], y = "revenue", prefix = "$", format = "compact" }
+
+# ── what one word does ────────────────────────────────────────────────────────────────
+#
+# The same tables again, and in each title the word that was added.
+
+[[pane]]
+id = "curve"
+cell = "signups_by_day"
+title = "Curve: smooth"
+layout = { columns = 4 }
+chart = { kind = "area", x = "day", y = "signups", curve = "smooth" }
+
+[[pane]]
+id = "stack"
+cell = "spend_by_channel"
+title = "Stack: percent"
+layout = { columns = 4 }
+chart = { kind = "area", x = "day", y = "spend", by = "channel", stack = "percent", prefix = "$" }
+
+[[pane]]
+id = "color"
+cell = "signups_by_day"
+title = "Color: blue to magenta"
+layout = { columns = 4 }
+chart = { kind = "line", x = "day", y = "signups", color = ["blue", "magenta"] }
+
+[[pane]]
+id = "gradient"
+cell = "accounts_by_week"
+title = "Fill: gradient"
+layout = { columns = 4 }
+chart = { kind = "column", x = "week", y = "new", fill = "gradient" }
+
+[[pane]]
+id = "hatched"
+cell = "cost_by_team"
+title = "Fill: hatched"
+layout = { columns = 4 }
+chart = { kind = "bar", x = "team", y = "cost", prefix = "$", fill = "hatched" }
+
+[[pane]]
+id = "highlight"
+cell = "accounts_by_week"
+title = "Highlight: max"
+layout = { columns = 4 }
+chart = { kind = "column", x = "week", y = "new", highlight = "max" }
+
+[[pane]]
+id = "provisional"
+cell = "signups_by_day"
+title = "Provisional: true"
+layout = { columns = 4 }
+chart = { kind = "line", x = "day", y = "signups", provisional = true }
+
+[[pane]]
+id = "top"
+cell = "campaign_totals"
+title = "Top: 5"
+layout = { columns = 4 }
+chart = { kind = "bar", x = "campaign", y = "spend", prefix = "$", top = 5 }
+
+[[pane]]
+id = "brush"
+cell = "signups_by_day"
+title = "Brush: true"
+layout = { columns = 4 }
+chart = { kind = "column", x = "day", y = "signups", brush = true }
+
+# And several of them on one chart, written as a table of its own.
+[[pane]]
+id = "together"
+cell = "spend_by_channel"
+title = "Several together"
+layout = { columns = 12, height = 380 }
+
+[pane.chart]
+kind = "column"
+x = "day"
+y = "spend"
+by = "channel"
+stack = true
+order = ["search", "email", "social", "partner"]
+prefix = "$"
+y_title = "Spend a day"
+marks = [
+  { y = 30000, label = "Budget" },
+  { x = ["2026-08-17", "2026-08-21"], label = "Launch week" },
+]
+series.email = "violet"
+series.partner = { color = "grey", label = "Partners", fill = "hatched" }

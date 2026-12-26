@@ -29,6 +29,13 @@
 //! residency map. The first viewer after a quiet spell is shown what was last read and checks
 //! at once, so a stale page is corrected within one read rather than within one interval.
 //!
+//! **A source read from a store of snapshots is read here like any other, and says more.** What
+//! this process reads is a copy that a worker keeps, so how old its rows are and whether anything
+//! is wrong with them are the origin's to say and the worker's to pass on
+//! ([`Source::upstream`](dagpane_app::Source::upstream)). A page and `/metrics` show those, and not
+//! when this process last asked the store. Asking costs one small request, so it is made at least
+//! every thirty seconds, and before the first viewer back sees anything.
+//!
 //! **A refresh changes rows, never their shape**, and a refusal keeps the rows the app had —
 //! see `dagpane_app::refresh::read`. Every refusal and every failure is printed: a dashboard
 //! that has quietly stopped refreshing is the failure this module most needs to make visible.
@@ -38,14 +45,31 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use dagpane_app::refresh::{read, RefreshOutcome, SourceRefresh};
-use dagpane_app::{App, FailureReason, Label, SourceFreshness, SourceLabel, SourceState, Version};
+use dagpane_app::{
+    App, BoundSource, FailureReason, Label, SourceError, SourceFreshness, SourceLabel, SourceState,
+    Upstream, UpstreamFailure, Version,
+};
 use dagpane_auth::Viewer;
-use dagpane_host::{AppKey, Footprint, Host, SharedBaseline};
+use dagpane_host::{AppKey, AppSlot, Footprint, Host, SharedBaseline};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::metrics::{Check, SourceCounters, Standing, Standings};
+
 /// How far off "never" is, for a deadline the clock cannot reach: thirty years.
 const FOR_GOOD: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
+/// The longest a source read from a store of snapshots goes unchecked while somebody is viewing,
+/// however long its manifest's interval is. The interval is how often the *origin* is read, and a
+/// replica that waited as long again would show an hourly source up to an hour later than the
+/// worker published it — for want of one small request.
+const COPY_CHECKED_EVERY: Duration = Duration::from_secs(30);
+
+/// How long the first viewer back waits for the sources read from a store of snapshots. Long
+/// enough for a small request to a store that is well and for the rows of most dashboards, and
+/// short enough that a store that is not leaves them looking at the rows of last time rather than
+/// at nothing.
+const FIRST_LOOK: Duration = Duration::from_secs(2);
 
 /// One app's data as it stands now: what a connection opens on, and what it moves onto when the
 /// data is refreshed.
@@ -77,34 +101,64 @@ fn unix_ms(at: SystemTime) -> u64 {
 /// again: the version it holds, read `as_of` — or `None` when that was not recorded — and
 /// nothing failing; or, for a source the app was compiled without rows for, no version, no
 /// age, and failing for the reason its first read gave.
+///
+/// A copy that somebody else keeps up to date was read when they read it, and is failing while
+/// they cannot, whatever this process has to say about its own read.
 fn standing_of(app: &App, as_of: Option<SystemTime>) -> Arc<Vec<SourceFreshness>> {
     let now = unix_ms(SystemTime::now());
     Arc::new(
         app.sources
             .iter()
-            .map(|b| match &b.unread {
-                None => SourceFreshness {
-                    source: b.cell.clone(),
-                    version: Some(b.loaded_version.to_string()),
-                    as_of_unix_ms: as_of.map(unix_ms),
-                    every_secs: b.refresh_secs,
-                    state: SourceState::Ok,
-                    label: b.loaded_label.as_ref().map(SourceLabel::from),
-                },
-                Some(error) => SourceFreshness {
-                    source: b.cell.clone(),
-                    version: None,
-                    as_of_unix_ms: None,
-                    every_secs: b.refresh_secs,
-                    state: SourceState::Failing {
-                        since_unix_ms: now,
-                        reason: FailureReason::of(error),
+            .map(|b| {
+                let upstream = b.source.upstream();
+                match &b.unread {
+                    None => SourceFreshness {
+                        source: b.cell.clone(),
+                        version: Some(b.loaded_version.to_string()),
+                        as_of_unix_ms: match &upstream {
+                            Some(upstream) => upstream.read_unix_ms,
+                            None => as_of.map(unix_ms),
+                        },
+                        every_secs: b.refresh_secs,
+                        state: upstream
+                            .and_then(|u| u.failing)
+                            .map_or(SourceState::Ok, |failing| state_of(&failing)),
+                        label: b.loaded_label.as_ref().map(SourceLabel::from),
                     },
-                    label: None,
-                },
+                    Some(error) => SourceFreshness {
+                        source: b.cell.clone(),
+                        version: None,
+                        as_of_unix_ms: None,
+                        every_secs: b.refresh_secs,
+                        state: never_read(upstream).map_or_else(
+                            || SourceState::Failing {
+                                since_unix_ms: now,
+                                reason: FailureReason::of(error),
+                            },
+                            |failing| state_of(&failing),
+                        ),
+                        label: None,
+                    },
+                }
             })
             .collect(),
     )
+}
+
+/// What a page is told of an origin that cannot be read.
+fn state_of(failing: &UpstreamFailure) -> SourceState {
+    SourceState::Failing {
+        since_unix_ms: failing.since_unix_ms,
+        reason: FailureReason::of(&failing.error),
+    }
+}
+
+/// Why nobody has ever read an origin, where that is why this process has no rows of it: that it
+/// has found no copy is only what follows.
+fn never_read(upstream: Option<Upstream>) -> Option<UpstreamFailure> {
+    upstream
+        .filter(|u| u.read_unix_ms.is_none())
+        .and_then(|u| u.failing)
 }
 
 /// `standing` after one source's read failed for `reason` at `at`. A source already failing
@@ -141,6 +195,13 @@ fn answered(standing: &mut [SourceFreshness], cell: &str, read: Option<Read<'_>>
             f.as_of_unix_ms = Some(at);
             f.label = label.map(SourceLabel::from);
         }
+    }
+}
+
+/// `standing` after a source was found in the state its origin is in: see [`state_of`].
+fn stands(standing: &mut [SourceFreshness], cell: &str, state: SourceState) {
+    if let Some(f) = standing.iter_mut().find(|f| f.source == cell) {
+        f.state = state;
     }
 }
 
@@ -239,6 +300,19 @@ pub(crate) enum Scope {
     Admission(AppKey, u64),
 }
 
+impl Scope {
+    /// The app's name as a metric labels it: the id `dagpane host` routes on, or the name
+    /// `dagpane serve` took from the manifest's file. `app` for a caller that gave none, which is
+    /// what the command line falls back to as well.
+    fn app(&self) -> &str {
+        match self {
+            Scope::Single(name) if name.is_empty() => "app",
+            Scope::Single(name) => name,
+            Scope::Admission(key, _) => key.app_id.as_str(),
+        }
+    }
+}
+
 impl std::fmt::Display for Scope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -263,6 +337,9 @@ struct Live {
     /// False from the moment one starts until that first read is published; every viewer that
     /// subscribes meanwhile waits on it, not only the one that started the schedule.
     ready: watch::Receiver<bool>,
+    /// When the rows this copy of the app was compiled with were read. The age of a source whose
+    /// standing gives none, because nothing has read other rows since.
+    loaded_at: std::time::Instant,
 }
 
 /// A ready flag already raised: an entry whose schedule has nothing to read first, or none yet.
@@ -283,6 +360,12 @@ pub(crate) struct Schedules {
     /// The sources already said to give no version — see [`first_unversioned`]. Locked after
     /// `live` when at all, never before; emptied of a schedule's sources when it stops.
     unversioned: Mutex<HashSet<(Scope, String)>>,
+    /// What each check of a source came to, for `/metrics`. Its lock is its own and is taken
+    /// with none of these held.
+    checks: Arc<SourceCounters>,
+    /// One moment by both clocks, for saying when a copy of an app was loaded: see
+    /// [`Schedules::unix_ms_at`].
+    epoch: (std::time::Instant, SystemTime),
 }
 
 /// Where the sources of each app whose schedule stopped stood when it stopped, so the next
@@ -318,6 +401,11 @@ impl Left {
         }
     }
 
+    /// What it remembers of `scope`, left where it is.
+    fn peek(&self, scope: &Scope) -> Option<&Arc<Vec<SourceFreshness>>> {
+        self.standing.get(scope)
+    }
+
     fn recall(&mut self, scope: &Scope) -> Option<Arc<Vec<SourceFreshness>>> {
         let standing = self.standing.remove(scope)?;
         self.order.retain(|s| s != scope);
@@ -330,8 +418,14 @@ impl Schedules {
     ///
     /// The app was read moments ago, by the command that started this process, so its rows are
     /// labelled as of now.
-    pub(crate) fn single(app: Arc<App>, name: &str) -> Arc<Schedules> {
-        let standing = standing_of(&app, Some(SystemTime::now()));
+    pub(crate) fn single(app: Arc<App>, name: &str, checks: Arc<SourceCounters>) -> Arc<Schedules> {
+        let scope = Scope::Single(name.to_string());
+        let (loaded_at, now) = (std::time::Instant::now(), SystemTime::now());
+        first_reads(&checks, &scope, &app, unix_ms(now));
+        let standing = standing_of(&app, Some(now));
+        for line in copies_failing(&scope, &app) {
+            warn!("{line}");
+        }
         let (tx, _) = watch::channel(Arc::new(Generation {
             app,
             lease: None,
@@ -342,23 +436,60 @@ impl Schedules {
             running: false,
             keep: true,
             ready: raised(),
+            loaded_at,
         };
         Arc::new(Schedules {
-            live: Mutex::new(HashMap::from([(Scope::Single(name.to_string()), live)])),
+            live: Mutex::new(HashMap::from([(scope, live)])),
             host: None,
             left: Mutex::default(),
             unversioned: Mutex::default(),
+            checks,
+            epoch: (loaded_at, now),
         })
     }
 
     /// For `host`: the fleet's apps, kept current while somebody is viewing them.
-    pub(crate) fn hosted(host: Arc<Host>) -> Arc<Schedules> {
+    pub(crate) fn hosted(host: Arc<Host>, checks: Arc<SourceCounters>) -> Arc<Schedules> {
         Arc::new(Schedules {
             live: Mutex::new(HashMap::new()),
             host: Some(host),
             left: Mutex::default(),
             unversioned: Mutex::default(),
+            checks,
+            epoch: (std::time::Instant::now(), SystemTime::now()),
         })
+    }
+
+    /// Count what `slot`'s sources were read as when it was compiled. Called once per admission,
+    /// by the open that compiled it.
+    pub(crate) fn compiled(&self, slot: &AppSlot) {
+        let scope = Scope::Admission(slot.key.clone(), slot.admission);
+        let at = self.unix_ms_at(slot.loaded_at);
+        first_reads(&self.checks, &scope, &slot.app, at);
+        if !slot.app.sources.iter().any(|b| b.source.is_copy()) {
+            return;
+        }
+        for line in copies_failing(&scope, &slot.app) {
+            warn!("{line}");
+        }
+        // Worked out now and kept, not when somebody asks. A copy's worker says by when it will
+        // have written again, and an app whose page was opened and nobody stayed to view is not
+        // looked at again: asked later, it would seem that the worker had stopped, when it is this
+        // process that has not been listening.
+        let standing = standing_of(&slot.app, None);
+        self.left.lock().expect("left").remember(scope, standing);
+    }
+
+    /// What the wall clock said at `at`, in milliseconds since the Unix epoch.
+    ///
+    /// The host keeps the moment it loaded an app as an [`std::time::Instant`], which no clock
+    /// change can move and nobody outside the process can read. Worked out from one pair of
+    /// readings kept for the life of the process, so that asked twice about one moment it says
+    /// one thing: a timestamp that wandered by a millisecond from scrape to scrape would look
+    /// like data that keeps arriving.
+    fn unix_ms_at(&self, at: std::time::Instant) -> u64 {
+        let (instant, wall) = self.epoch;
+        unix_ms(wall + at.saturating_duration_since(instant))
     }
 
     /// The newest generation of `run`'s or `serve`'s one app.
@@ -368,8 +499,9 @@ impl Schedules {
     }
 
     /// Subscribe a connection that has just opened `opened` under `scope`, starting the
-    /// schedule if it is not running. `viewer` is whoever the front door admitted, whose token
-    /// bounds how long the connection is moved onto new rows — see [`Feed`].
+    /// schedule if it is not running. `loaded_at` is when that copy of the app was compiled.
+    /// `viewer` is whoever the front door admitted, whose token bounds how long the connection is
+    /// moved onto new rows — see [`Feed`].
     ///
     /// `None` for an app none of whose sources has a `refresh_secs`: there is nothing to keep
     /// current, so there is no channel to wait on and no task to run.
@@ -388,7 +520,9 @@ impl Schedules {
     /// them after would show the first viewer back the snapshot the window filled past, the very
     /// staleness the rule exists to avoid. Pulled sources are not waited for: a read of theirs
     /// can take as long as a server takes to answer, and the schedule's first tick, made at once,
-    /// brings them.
+    /// brings them. Sources read from a store of snapshots are waited for, but for [`FIRST_LOOK`]
+    /// and no longer: somebody has read them already, and a page that opened on yesterday's rows
+    /// with today's one small request away would be wrong for no reason.
     ///
     /// **That read is the schedule's, and every viewer waits for it.** The task is spawned
     /// before anything here awaits, and reads the pushed sources as its first act: a viewer who
@@ -400,12 +534,13 @@ impl Schedules {
         self: &Arc<Self>,
         scope: Scope,
         opened: &Arc<App>,
+        loaded_at: std::time::Instant,
         viewer: Option<Viewer>,
     ) -> Option<Feed> {
         if !opened.sources.iter().any(|s| s.refresh_secs.is_some()) {
             return None;
         }
-        let (generations, starting, mut ready) = self.entry(&scope, opened);
+        let (generations, starting, mut ready) = self.entry(&scope, opened, loaded_at);
         if let Some((tx, raise)) = starting {
             tokio::spawn(start(Arc::clone(self), scope.clone(), tx, raise));
         }
@@ -427,6 +562,7 @@ impl Schedules {
         &self,
         scope: &Scope,
         opened: &Arc<App>,
+        loaded_at: std::time::Instant,
     ) -> (
         watch::Receiver<Arc<Generation>>,
         Option<(Arc<watch::Sender<Arc<Generation>>>, watch::Sender<bool>)>,
@@ -443,8 +579,8 @@ impl Schedules {
                 source_bytes: Footprint::of(opened).source_bytes,
             });
             // Where the sources stood when this app's last schedule stopped, if one did and it is
-            // remembered. Otherwise when the resident rows were read is not recorded — at
-            // admission — so they carry no age until this schedule reads them.
+            // remembered. Otherwise a page is told no age for the rows the app was compiled with,
+            // until this schedule reads others; `/metrics` has when they were loaded.
             let standing = self
                 .left
                 .lock()
@@ -461,15 +597,17 @@ impl Schedules {
                 running: false,
                 keep: false,
                 ready: raised(),
+                loaded_at,
             }
         });
         let generations = entry.tx.subscribe();
         let starting = (!entry.running).then(|| {
             entry.running = true;
-            // Lowered only when there is something to read first: an app with no pushed source
-            // opens at once, as it always has.
-            let pushes = opened.sources.iter().any(|b| b.push.is_some());
-            let (raise, ready) = watch::channel(!pushes);
+            // Lowered only when there is something to read first: an app with no pushed source, and
+            // none in a store of snapshots, opens at once, as it always has.
+            let first =
+                opened.sources.iter().any(|b| b.push.is_some()) || !copies(opened).is_empty();
+            let (raise, ready) = watch::channel(!first);
             entry.ready = ready;
             (Arc::clone(&entry.tx), raise)
         });
@@ -533,8 +671,166 @@ impl Schedules {
     }
 }
 
+/// One copy of an app, as [`Schedules::standings`] finds it.
+struct Copy {
+    app: Arc<App>,
+    standing: Arc<Vec<SourceFreshness>>,
+    loaded_at: std::time::Instant,
+    running: bool,
+}
+
+/// Where every source of every app held here stands: what `/metrics` shows of them.
+///
+/// Read from the generation each schedule last published — the same rows and the same standing
+/// its viewers have — and, for an app of a host's that nobody is viewing, from its resident copy
+/// and what its last schedule left. So there is no second record of any of it to fall behind.
+impl Standings for Schedules {
+    fn standings(&self) -> Vec<Standing> {
+        // Before the locks below, and let go of: every open waits on the host's.
+        let resident = self.host.as_ref().map(|h| h.resident()).unwrap_or_default();
+        let resident: HashMap<Scope, Arc<AppSlot>> = resident
+            .into_iter()
+            .map(|slot| (Scope::Admission(slot.key.clone(), slot.admission), slot))
+            .collect();
+
+        // One copy per app. A host can hold two: the one it would open now, and one it has let go
+        // of that somebody is still looking at. A metric names the app and not the copy, so one of
+        // them has to speak for it: the one being kept current, because that is the one somebody
+        // sees; the resident one, if both are or neither is; and then the newer.
+        type Rank = (bool, bool, u64);
+        let mut copies: BTreeMap<String, (Rank, Copy)> = BTreeMap::new();
+        let mut offer = |scope: &Scope, copy: Copy| {
+            let admission = match scope {
+                Scope::Single(_) => 0,
+                Scope::Admission(_, admission) => *admission,
+            };
+            let rank = (copy.running, resident.contains_key(scope), admission);
+            match copies.get(scope.app()) {
+                Some((held, _)) if *held >= rank => {}
+                _ => {
+                    copies.insert(scope.app().to_string(), (rank, copy));
+                }
+            }
+        };
+        {
+            let live = self.live.lock().expect("schedules");
+            for (scope, entry) in live.iter() {
+                let generation = entry.tx.borrow();
+                let copy = Copy {
+                    app: Arc::clone(&generation.app),
+                    standing: Arc::clone(&generation.standing),
+                    loaded_at: entry.loaded_at,
+                    running: entry.running,
+                };
+                offer(scope, copy);
+            }
+            let left = self.left.lock().expect("left");
+            for (scope, slot) in resident.iter().filter(|(s, _)| !live.contains_key(s)) {
+                let standing = left
+                    .peek(scope)
+                    .map_or_else(|| standing_of(&slot.app, None), Arc::clone);
+                let copy = Copy {
+                    app: Arc::clone(&slot.app),
+                    standing,
+                    loaded_at: slot.loaded_at,
+                    running: false,
+                };
+                offer(scope, copy);
+            }
+        }
+
+        let mut out = Vec::new();
+        for (name, (_, copy)) in copies {
+            for source in copy.standing.iter() {
+                // No rows are null in the graph and not an empty table, so a source that has never
+                // been read has no count here rather than a count of none.
+                let rows = copy
+                    .app
+                    .graph
+                    .id(&source.source)
+                    .and_then(|id| copy.app.graph.initial(id))
+                    .and_then(|outcome| outcome.value())
+                    .and_then(dagpane_core::Value::as_frame)
+                    .map(|frame| frame.rows() as u64);
+                out.push(Standing {
+                    app: name.clone(),
+                    source: source.source.clone(),
+                    rows,
+                    read_unix_ms: rows.and(
+                        source
+                            .as_of_unix_ms
+                            .or_else(|| Some(self.unix_ms_at(copy.loaded_at))),
+                    ),
+                    failing: matches!(source.state, SourceState::Failing { .. }),
+                    // A schedule keeps the sources that have an interval, and an app can have
+                    // others beside them.
+                    scheduled: copy.running && source.every_secs.is_some(),
+                    // As it is kept, which is no oftener than once a second.
+                    every_secs: source.every_secs.map(|every| every.max(1)),
+                });
+            }
+        }
+        out
+    }
+}
+
+/// Count the read each of `app`'s sources was compiled with: rows, or why there are none.
+fn first_reads(checks: &SourceCounters, scope: &Scope, app: &App, at: u64) {
+    for bound in &app.sources {
+        let check = match &bound.unread {
+            None => Check::Reloaded,
+            Some(error) => Check::Failed(FailureReason::of(error)),
+        };
+        checks.checked(scope.app(), &bound.cell, check, checked_at(bound, at));
+    }
+}
+
+/// When `bound` was last checked, for a check this process made `at`.
+///
+/// Of a copy, when whoever keeps it last checked the origin: what an alert on the figure asks is
+/// how far behind the rows may be, and a replica that reads one unchanged status every thirty
+/// seconds knows nothing newer than what is written in it. `0` for one nobody has checked, which
+/// [`SourceCounters::checked`] counts without a time.
+fn checked_at(bound: &BoundSource, at: u64) -> u64 {
+    if !bound.source.is_copy() {
+        return at;
+    }
+    let upstream = bound.source.upstream();
+    upstream.and_then(|u| u.checked_unix_ms).unwrap_or(0)
+}
+
+/// The sources of `app` that its schedule reads from a store of snapshots.
+fn copies(app: &App) -> BTreeSet<String> {
+    app.sources
+        .iter()
+        .filter(|b| b.source.is_copy() && b.refresh_secs.is_some())
+        .map(|b| b.cell.clone())
+        .collect()
+}
+
+/// The line for each copy `app` was compiled with that is failing already. Its schedule says only
+/// what changes, so what it starts from is said here or nowhere.
+fn copies_failing(scope: &Scope, app: &App) -> Vec<String> {
+    let mut lines = Vec::new();
+    for bound in app.sources.iter().filter(|b| b.source.is_copy()) {
+        let cell = &bound.cell;
+        if let Some(error) = &bound.unread {
+            lines.push(format!(
+                "dagpane: {scope}: {cell} — {error}; it has no rows yet"
+            ));
+        } else if let Some(failing) = bound.source.upstream().and_then(|u| u.failing) {
+            lines.push(format!(
+                "dagpane: {scope}: {cell} — {}; showing the rows published last",
+                failing.error
+            ));
+        }
+    }
+    lines
+}
+
 /// A schedule's first act, then the schedule: read what the pushed sources took while nobody was
-/// viewing, raise the flag the viewers who started it are waiting on, and keep the app current.
+/// viewing and what was published meanwhile, raise the flag the viewers who started it are waiting
+/// on, and keep the app current.
 async fn start(
     schedules: Arc<Schedules>,
     scope: Scope,
@@ -542,25 +838,41 @@ async fn start(
     ready: watch::Sender<bool>,
 ) {
     schedules.read_pushed(&scope, &tx).await;
+    // What each source was last read as. Starts from the generation being shown, so the first
+    // check compares against the rows on screen rather than against the compile's.
+    let (mut seen, looked) = {
+        let app = &tx.borrow().app;
+        let seen: BTreeMap<String, Version> = app
+            .sources
+            .iter()
+            .map(|b| (b.cell.clone(), b.loaded_version))
+            .collect();
+        (seen, copies(app))
+    };
+    if !looked.is_empty() {
+        let look = refresh(&schedules, &scope, &tx, &mut seen, looked.clone());
+        tokio::pin!(look);
+        // Past its time it goes on, and what it finds reaches the viewers as any refresh does.
+        if tokio::time::timeout(FIRST_LOOK, &mut look).await.is_err() {
+            ready.send_replace(true);
+            look.await;
+        }
+    }
     ready.send_replace(true);
     drop(ready);
-    schedule(schedules, scope, tx).await;
+    schedule(schedules, scope, tx, seen, looked).await;
 }
 
-/// One app's schedule, until nobody is watching it.
+/// One app's schedule, until nobody is watching it. `seen` is what each source was last read as,
+/// and `looked` the ones that have just been read.
 async fn schedule(
     schedules: Arc<Schedules>,
     scope: Scope,
     tx: Arc<watch::Sender<Arc<Generation>>>,
+    mut seen: BTreeMap<String, Version>,
+    looked: BTreeSet<String>,
 ) {
     let start = Arc::clone(&tx.borrow().app);
-    // What each source was last read as. Starts from the generation being shown, so the first
-    // check compares against the rows on screen rather than against the compile's.
-    let mut seen: BTreeMap<String, Version> = start
-        .sources
-        .iter()
-        .map(|b| (b.cell.clone(), b.loaded_version))
-        .collect();
     // Each source on its own interval, and every one due at once: whoever started this
     // schedule is looking at rows that may be as old as the last time anybody was.
     let now = Instant::now();
@@ -570,8 +882,16 @@ async fn schedule(
         .filter_map(|b| {
             // A zero interval would be a busy loop against a database. One second is the
             // finest a manifest can mean, and the floor.
-            b.refresh_secs
-                .map(|s| (b.cell.clone(), (Duration::from_secs(s.max(1)), now)))
+            let mut every = Duration::from_secs(b.refresh_secs?.max(1));
+            if b.source.is_copy() {
+                every = every.min(COPY_CHECKED_EVERY);
+            }
+            let first = if looked.contains(&b.cell) {
+                now + every // At most half a minute: only copies are looked at first.
+            } else {
+                now
+            };
+            Some((b.cell.clone(), (every, first)))
         })
         .collect();
     drop(start);
@@ -721,9 +1041,11 @@ async fn refresh(
     let Ok((reading, next)) = outcome else {
         // The read panicked. Nothing was applied, and the next tick tries again — and every
         // source it was reading is failing until then, for a reason that is this process's.
-        eprintln!("dagpane: refresh of {scope} failed unexpectedly; keeping the rows it had");
+        warn!("dagpane: refresh of {scope} failed unexpectedly; keeping the rows it had");
         for cell in &ready {
             failed(&mut now_standing, cell, FailureReason::Internal, at);
+            let check = Check::Failed(FailureReason::Internal);
+            schedules.checks.checked(scope.app(), cell, check, at);
         }
         relabel(tx, standing, now_standing);
         return;
@@ -736,36 +1058,53 @@ async fn refresh(
     if next.is_ok() {
         seen.extend(reading.versions.clone());
     }
-    for (cell, error) in reading.failed() {
-        let unread = tx
-            .borrow()
-            .app
-            .sources
-            .iter()
-            .any(|b| b.cell == cell && b.unread.is_some());
-        let keeping = if unread {
+    // The app taken out of the channel first, so its borrow is not held across a lock.
+    let current = Arc::clone(&tx.borrow().app);
+    let bound = |cell: &str| current.sources.iter().find(|b| b.cell == cell);
+    let keeping = |cell: &str| {
+        if bound(cell).is_some_and(|b| b.unread.is_some()) {
             "it has no rows yet"
         } else {
             "keeping the rows it had"
-        };
-        eprintln!("dagpane: refresh of {scope}: {cell} — {error}; {keeping}");
+        }
+    };
+    for (cell, error) in reading.failed() {
+        // A copy's line is said below, once and not on every check of it.
+        if !bound(cell).is_some_and(|b| b.source.is_copy()) {
+            let keeping = keeping(cell);
+            warn!("dagpane: refresh of {scope}: {cell} — {error}; {keeping}");
+        }
     }
-    // The app taken out of the channel first, so its borrow is not held across the lock.
-    let current = Arc::clone(&tx.borrow().app);
     let said = first_unversioned(&schedules.unversioned, scope, &current, &reading);
     for line in said {
-        eprintln!("{line}");
+        warn!("{line}");
     }
     // Where each source read this tick stands now. Its own failure is its own; a refusal of
     // the whole generation is every source whose new rows it refused; and a source read
     // without trouble is no longer failing, on new rows only when they are now served — or on
-    // the same rows under a new label, which is a new version of the table they are.
+    // the same rows under a new label, which is a new version of the table they are. A copy read
+    // without trouble stands as its origin does, on rows as old as the read that brought them.
     let applied = matches!(next, Ok(Some(_)));
     for (cell, outcome) in &reading.sources {
+        let upstream = bound(cell).and_then(|b| b.source.upstream());
+        let check = match (outcome, &next) {
+            (SourceRefresh::Failed { error }, _) => Check::Failed(FailureReason::of(error)),
+            (SourceRefresh::Reloaded { .. }, Err((reason, _))) => Check::Failed(*reason),
+            (SourceRefresh::Reloaded { .. }, Ok(_)) => Check::Reloaded,
+            (SourceRefresh::Unchanged { .. }, _) => Check::Unchanged,
+        };
+        let checked = bound(cell).map_or(at, |b| checked_at(b, at));
+        schedules.checks.checked(scope.app(), cell, check, checked);
+        // What is wrong at the origin, where nothing was wrong with reading the copy.
+        let origin = match check {
+            Check::Failed(_) => None,
+            _ => upstream.as_ref().and_then(|u| u.failing.clone()),
+        };
         match (outcome, &next) {
-            (SourceRefresh::Failed { error }, _) => {
-                failed(&mut now_standing, cell, FailureReason::of(error), at);
-            }
+            (SourceRefresh::Failed { error }, _) => match never_read(upstream) {
+                Some(failing) => stands(&mut now_standing, cell, state_of(&failing)),
+                None => failed(&mut now_standing, cell, FailureReason::of(error), at),
+            },
             (SourceRefresh::Reloaded { .. }, Err((reason, _))) => {
                 failed(&mut now_standing, cell, *reason, at);
             }
@@ -774,12 +1113,25 @@ async fn refresh(
             {
                 let read = Read {
                     version: now,
-                    at,
+                    at: upstream.and_then(|u| u.read_unix_ms).unwrap_or(at),
                     label: label.as_ref(),
                 };
                 answered(&mut now_standing, cell, Some(read));
             }
             _ => answered(&mut now_standing, cell, None),
+        }
+        if let Some(failing) = &origin {
+            stands(&mut now_standing, cell, state_of(failing));
+        }
+        if bound(cell).is_some_and(|b| b.source.is_copy()) {
+            let error = match outcome {
+                SourceRefresh::Failed { error } => Some(error),
+                _ => origin.as_ref().map(|failing| &failing.error),
+            };
+            let line = turned(&standing, &now_standing, cell, error, keeping(cell));
+            if let Some(line) = line {
+                warn!("dagpane: refresh of {scope}: {line}");
+            }
         }
     }
     let now_standing = Arc::new(now_standing);
@@ -791,7 +1143,7 @@ async fn refresh(
                 .filter(|(_, o)| o.reloaded())
                 .map(|(cell, o)| format!("{cell} {o}"))
                 .collect();
-            println!(
+            say!(
                 "dagpane: refreshed {scope} — {}; {} viewer(s) moved onto it",
                 read.join(", "),
                 tx.receiver_count()
@@ -809,7 +1161,7 @@ async fn refresh(
             tx.send_replace(Arc::clone(&generation));
             if let (Some(host), Scope::Admission(key, admission)) = (&schedules.host, &scope) {
                 if let Err(e) = host.reload(key, *admission, Arc::clone(&generation.app)) {
-                    eprintln!(
+                    warn!(
                         "dagpane: refresh of {scope} reached its viewers and not the resident \
                          copy: {e}"
                     );
@@ -821,9 +1173,35 @@ async fn refresh(
         // which is worth a relabel and nothing more.
         Ok(None) => relabel(tx, standing, now_standing),
         Err((_, reason)) => {
-            eprintln!("dagpane: refresh of {scope} refused: {reason}; keeping the rows it had");
+            warn!("dagpane: refresh of {scope} refused: {reason}; keeping the rows it had");
             relabel(tx, standing, now_standing);
         }
+    }
+}
+
+/// What to print of a copy whose state changed from `was` to `now`, and nothing of one that is as
+/// it was: it is checked twice a minute whatever its interval, and an origin that is down for a
+/// night is one thing to say and not a thousand. `error` is what the check found.
+fn turned(
+    was: &[SourceFreshness],
+    now: &[SourceFreshness],
+    cell: &str,
+    error: Option<&SourceError>,
+    keeping: &str,
+) -> Option<String> {
+    let state = |standing: &[SourceFreshness]| {
+        let found = standing.iter().find(|f| f.source == cell);
+        found.map(|f| f.state.clone())
+    };
+    let (was, now) = (state(was)?, state(now)?);
+    if was == now {
+        return None;
+    }
+    match (now, error) {
+        (SourceState::Ok, _) => Some(format!("{cell} — it can be read again")),
+        (SourceState::Failing { .. }, Some(error)) => Some(format!("{cell} — {error}; {keeping}")),
+        // Refused with the rest of its generation, which has a line of its own.
+        (SourceState::Failing { .. }, None) => None,
     }
 }
 
@@ -860,6 +1238,8 @@ mod tests {
     use dagpane_host::{AppId, Budget, MemAppSource};
 
     use super::*;
+    use crate::metrics::exposition::Exposition;
+    use crate::metrics::{Metrics, Role};
 
     const MANIFEST: &str = r#"
 [app]
@@ -880,6 +1260,11 @@ count = true
 cell = "rows"
 metric = { label = "Rows" }
 "#;
+
+    /// When the app a test subscribes to was loaded, for the tests that are not about when.
+    fn now() -> std::time::Instant {
+        std::time::Instant::now()
+    }
 
     fn csv(rows: usize) -> String {
         let mut text = String::from("region,amount\n");
@@ -952,7 +1337,8 @@ metric = { label = "Rows" }
             Arc::new(MemAppSource::new()),
             Budget::new(small * 4, Duration::from_secs(3600)),
         ));
-        let schedules = Schedules::hosted(host);
+        let metrics = Metrics::new(Role::Host, "0.0.0");
+        let schedules = Schedules::hosted(host, metrics.sources().clone());
 
         growing.grown.store(true, Ordering::SeqCst);
         let before = growing.loads.load(Ordering::SeqCst);
@@ -961,7 +1347,7 @@ metric = { label = "Rows" }
             dagpane_host::manifest_digest(MANIFEST),
         );
         let viewer = schedules
-            .subscribe(Scope::Admission(key, 0), &app, None)
+            .subscribe(Scope::Admission(key, 0), &app, now(), None)
             .await
             .expect("a scheduled source");
         // Ticks at about 0, 1 and 2 seconds: the first checks at once, as a first viewer's
@@ -978,6 +1364,16 @@ metric = { label = "Rows" }
             Arc::ptr_eq(&viewer.generations.borrow().app, &app),
             "a viewer was moved onto rows the budget refused"
         );
+        // Each is a check that failed, and none of them one that read its source.
+        let page = Exposition::parse(&metrics.render(true));
+        let why = [
+            ("app", "sales"),
+            ("source", "sales"),
+            ("reason", "over_budget"),
+        ];
+        let refused = page.value("dagpane_source_failures_total", &why);
+        assert!(refused >= 2.0, "{page:#?}");
+        assert_eq!(page.sum("dagpane_source_checks_total"), refused);
     }
 
     /// A mart's `@latest`: the same ten rows whichever version is promoted, labelled with the
@@ -1044,9 +1440,9 @@ metric = { label = "Rows" }
                 .as_ref()
                 .and_then(|label| label.version.clone())
         };
-        let schedules = Schedules::single(Arc::clone(&app), "door");
+        let schedules = Schedules::single(Arc::clone(&app), "door", Arc::default());
         let mut feed = schedules
-            .subscribe(Scope::Single("door".to_string()), &app, None)
+            .subscribe(Scope::Single("door".to_string()), &app, now(), None)
             .await
             .expect("a scheduled source");
         let (_, opened) = feed.opening(&app, SystemTime::now());
@@ -1088,12 +1484,90 @@ metric = { label = "Rows" }
         }
     }
 
+    /// Rows that can be read until a reader meets something it was never written for.
+    #[derive(Debug)]
+    struct Panicking {
+        rows: BytesSource,
+        broken: AtomicBool,
+    }
+
+    impl Source for Panicking {
+        fn describe(&self) -> String {
+            "rows that panic".to_string()
+        }
+        fn schema(&self) -> Result<Vec<(String, ColumnType)>, SourceError> {
+            self.rows.schema()
+        }
+        fn load(&self, into: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, SourceError> {
+            self.rows.load(into)
+        }
+        fn version(&self) -> Result<Version, SourceError> {
+            assert!(
+                !self.broken.load(Ordering::SeqCst),
+                "a reader panicked, as this test means it to"
+            );
+            self.rows.version()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_panics_is_a_check_that_failed_and_the_schedule_goes_on() {
+        let panicking = Arc::new(Panicking {
+            rows: BytesSource::new("sales.csv", FileFormat::Csv, csv(10)),
+            broken: AtomicBool::new(false),
+        });
+        let app = over(Arc::clone(&panicking) as Arc<dyn Source>);
+        let metrics = Metrics::new(Role::Serve, "0.0.0");
+        let schedules = Schedules::single(Arc::clone(&app), "door", metrics.sources().clone());
+        metrics.report_sources(schedules.clone());
+        let labels = [("app", "door"), ("source", "sales")];
+        let internal = |page: &Exposition| {
+            let labels = [labels[0], labels[1], ("reason", "internal")];
+            page.value("dagpane_source_failures_total", &labels)
+        };
+        let until = async |what: &str, holds: &dyn Fn(&Exposition) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let page = Exposition::parse(&metrics.render(true));
+                if holds(&page) {
+                    return page;
+                }
+                assert!(Instant::now() < deadline, "{what}, never: {page:#?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        panicking.broken.store(true, Ordering::SeqCst);
+        let _feed = schedules
+            .subscribe(Scope::Single("door".to_string()), &app, now(), None)
+            .await
+            .expect("a scheduled source");
+        // Twice: the first did not take the schedule with it.
+        let page = until("two panics", &|page| internal(page) >= 2.0).await;
+        assert_eq!(page.sum("dagpane_source_failures_total"), internal(&page));
+        assert_eq!(page.value("dagpane_source_failing", &labels), 1.0);
+        assert_eq!(page.value("dagpane_source_scheduled", &labels), 1.0);
+        assert_eq!(page.value("dagpane_source_rows", &labels), 10.0);
+
+        panicking.broken.store(false, Ordering::SeqCst);
+        until("a recovery", &|page| {
+            page.value("dagpane_source_failing", &labels) == 0.0
+        })
+        .await;
+    }
+
     /// The app over ten rows, compiled again for each call: two calls are two generations.
     fn compiled() -> Arc<App> {
-        let sources: BTreeMap<String, Arc<dyn Source>> = BTreeMap::from([(
-            "sales".to_string(),
-            Arc::new(BytesSource::new("sales.csv", FileFormat::Csv, csv(10))) as Arc<dyn Source>,
-        )]);
+        over(Arc::new(BytesSource::new(
+            "sales.csv",
+            FileFormat::Csv,
+            csv(10),
+        )))
+    }
+
+    /// The app over whatever `source` reads.
+    fn over(source: Arc<dyn Source>) -> Arc<App> {
+        let sources = BTreeMap::from([("sales".to_string(), source)]);
         let manifest = dagpane_app::manifest::parse(MANIFEST).unwrap();
         Arc::new(
             dagpane_app::compile_with(
@@ -1105,6 +1579,522 @@ metric = { label = "Rows" }
             )
             .unwrap(),
         )
+    }
+
+    /// A copy of an origin's rows, as a store of snapshots hands one over: what the test last said
+    /// was published, and what the worker last said of the origin.
+    #[derive(Debug)]
+    struct Copied {
+        rows: Mutex<BytesSource>,
+        upstream: Mutex<Option<Upstream>>,
+        /// Whether the store answers.
+        down: AtomicBool,
+        looks: AtomicUsize,
+        /// Held by a test for as long as the store is to take.
+        answers: Mutex<()>,
+    }
+
+    const PUBLISHED: u64 = 1_794_636_720_000;
+
+    impl Copied {
+        fn of(rows: usize) -> Arc<Copied> {
+            Arc::new(Copied {
+                rows: Mutex::new(BytesSource::new("sales.csv", FileFormat::Csv, csv(rows))),
+                upstream: Mutex::new(Some(Upstream {
+                    read_unix_ms: Some(PUBLISHED),
+                    checked_unix_ms: Some(PUBLISHED + 5),
+                    failing: None,
+                })),
+                down: AtomicBool::new(false),
+                looks: AtomicUsize::new(0),
+                answers: Mutex::new(()),
+            })
+        }
+
+        /// The app over it, whose manifest reads it every `every` seconds.
+        fn app(self: &Arc<Self>, every: &str) -> Arc<App> {
+            let manifest = MANIFEST.replace("refresh_secs = 1", &format!("refresh_secs = {every}"));
+            let manifest = dagpane_app::manifest::parse(&manifest).unwrap();
+            let sources: BTreeMap<String, Arc<dyn Source>> =
+                BTreeMap::from([("sales".to_string(), Arc::clone(self) as Arc<dyn Source>)]);
+            let sources = Sources::Bound {
+                sources: &sources,
+                renderers: &BTreeMap::new(),
+            };
+            Arc::new(dagpane_app::compile_with(&manifest, sources).unwrap())
+        }
+
+        fn publish(&self, rows: usize, at: u64) {
+            *self.rows.lock().unwrap() = BytesSource::new("sales.csv", FileFormat::Csv, csv(rows));
+            self.says(Some(at), at, None);
+        }
+
+        fn says(&self, read: Option<u64>, checked: u64, failing: Option<(u64, SourceError)>) {
+            *self.upstream.lock().unwrap() = Some(Upstream {
+                read_unix_ms: read,
+                checked_unix_ms: Some(checked),
+                failing: failing.map(|(since_unix_ms, error)| UpstreamFailure {
+                    since_unix_ms,
+                    error,
+                }),
+            });
+        }
+
+        fn looks(&self) -> usize {
+            self.looks.load(Ordering::SeqCst)
+        }
+    }
+
+    fn origin_down() -> SourceError {
+        SourceError::Unreachable {
+            source: "url https://api.example/sales".to_string(),
+            reason: "HTTP 503".to_string(),
+        }
+    }
+
+    impl Source for Copied {
+        fn describe(&self) -> String {
+            "snapshots in a test".to_string()
+        }
+        fn schema(&self) -> Result<Vec<(String, ColumnType)>, SourceError> {
+            self.rows.lock().unwrap().schema()
+        }
+        fn load(&self, into: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, SourceError> {
+            self.rows.lock().unwrap().load(into)
+        }
+        fn version(&self) -> Result<Version, SourceError> {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            drop(self.answers.lock());
+            if self.down.load(Ordering::SeqCst) {
+                return Err(SourceError::Unreachable {
+                    source: self.describe(),
+                    reason: "the store is down".to_string(),
+                });
+            }
+            self.rows.lock().unwrap().version()
+        }
+        fn upstream(&self) -> Option<Upstream> {
+            self.upstream.lock().unwrap().clone()
+        }
+        fn is_copy(&self) -> bool {
+            true
+        }
+    }
+
+    fn rows_of(app: &App) -> usize {
+        let id = app.graph.id("sales").unwrap();
+        let outcome = app.graph.initial(id).unwrap();
+        outcome.value().unwrap().as_frame().unwrap().rows()
+    }
+
+    /// Wait, on the test's own clock, until `holds`.
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !holds() {
+            assert!(std::time::Instant::now() < deadline, "{what}, never");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn single(app: &Arc<App>) -> (Arc<Schedules>, Metrics) {
+        let metrics = Metrics::new(Role::Serve, "0.0.0");
+        let schedules = Schedules::single(Arc::clone(app), "door", metrics.sources().clone());
+        metrics.report_sources(schedules.clone());
+        (schedules, metrics)
+    }
+
+    fn door() -> Scope {
+        Scope::Single("door".to_string())
+    }
+
+    const LABELS: [(&str, &str); 2] = [("app", "door"), ("source", "sales")];
+
+    /// What `/metrics` says of the one source, in milliseconds where it is a time.
+    fn figure(metrics: &Metrics, name: &str) -> f64 {
+        let page = Exposition::parse(&metrics.render(true));
+        let value = page.value(name, &LABELS);
+        if name.ends_with("_timestamp_seconds") {
+            (value * 1000.0).round()
+        } else {
+            value
+        }
+    }
+
+    const LAST_CHECK: &str = "dagpane_source_last_check_timestamp_seconds";
+    const DATA: &str = "dagpane_source_data_timestamp_seconds";
+    const FAILING: &str = "dagpane_source_failing";
+
+    /// A replica compiled an hour after the worker's read says the hour, and not that the rows are
+    /// as new as the process.
+    #[tokio::test]
+    async fn a_copy_is_as_old_as_its_origins_read_and_was_checked_when_its_worker_checked() {
+        let copied = Copied::of(10);
+        let app = copied.app("3600");
+        let (schedules, metrics) = single(&app);
+
+        let standing = Arc::clone(&schedules.current(&door()).unwrap().standing);
+        assert_eq!(standing[0].as_of_unix_ms, Some(PUBLISHED));
+        assert_eq!(standing[0].state, SourceState::Ok);
+        assert_eq!(standing[0].every_secs, Some(3600));
+        assert_eq!(figure(&metrics, DATA), PUBLISHED as f64);
+        assert_eq!(figure(&metrics, LAST_CHECK), (PUBLISHED + 5) as f64);
+
+        // The worker checks again and finds nothing new: the rows are no newer, and the check is.
+        copied.says(Some(PUBLISHED), PUBLISHED + 60_000, None);
+        let feed = schedules
+            .subscribe(door(), &app, now(), None)
+            .await
+            .unwrap();
+        let standing = Arc::clone(&feed.generations.borrow().standing);
+        assert_eq!(standing[0].as_of_unix_ms, Some(PUBLISHED));
+        assert_eq!(figure(&metrics, DATA), PUBLISHED as f64);
+        assert_eq!(figure(&metrics, LAST_CHECK), (PUBLISHED + 60_000) as f64);
+
+        // Rows that a page is moved onto are as old as the read that brought them.
+        drop(feed);
+        until("the schedule stopping", || {
+            !schedules.live.lock().unwrap()[&door()].running
+        })
+        .await;
+        copied.publish(20, PUBLISHED + 90_000);
+        let feed = schedules
+            .subscribe(door(), &app, now(), None)
+            .await
+            .unwrap();
+        let newest = Arc::clone(&feed.generations.borrow());
+        assert_eq!(rows_of(&newest.app), 20);
+        assert_eq!(newest.standing[0].as_of_unix_ms, Some(PUBLISHED + 90_000));
+        assert_eq!(figure(&metrics, DATA), (PUBLISHED + 90_000) as f64);
+    }
+
+    /// The clock here is the test's own and only moves while nothing is running, so thirty seconds
+    /// are thirty seconds and take none.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_is_checked_every_half_minute_or_sooner_and_says_its_manifests_interval() {
+        let copied = Copied::of(10);
+        let app = copied.app("3600");
+        let (schedules, metrics) = single(&app);
+        let at_start = copied.looks();
+        let feed = schedules
+            .subscribe(door(), &app, now(), None)
+            .await
+            .unwrap();
+        assert_eq!(copied.looks() - at_start, 1, "looked at before it opened");
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(copied.looks() - at_start, 1, "and not again at once");
+        tokio::time::sleep(Duration::from_secs(62)).await;
+        assert_eq!(copied.looks() - at_start, 4, "every thirty seconds");
+        assert_eq!(feed.generations.borrow().standing[0].every_secs, Some(3600));
+        assert_eq!(
+            figure(&metrics, "dagpane_source_refresh_interval_seconds"),
+            3600.0
+        );
+        assert_eq!(figure(&metrics, "dagpane_source_scheduled"), 1.0);
+
+        // One that is read more often than that is looked at as often as it is read.
+        let copied = Copied::of(10);
+        let app = copied.app("7");
+        let (schedules, _) = single(&app);
+        let at_start = copied.looks();
+        let _feed = schedules
+            .subscribe(door(), &app, now(), None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(22)).await;
+        assert_eq!(copied.looks() - at_start, 4, "now, and at 7, 14 and 21 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_source_read_from_its_origin_keeps_its_own_interval() {
+        let growing = Arc::new(Growing {
+            small: BytesSource::new("sales.csv", FileFormat::Csv, csv(10)),
+            big: BytesSource::new("sales.csv", FileFormat::Csv, csv(20)),
+            grown: AtomicBool::new(false),
+            loads: AtomicUsize::new(0),
+        });
+        let manifest = MANIFEST.replace("refresh_secs = 1", "refresh_secs = 3600");
+        let sources: BTreeMap<String, Arc<dyn Source>> =
+            BTreeMap::from([("sales".to_string(), Arc::clone(&growing) as Arc<dyn Source>)]);
+        let sources = Sources::Bound {
+            sources: &sources,
+            renderers: &BTreeMap::new(),
+        };
+        let manifest = dagpane_app::manifest::parse(&manifest).unwrap();
+        let app = Arc::new(dagpane_app::compile_with(&manifest, sources).unwrap());
+        let (schedules, _) = single(&app);
+        let _feed = schedules
+            .subscribe(door(), &app, now(), None)
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        growing.grown.store(true, Ordering::SeqCst);
+        let before = growing.loads.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(3500)).await;
+        assert_eq!(growing.loads.load(Ordering::SeqCst), before);
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert_eq!(growing.loads.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[tokio::test]
+    async fn the_first_viewer_back_opens_on_what_was_published_overnight() {
+        let copied = Copied::of(10);
+        let app = copied.app("3600");
+        let (schedules, _) = single(&app);
+        copied.publish(25, PUBLISHED + 1);
+        let mut feed = schedules
+            .subscribe(door(), &app, now(), None)
+            .await
+            .unwrap();
+        match feed.opening(&app, SystemTime::now()) {
+            (Opening::Newer(newest), standing) => {
+                assert_eq!(rows_of(&newest.app), 25);
+                assert_eq!(standing[0].as_of_unix_ms, Some(PUBLISHED + 1));
+            }
+            other => panic!("opened on last night's rows: {other:?}"),
+        }
+    }
+
+    /// Two seconds and no more, for the viewer who started the schedule and for one who came
+    /// while it was looking; and what it finds in the end reaches them both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_that_takes_long_keeps_the_first_viewer_back_two_seconds_and_no_longer() {
+        let copied = Copied::of(10);
+        let app = copied.app("3600");
+        let (schedules, _) = single(&app);
+        copied.publish(25, PUBLISHED + 1);
+        let store = Arc::clone(&copied);
+        let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (holding, is_held) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _slow = store.answers.lock().unwrap();
+            holding.send(()).unwrap();
+            let _ = held.recv();
+        });
+        is_held.recv().unwrap();
+
+        let asked = std::time::Instant::now();
+        let open = || schedules.subscribe(door(), &app, now(), None);
+        let (first, second) = tokio::join!(open(), open());
+        let waited = asked.elapsed();
+        assert!(waited >= FIRST_LOOK, "{waited:?}: it did not wait at all");
+        assert!(
+            waited < FIRST_LOOK * 4,
+            "{waited:?}: it waited for the store"
+        );
+        let mut viewers = [first.unwrap(), second.unwrap()];
+        for viewer in &mut viewers {
+            let (opening, _) = viewer.opening(&app, SystemTime::now());
+            assert!(matches!(opening, Opening::Admitted), "{opening:?}");
+        }
+        assert_eq!(copied.looks() - 1, 1, "one look for both of them");
+
+        drop(hold);
+        for viewer in &mut viewers {
+            let found = tokio::time::timeout(
+                Duration::from_secs(20),
+                viewer.generations.wait_for(|g| rows_of(&g.app) == 25),
+            );
+            found.await.expect("the look went on").unwrap();
+        }
+    }
+
+    /// What is wrong at the origin is what a page says, from when the worker says; and a store
+    /// that does not answer is said as that, from when this process noticed. Neither takes the
+    /// rows away, and neither is a frame a tick.
+    #[tokio::test]
+    async fn an_origin_that_fails_is_said_as_its_worker_says_it_and_so_is_its_recovery() {
+        let copied = Copied::of(10);
+        let app = copied.app("1");
+        let (schedules, metrics) = single(&app);
+        let mut feed = schedules
+            .subscribe(door(), &app, now(), None)
+            .await
+            .unwrap();
+        feed.generations.mark_unchanged();
+        let failures = || {
+            let page = Exposition::parse(&metrics.render(true));
+            page.sum("dagpane_source_failures_total")
+        };
+
+        copied.says(Some(PUBLISHED), PUBLISHED + 5, Some((41, origin_down())));
+        feed.generations.changed().await.unwrap();
+        let told = Arc::clone(&feed.generations.borrow_and_update());
+        assert!(Arc::ptr_eq(&told.app, &app), "no row moved");
+        let failing = |since_unix_ms| SourceState::Failing {
+            since_unix_ms,
+            reason: FailureReason::Unreachable,
+        };
+        assert_eq!(told.standing[0].state, failing(41));
+        assert_eq!(told.standing[0].as_of_unix_ms, Some(PUBLISHED));
+        assert_eq!(figure(&metrics, FAILING), 1.0);
+        assert_eq!(figure(&metrics, LAST_CHECK), (PUBLISHED + 5) as f64);
+        // Three more ticks of the same, and nobody is told again. The worker counts the failures
+        // of its reads; every look of this process's went well.
+        let looks = copied.looks();
+        until("three more looks", || copied.looks() >= looks + 3).await;
+        assert!(!feed.generations.has_changed().unwrap());
+        assert_eq!(failures(), 0.0);
+
+        // New rows from before the origin failed again are read while it fails.
+        copied.publish(20, PUBLISHED + 100);
+        copied.says(
+            Some(PUBLISHED + 100),
+            PUBLISHED + 100,
+            Some((42, origin_down())),
+        );
+        let told = feed.generations.wait_for(|g| rows_of(&g.app) == 20);
+        let told = Arc::clone(&told.await.unwrap());
+        assert_eq!(told.standing[0].as_of_unix_ms, Some(PUBLISHED + 100));
+        assert_eq!(told.standing[0].state, failing(42));
+
+        copied.says(Some(PUBLISHED + 100), PUBLISHED + 200, None);
+        let told = feed
+            .generations
+            .wait_for(|g| g.standing[0].state == SourceState::Ok);
+        let told = Arc::clone(&told.await.unwrap());
+        assert_eq!(told.standing[0].as_of_unix_ms, Some(PUBLISHED + 100));
+
+        // The store itself: this process's failure to read, counted as one, and dated by it.
+        let before = unix_ms(SystemTime::now());
+        copied.down.store(true, Ordering::SeqCst);
+        let told = feed
+            .generations
+            .wait_for(|g| g.standing[0].state != SourceState::Ok);
+        let told = Arc::clone(&told.await.unwrap());
+        match told.standing[0].state {
+            SourceState::Failing { since_unix_ms, .. } => assert!(since_unix_ms >= before),
+            SourceState::Ok => unreachable!(),
+        }
+        assert_eq!(rows_of(&told.app), 20);
+        assert!(failures() >= 1.0);
+        assert_eq!(figure(&metrics, LAST_CHECK), (PUBLISHED + 200) as f64);
+    }
+
+    /// A line when it starts failing, one when it fails otherwise, one when it stops, and none for
+    /// the thousand looks between them.
+    #[test]
+    fn a_copy_that_fails_is_a_line_for_each_change_and_none_for_each_look() {
+        let app = Copied::of(10).app("60");
+        let ok = standing_of(&app, None).as_ref().clone();
+        let failing = |since_unix_ms, reason| {
+            let mut standing = ok.clone();
+            standing[0].state = SourceState::Failing {
+                since_unix_ms,
+                reason,
+            };
+            standing
+        };
+        let (error, had) = (origin_down(), "keeping the rows it had");
+        let down = failing(41, FailureReason::Unreachable);
+        assert_eq!(
+            turned(&ok, &down, "sales", Some(&error), had).as_deref(),
+            Some(
+                "sales — url https://api.example/sales could not be reached: HTTP 503; keeping \
+                 the rows it had"
+            )
+        );
+        assert_eq!(turned(&down, &down, "sales", Some(&error), had), None);
+        let other = failing(41, FailureReason::Refused);
+        assert!(turned(&down, &other, "sales", Some(&error), had).is_some());
+        assert_eq!(
+            turned(&other, &ok, "sales", None, had).as_deref(),
+            Some("sales — it can be read again")
+        );
+        assert_eq!(turned(&ok, &ok, "sales", None, had), None);
+    }
+
+    #[test]
+    fn a_copy_that_is_failing_when_the_app_starts_is_said_then() {
+        let copied = Copied::of(10);
+        let app = copied.app("60");
+        assert!(copies_failing(&door(), &app).is_empty());
+        copied.says(Some(PUBLISHED), PUBLISHED, Some((41, origin_down())));
+        assert_eq!(
+            copies_failing(&door(), &app),
+            [
+                "dagpane: door: sales — url https://api.example/sales could not be reached: HTTP \
+                 503; showing the rows published last"
+            ]
+        );
+        // And the page says so from its opening frame.
+        assert_eq!(
+            standing_of(&app, None)[0].state,
+            SourceState::Failing {
+                since_unix_ms: 41,
+                reason: FailureReason::Unreachable
+            }
+        );
+    }
+
+    /// Nobody looks at the copies of an app that nobody views, so what is known of them grows old
+    /// by itself. That is not a worker that has stopped.
+    #[tokio::test]
+    async fn an_app_nobody_views_stands_as_it_did_when_it_was_last_looked_at() {
+        let copied = Copied::of(10);
+        let source = Arc::new(MemAppSource::new());
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("sales.csv"), csv(1)).unwrap();
+        let id = AppId::parse("door").unwrap();
+        source.publish("door.example.com", &id, MANIFEST, dir.path());
+        let host = Arc::new(Host::new(
+            source,
+            Budget::new(u64::MAX / 2, Duration::from_secs(3600)),
+        ));
+        let slot = host.open_slot("door.example.com").unwrap().slot;
+        // The app a host compiles reads its own file: it is given the copied one in its place.
+        host.reload(&slot.key, slot.admission, copied.app("60"))
+            .unwrap();
+        let slot = host.open_slot("door.example.com").unwrap().slot;
+        let metrics = Metrics::new(Role::Host, "0.0.0");
+        let schedules = Schedules::hosted(host, metrics.sources().clone());
+        metrics.report_sources(schedules.clone());
+
+        schedules.compiled(&slot);
+        assert_eq!(figure(&metrics, FAILING), 0.0);
+        assert_eq!(figure(&metrics, DATA), PUBLISHED as f64);
+        // What it would say of itself by now, if it were asked: nobody has been heard from.
+        copied.says(Some(PUBLISHED), PUBLISHED, Some((PUBLISHED, origin_down())));
+        assert_eq!(figure(&metrics, FAILING), 0.0);
+
+        // The first viewer asks, and is told.
+        let scope = Scope::Admission(slot.key.clone(), slot.admission);
+        let feed = schedules
+            .subscribe(scope, &slot.app, now(), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            feed.generations.borrow().standing[0].state,
+            SourceState::Failing { .. }
+        ));
+        assert_eq!(figure(&metrics, FAILING), 1.0);
+    }
+
+    /// Never read is not the same as unreadable: what a page says of a source without rows is why
+    /// the worker has none.
+    #[test]
+    fn a_copy_nobody_has_made_yet_stands_as_its_origin_does() {
+        let never = |failing| {
+            never_read(Some(Upstream {
+                read_unix_ms: None,
+                checked_unix_ms: None,
+                failing,
+            }))
+        };
+        let since_41 = Some(UpstreamFailure {
+            since_unix_ms: 41,
+            error: origin_down(),
+        });
+        assert_eq!(never(since_41.clone()), since_41);
+        // Being read for the first time, or not looked at: there is nothing to pass on.
+        assert_eq!(never(None), None);
+        assert_eq!(never_read(None), None);
+        // And one that has rows says why this process could not read them.
+        let rows = Some(Upstream {
+            read_unix_ms: Some(PUBLISHED),
+            checked_unix_ms: Some(PUBLISHED),
+            failing: since_41,
+        });
+        assert_eq!(never_read(rows), None);
     }
 
     /// Somebody the door let in on a token good for five minutes.
@@ -1158,10 +2148,10 @@ metric = { label = "Rows" }
         // the decision itself. Nothing below awaits, so the schedule `subscribe` starts never
         // runs, and every generation here is one the test published.
         let app = compiled();
-        let schedules = Schedules::single(Arc::clone(&app), "door");
+        let schedules = Schedules::single(Arc::clone(&app), "door", Arc::default());
         let scope = Scope::Single("door".to_string());
         let mut feed = schedules
-            .subscribe(scope.clone(), &app, Some(alice()))
+            .subscribe(scope.clone(), &app, now(), Some(alice()))
             .await
             .expect("a scheduled source");
         let later = SystemTime::now() + Duration::from_secs(3_600);
@@ -1193,7 +2183,7 @@ metric = { label = "Rows" }
         }
 
         // With no front door there is nothing to run out.
-        let mut open = schedules.subscribe(scope, &app, None).await.unwrap();
+        let mut open = schedules.subscribe(scope, &app, now(), None).await.unwrap();
         assert!(matches!(open.opening(&app, later).0, Opening::Newer(_)));
     }
 
@@ -1209,14 +2199,14 @@ metric = { label = "Rows" }
             Arc::new(MemAppSource::new()),
             Budget::new(u64::MAX / 2, Duration::from_secs(3600)),
         ));
-        let schedules = Schedules::hosted(host);
+        let schedules = Schedules::hosted(host, Arc::default());
         let key = AppKey::new(
             AppId::parse("sales").unwrap(),
             dagpane_host::manifest_digest(MANIFEST),
         );
         let scope = Scope::Admission(key, 0);
         let first = schedules
-            .subscribe(scope.clone(), &app, None)
+            .subscribe(scope.clone(), &app, now(), None)
             .await
             .unwrap();
 
@@ -1241,7 +2231,7 @@ metric = { label = "Rows" }
         assert!(!schedules.live.lock().unwrap().contains_key(&scope));
 
         // The next viewer opens on what the last one was told.
-        let mut next = schedules.subscribe(scope, &app, None).await.unwrap();
+        let mut next = schedules.subscribe(scope, &app, now(), None).await.unwrap();
         let (_, standing) = next.opening(&app, SystemTime::now());
         assert_eq!(standing, failing);
     }
@@ -1298,19 +2288,19 @@ metric = { label = "Orders" }
             .unwrap()
             .append("b1", rows, SystemTime::now())
             .unwrap();
-        let schedules = Schedules::single(Arc::clone(&app), "door");
+        let schedules = Schedules::single(Arc::clone(&app), "door", Arc::default());
         let scope = Scope::Single("door".to_string());
 
         // The first viewer goes before its subscribe can finish: polled once, as a connection
         // is before it waits on anything, and dropped, as it is when its socket closes.
         {
-            let first = std::pin::pin!(schedules.subscribe(scope.clone(), &app, None));
+            let first = std::pin::pin!(schedules.subscribe(scope.clone(), &app, now(), None));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let _ = std::future::Future::poll(first, &mut cx);
         }
 
         let feed = schedules
-            .subscribe(scope, &app, None)
+            .subscribe(scope, &app, now(), None)
             .await
             .expect("a feed");
         let shown = Arc::clone(&feed.generations.borrow().app);
@@ -1382,6 +2372,7 @@ metric = { label = "Orders" }
             )],
             values: Vec::new(),
             versions: BTreeMap::new(),
+            options: BTreeMap::new(),
         };
         let said = Mutex::default();
         let (sales, other) = (Scope::Single("sales".into()), Scope::Single("other".into()));

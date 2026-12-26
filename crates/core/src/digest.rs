@@ -41,6 +41,11 @@ use std::fmt;
 const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
 const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
 
+/// The bits every NaN is hashed as. Written out rather than taken from [`f64::NAN`], whose bits the
+/// standard library promises for no target and no release: digests are compared between processes,
+/// which may be of two architectures and two builds.
+const CANONICAL_NAN: u64 = 0x7ff8_0000_0000_0000;
+
 /// A content digest. Equality of two digests is the engine's proxy for equality of two
 /// values; see the module docs for what that costs.
 #[derive(
@@ -160,13 +165,13 @@ impl Hasher {
     ///     not been shown a change.
     pub fn f64(&mut self, v: f64) -> &mut Self {
         let canonical = if v.is_nan() {
-            f64::NAN
+            CANONICAL_NAN
         } else if v == 0.0 {
-            0.0
+            0
         } else {
-            v
+            v.to_bits()
         };
-        self.bytes(&canonical.to_bits().to_be_bytes())
+        self.bytes(&canonical.to_be_bytes())
     }
 
     /// Length-prefixed, so `["ab", "c"]` and `["a", "bc"]` differ.

@@ -1,0 +1,25 @@
+apiVersion: v2
+name: dagpane
+description: dagpane on Kubernetes - replicas that serve reactive dashboards from your data, and optional workers that pull the data once for all of them.
+type: application
+# Chart version (SemVer): bump on any change to the chart.
+version: 0.1.0
+# The dagpane version this chart deploys (image.tag overrides it), always the version in this
+# repository's Cargo.toml: scripts/helm-chart-check.sh fails when the two differ. The chart
+# writes flags that 0.4.1 and older refuse, so it does not deploy those.
+appVersion: "0.5.0"
+kubeVersion: ">=1.25.0-0"
+keywords:
+  - dashboards
+  - data-apps
+  - analytics
+  - reactive
+home: https://github.com/lucheeseng827/dagpane
+sources:
+  - https://github.com/lucheeseng827/dagpane
+maintainers:
+  - name: dagpane maintainers
+# This chart is installed from a checkout and is not pushed to a registry. If that changes: an
+# OCI chart is stored under its own name and version, so pushed to docker.io/mancube this one
+# lands in the image's repository, mancube/dagpane, and a chart version equal to an image
+# version replaces that image. Give it another name first.

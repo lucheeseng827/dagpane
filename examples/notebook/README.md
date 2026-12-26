@@ -87,12 +87,14 @@ worth knowing before they surprise you:
   notebook has a status string, emit a boolean column beside it. The builder refuses a
   literal-plus-`skip_when` outright, because that combination compiles, renders, and silently
   never skips.
-* **A date column is text**, so it cannot be a `line` chart's x-axis. Emit an integer
-  `day_index` beside it — every time-series example in `../apps/` does exactly this.
+* **A date column is text.** It can be the x-axis of a `line` or a `chart` pane when every value
+  is an ISO date (`2026-11-09`, `2026-11` or `2026-11-09T12:00:00Z`), so write dates that way:
+  `09/11/2026` is a name and not a place in time. The examples in `../apps/` count their days in
+  an integer `day_index` instead, which works too.
 
 ## Where this fits
 
-* `../README.md` — nineteen worked apps by role, and when *not* to reach for this.
+* `../README.md` — twenty-three worked apps by role, and when *not* to reach for this.
 * `../bucket/README.md` — the same handoff, with the data arriving from object storage on a
   refresh loop instead of from a kernel.
 * `../apps/` — the manifests to read once the builder stops being the interesting part.

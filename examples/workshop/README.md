@@ -13,8 +13,8 @@ manifest. If one of them ever moves, the build fails before this page goes stale
 
 ## Set up
 
-You need `dagpane` on your `PATH` (`cargo install --path crates/cli` from the repository root,
-or a release binary) and Python 3. From this directory:
+You need `dagpane` on your `PATH` (`cargo install --locked --path crates/cli` from the repository
+root, or a release binary) and Python 3. From this directory:
 
 ```console
 $ python3 upstream.py reset

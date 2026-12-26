@@ -94,7 +94,7 @@ impl Lowering<'_> {
             let mut conjuncts = Vec::new();
             flatten(predicate, &mut conjuncts);
             for conjunct in conjuncts {
-                steps.extend(self.conjunct(conjunct, &aliases)?);
+                steps.push(self.conjunct(conjunct, &aliases)?);
             }
         }
 
@@ -111,6 +111,22 @@ impl Lowering<'_> {
         for item in &mut items {
             item.value = self.extract(&item.value, &aliases, &mut aggs, &mut before)?;
         }
+        // The `having` reads the groups, so an aggregate only it names is computed beside the
+        // select list's and projected away with the other temporaries.
+        let mut having = match &select.having {
+            None => None,
+            Some((predicate, at)) => {
+                let predicate = self.extract(predicate, &aliases, &mut aggs, &mut before)?;
+                if aggs.is_empty() && grouped.is_empty() {
+                    return Err(meaning(
+                        *at,
+                        "`having` filters groups, and this statement makes none; the condition \
+                         belongs in the `where`",
+                    ));
+                }
+                Some((predicate, *at))
+            }
+        };
 
         if aggs.is_empty() && !grouped.is_empty() {
             // `group by` with nothing aggregated is a distinct, and the verb says so more
@@ -139,6 +155,20 @@ impl Lowering<'_> {
                 }
             }
         }
+        if let Some((predicate, at)) = &having {
+            // Or a name the select list gave, which is there by the time the groups are filtered.
+            let mut there = grouped.clone();
+            there.extend(items.iter().filter_map(|i| i.alias.clone()));
+            if let Some(bad) = reads_outside(predicate, &there, &aggs) {
+                return Err(meaning(
+                    *at,
+                    format!(
+                        "`{bad}` is neither grouped nor aggregated, so there is no one value of it \
+                         for `having` to read; a condition on the rows belongs in the `where`"
+                    ),
+                ));
+            }
+        }
 
         // ── the output columns, and the steps that produce them ────────────────────────
         //
@@ -158,6 +188,9 @@ impl Lowering<'_> {
                              write `… as name`",
                         ));
                     };
+                    if let Some((predicate, _)) = &mut having {
+                        rename(predicate, &agg.as_name, alias);
+                    }
                     agg.as_name = alias.clone();
                     outputs.push(alias.clone());
                     continue;
@@ -194,6 +227,13 @@ impl Lowering<'_> {
             }));
         }
         steps.extend(after);
+        if let Some((predicate, _)) = &having {
+            let mut conjuncts = Vec::new();
+            flatten(predicate, &mut conjuncts);
+            for conjunct in conjuncts {
+                steps.push(self.conjunct(conjunct, &aliases)?);
+            }
+        }
 
         // ── order by, then the projection, then limit ──────────────────────────────────
         if let Some((column, descending)) = &select.order_by {
@@ -297,17 +337,13 @@ impl Lowering<'_> {
         })
     }
 
-    /// One conjunct of a `where`, as a step.
+    /// One conjunct of a `where` or a `having`, as a step.
     ///
     /// A comparison between a column and a constant is a `filter` and nothing else, which is
-    /// the shape almost every `where` actually has. Anything else becomes a derived boolean
-    /// and a filter on it — one extra column, projected away by the select list, and the only
-    /// price for a predicate the verb cannot express directly.
-    fn conjunct(
-        &mut self,
-        sql: &Sql,
-        aliases: &BTreeMap<String, String>,
-    ) -> Result<Vec<Step>, SqlError> {
+    /// the shape almost every `where` actually has, and the one whose rows are compared by which
+    /// they are rather than by the values that picked them. Anything else is a filter on the
+    /// condition itself.
+    fn conjunct(&self, sql: &Sql, aliases: &BTreeMap<String, String>) -> Result<Step, SqlError> {
         if let Sql::Binary(op, left, right) = sql {
             if let Some(comparison) = comparison(*op) {
                 let simple = match (left.as_ref(), right.as_ref()) {
@@ -317,12 +353,12 @@ impl Lowering<'_> {
                     _ => None,
                 };
                 if let Some((r, op, operand)) = simple {
-                    return Ok(vec![Step::Filter {
+                    return Ok(Step::Filter {
                         column: self.column(r, aliases)?,
                         op,
                         operand,
                         skip_when: None,
-                    }]);
+                    });
                 }
             }
         }
@@ -332,27 +368,15 @@ impl Lowering<'_> {
             if let (Some(Sql::Ref(r)), Some(Sql::Lit(needle @ Value::Text { .. }))) =
                 (args.first(), args.get(1))
             {
-                return Ok(vec![Step::Filter {
+                return Ok(Step::Filter {
                     column: self.column(r, aliases)?,
                     op: Comparison::Contains,
                     operand: Rhs::Literal(needle.clone()),
                     skip_when: None,
-                }]);
+                });
             }
         }
-        let name = self.temp("where");
-        Ok(vec![
-            Step::Derive {
-                name: name.clone(),
-                expr: self.expr(sql, aliases)?,
-            },
-            Step::Filter {
-                column: name,
-                op: Comparison::Eq,
-                operand: Rhs::Literal(Value::bool(true)),
-                skip_when: None,
-            },
-        ])
+        Ok(Step::Where(self.expr(sql, aliases)?))
     }
 
     fn rhs(&self, sql: &Sql) -> Option<Rhs> {
@@ -510,7 +534,7 @@ impl Lowering<'_> {
             Sql::Agg { at, .. } => {
                 return Err(meaning(
                     *at,
-                    "an aggregate belongs in the select list; it has no meaning here, where \
+                    "an aggregate belongs in the select list or a `having`; it has no meaning here, where \
                      there is one row rather than a group",
                 ))
             }
@@ -565,6 +589,20 @@ fn flip(op: Comparison) -> Comparison {
         Comparison::Gt => Comparison::Lt,
         Comparison::Ge => Comparison::Le,
         other => other,
+    }
+}
+
+/// Follow a grouped column to the name the select list gave it.
+fn rename(sql: &mut Sql, from: &str, to: &str) {
+    match sql {
+        Sql::Ref(r) if r.name == from => r.name = to.to_string(),
+        Sql::Unary(_, a) => rename(a, from, to),
+        Sql::Binary(_, a, b) => {
+            rename(a, from, to);
+            rename(b, from, to);
+        }
+        Sql::Call(_, args) => args.iter_mut().for_each(|a| rename(a, from, to)),
+        _ => {}
     }
 }
 

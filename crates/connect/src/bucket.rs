@@ -3,18 +3,20 @@
 //!
 //! A prefix is many objects and a source is one frame, so a source says which: `newest` — the
 //! single newest object matching `match`, the default; `all` — every one, concatenated in key
-//! order, columns and types agreeing or refused by name; `key` — one exact key. `ready` names a
-//! marker (`_SUCCESS`) that must be present and no older than what is selected, so a poll that
-//! lands in the middle of a publish waits for the next one rather than reading half of it — when
-//! the publisher keeps the marker's side of the bargain: it removes the marker before it changes
-//! the prefix and writes it after the objects. A publisher that deletes objects and leaves the
-//! marker in place leaves a marker newer than what remains, and the listing is taken as whole.
+//! order, all of one format; `key` — one exact key. `ready` names a marker (`_SUCCESS`) that
+//! must be present and no older than what is selected, so a poll that lands in the middle of a
+//! publish waits for the next one rather than reading half of it — when the publisher keeps
+//! the marker's side of the bargain: it removes the marker before it changes the prefix and
+//! writes it after the objects. A publisher that deletes objects and leaves the marker in
+//! place leaves a marker newer than what remains, and the listing is taken as whole.
 //!
 //! # How it versions itself
 //!
 //! By the **digest of the selected listing**: key, ETag, size and modification time of each
 //! object selected, and of the marker. One `ListObjectsV2` (or one `HEAD`, for `key`) and no
-//! object bytes, so a poll over a mart that publishes daily moves its bytes once a day.
+//! object bytes, so a poll over a mart that publishes daily moves its bytes once a day. The load
+//! that follows a version reads the listing the version was taken from rather than asking for
+//! another, so a tick that finds a change lists the prefix once too.
 //!
 //! Where an equal version can lie: nowhere a listing is honest — S3's ETag is derived from the
 //! content, and a replaced object moves its ETag, size or time. The weak direction is the
@@ -36,47 +38,58 @@
 //! store that gives an object no ETag has it read whole, in one response, or not at all: its
 //! ranges could not be pinned.
 //!
+//! Under `all`, objects are fetched up to eight at a time and the bytes read are held for the
+//! next load: one new object under a prefix of many is one `GET`. They are the objects' own
+//! bytes, at most `max_bytes` of them beside the frame, found only under the key, ETag and size
+//! the listing gives now, and dropped once a load does not use them. An object with no ETag is
+//! never held. `newest` and `key` hold nothing: when what they read moves, all of it has.
+//!
 //! Every error's reason is capped and kept to one line (the crate's `text` module): a key, a
 //! listing and a store's error message are the store's own text.
 //!
 //! Requests are signed with SigV4 when the source names its credentials' environment
-//! variables, read for each request and never kept; with none named they are sent unsigned, for
-//! a public bucket. `describe` renders the bucket and prefix, and never a credential.
+//! variables, read for each request and never kept, or takes the credentials of where the
+//! process runs ([`BucketSource::with_ambient_credentials`]); with neither they are sent
+//! unsigned, for a public bucket. `describe` renders the bucket and prefix, and never a
+//! credential.
+//!
+//! The requests themselves are [`client`]'s, which can write as well. A source never does.
 
+mod cache;
+pub mod client;
+mod credentials;
+mod kept;
 mod listing;
+mod partitions;
+mod prefetch;
+mod service;
+mod shared_key;
 mod sigv4;
+mod tokens;
 
-use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 #[cfg(feature = "parquet")]
 use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use dagpane_core::frame::{ColumnHint, Frame, FrameBuilder, Layout, TableBuilder};
+use dagpane_core::frame::{Frame, FrameBuilder};
 use dagpane_core::ColumnType;
 
+use self::cache::Cache;
+use self::client::BucketClient;
+pub use self::client::{CredentialsEnv, DEFAULT_TIMEOUT, MAX_LISTED};
 use self::listing::Object;
-use self::sigv4::Credentials;
+use self::partitions::Tally;
+use crate::csv::CsvDialect;
+use crate::decode::TextError;
 use crate::file::FileFormat;
-use crate::http::{is_loopback, redact};
+use crate::read::{Part as TextPart, TextRead};
+use crate::several::{self, Several};
 use crate::version::{Version, VersionPart};
-use crate::{csv, Source, SourceError};
-
-/// How long one request may take, unless a source says otherwise.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The most objects a listing may name before the source is refused: a dashboard reads a
-/// published mart, and a prefix of a hundred thousand objects is a lake to narrow.
-pub const MAX_LISTED: usize = 100_000;
-
-/// The most bytes of one listing page read.
-const MAX_LISTING_PAGE: u64 = 16 * 1024 * 1024;
-
-/// The most bytes of an error's body read: enough for S3's `<Error>`, and no more of a store
-/// that answers an error with something else.
-const MAX_ERROR_BODY: u64 = 4 * 1024;
+use crate::{Source, SourceError};
 
 /// Which objects under the prefix a source reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,47 +114,31 @@ impl Select {
     }
 }
 
-/// The environment variables a bucket source's credentials are read from. Names only.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CredentialsEnv {
-    /// The access key ID's variable.
-    pub access_key: String,
-    /// The secret access key's variable.
-    pub secret_key: String,
-    /// A session token's variable, for temporary credentials.
-    pub session_token: Option<String>,
-}
-
 /// The objects under a prefix of an S3-compatible bucket, read as one source.
 #[derive(Clone, Debug)]
 pub struct BucketSource {
-    bucket: String,
-    /// The key prefix, or for [`Select::Key`] the whole key. No leading `/`.
-    prefix: String,
+    /// The bucket, how it is reached, and the key prefix: for [`Select::Key`], the whole key.
+    client: BucketClient,
     select: Select,
     pattern: Option<String>,
     ready: Option<String>,
-    /// A store other than AWS's (MinIO, R2, a test), addressed path-style.
-    endpoint: Option<String>,
-    region: String,
+    /// Under [`Select::All`], how many of the newest objects are read; all of them for `None`.
+    last: Option<usize>,
     format: Option<FileFormat>,
     max_rows: u64,
     max_bytes: u64,
     columns: Option<Vec<String>>,
-    /// Columns a Parquet object reads when `columns` names none: a CSV object is read whole and
+    /// Columns a Parquet object reads when `columns` names none: a text object is read whole and
     /// ignores them, and an object with no ETag to pin ranges to is read whole and decodes only
     /// them.
     parquet_columns: Option<Vec<String>>,
-    /// What a CSV object is told beyond its text.
-    csv: crate::csv::CsvOptions,
-    timeout: Duration,
-    credentials: Option<CredentialsEnv>,
-    /// Where requests find the store's addresses, when the caller decides — see
-    /// [`crate::network::Resolve`].
-    resolver: Option<Arc<dyn crate::network::Resolve>>,
-    /// The client, built at the first request and reused, so a read of many ranges shares its
-    /// connections. Built afresh by any setting that changes it.
-    agent: OnceLock<ureq::Agent>,
+    /// The `key=value` directories of a key that are columns too. Neither list above has them.
+    partitions: Vec<String>,
+    /// What a text object is told beyond its text, and the limits somebody named.
+    read: TextRead,
+    /// What one call leaves for the next. Clones share it, because they read the same objects;
+    /// a setting that changes which, or from where, starts an empty one.
+    cache: Arc<Cache>,
 }
 
 impl BucketSource {
@@ -151,53 +148,28 @@ impl BucketSource {
     ///
     /// [`SourceError::Misconfigured`] for a URI that is not `s3://` and a bucket name.
     pub fn new(uri: &str) -> Result<BucketSource, SourceError> {
-        // A URI refused here is still described redacted: it may carry userinfo.
-        let misconfigured = |reason: String| SourceError::Misconfigured {
-            source: format!("bucket {}", redact(uri)),
-            reason,
-        };
-        let rest = uri
-            .strip_prefix("s3://")
-            .ok_or_else(|| misconfigured("a bucket URI starts `s3://`".to_string()))?;
-        let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
-        if bucket.contains(['@', ':']) {
-            return Err(misconfigured(
-                "a bucket URI carries no credentials: name the environment variables that hold \
-                 them, with `access_key_env` and `secret_key_env`"
-                    .to_string(),
-            ));
-        }
-        let valid = (3..=63).contains(&bucket.len())
-            && bucket
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-            && !bucket.starts_with(['.', '-'])
-            && !bucket.ends_with(['.', '-']);
-        if !valid {
-            return Err(misconfigured(format!(
-                "`{}` is not a bucket name: 3 to 63 lower-case letters, digits, dots and hyphens",
-                crate::text::shown(bucket)
-            )));
-        }
         Ok(BucketSource {
-            bucket: bucket.to_string(),
-            prefix: prefix.to_string(),
+            client: BucketClient::new(uri)?,
             select: Select::Newest,
             pattern: None,
             ready: None,
-            endpoint: None,
-            region: "us-east-1".to_string(),
+            last: None,
             format: None,
             max_rows: crate::DEFAULT_MAX_ROWS,
             max_bytes: crate::DEFAULT_MAX_BYTES,
             columns: None,
             parquet_columns: None,
-            csv: crate::csv::CsvOptions::default(),
-            timeout: DEFAULT_TIMEOUT,
-            credentials: None,
-            resolver: None,
-            agent: OnceLock::new(),
+            partitions: Vec::new(),
+            read: TextRead::default(),
+            cache: Arc::default(),
         })
+    }
+
+    /// This source once a setting changed what it reads or where from: what it remembered was
+    /// of another source.
+    fn afresh(mut self) -> BucketSource {
+        self.cache = Arc::default();
+        self
     }
 
     /// Which objects to read.
@@ -207,7 +179,7 @@ impl BucketSource {
     /// [`SourceError::Misconfigured`] for `key` with a URI that ends in `/`, which names a
     /// prefix and not an object.
     pub fn with_select(mut self, select: Select) -> Result<BucketSource, SourceError> {
-        if select == Select::Key && (self.prefix.is_empty() || self.prefix.ends_with('/')) {
+        if select == Select::Key && (self.prefix().is_empty() || self.prefix().ends_with('/')) {
             return Err(self.misconfigured(
                 "`select = \"key\"` reads the one object the URI names, and this URI names a \
                  prefix"
@@ -215,28 +187,57 @@ impl BucketSource {
             ));
         }
         self.select = select;
-        Ok(self)
+        self.last = None;
+        Ok(self.afresh())
+    }
+
+    /// Of [`Select::All`]'s objects read only the `last` newest — newest as [`Select::Newest`]
+    /// has it — still in key order: a window over a prefix that only grows. Set after
+    /// [`BucketSource::with_select`].
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for none, and for a source that does not read them all.
+    pub fn with_last(mut self, last: usize) -> Result<BucketSource, SourceError> {
+        if self.select != Select::All {
+            return Err(self.misconfigured(
+                "`last` keeps the newest of the objects `select = \"all\"` reads, and this \
+                 source reads one object; set `select = \"all\"`, or leave `last` out"
+                    .to_string(),
+            ));
+        }
+        if last == 0 {
+            return Err(self.misconfigured(
+                "`last = 0` would read nothing; leave it out to read every object".to_string(),
+            ));
+        }
+        self.last = Some(last);
+        Ok(self.afresh())
     }
 
     /// Read only objects whose name — the last part of the key — matches `pattern`: `*` any
-    /// run of characters, `?` any one. Without one, every object is read whose name does not
+    /// run of characters, `?` any one. Without a pattern, every object is read whose name does not
     /// start with `_` or `.`, the convention that hides `_SUCCESS` and `.crc` files.
+    ///
+    /// Either way nothing is read from a directory beneath the prefix that the same convention
+    /// hides, such as the `_temporary/` of a write under way: a prefix that names such a directory
+    /// is how to read one.
     pub fn with_match(mut self, pattern: impl Into<String>) -> BucketSource {
         self.pattern = Some(pattern.into());
-        self
+        self.afresh()
     }
 
     /// Take a listing as a version only when this marker, under the prefix, is present and no
     /// older than every object selected.
     pub fn with_ready(mut self, marker: impl Into<String>) -> BucketSource {
         self.ready = Some(marker.into());
-        self
+        self.afresh()
     }
 
     /// The store's region, for signing and for AWS's own endpoint. `us-east-1` by default.
     pub fn with_region(mut self, region: impl Into<String>) -> BucketSource {
-        self.region = region.into();
-        self
+        self.client = self.client.with_region(region);
+        self.afresh()
     }
 
     /// A store other than AWS's — `http://127.0.0.1:9000`, `https://<account>.r2...` —
@@ -250,27 +251,8 @@ impl BucketSource {
         mut self,
         endpoint: impl Into<String>,
     ) -> Result<BucketSource, SourceError> {
-        let endpoint = endpoint.into().trim_end_matches('/').to_string();
-        let Some(rest) = endpoint
-            .strip_prefix("https://")
-            .or_else(|| endpoint.strip_prefix("http://"))
-        else {
-            return Err(self.misconfigured(format!(
-                "`endpoint = {:?}` is not an http or https URL",
-                redact(&endpoint)
-            )));
-        };
-        if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
-            return Err(self.misconfigured(
-                "`endpoint` is an origin — scheme, host and port — with no path, query or \
-                 credentials in it"
-                    .to_string(),
-            ));
-        }
-        self.endpoint = Some(endpoint);
-        self.agent = OnceLock::new();
-        self.check_transport()?;
-        Ok(self)
+        self.client = self.client.with_endpoint(endpoint)?;
+        Ok(self.afresh())
     }
 
     /// The source's format, rather than each object's extension.
@@ -279,40 +261,105 @@ impl BucketSource {
         self
     }
 
-    /// Hold the source to these limits: rows, and bytes read and held, across every object.
-    pub fn with_limits(mut self, max_rows: u64, max_bytes: u64) -> BucketSource {
+    /// Hold the source to these limits: [`BucketSource::with_max_rows`] and
+    /// [`BucketSource::with_max_bytes`].
+    pub fn with_limits(self, max_rows: u64, max_bytes: u64) -> BucketSource {
+        self.with_max_rows(max_rows).with_max_bytes(max_bytes)
+    }
+
+    /// Refuse more rows than this across every object. Without it the limit is
+    /// [`crate::DEFAULT_MAX_ROWS`], except for CSV that is not compressed, which only its bytes
+    /// bound.
+    pub fn with_max_rows(mut self, max_rows: u64) -> BucketSource {
         self.max_rows = max_rows;
-        self.max_bytes = max_bytes;
+        self.read.max_rows = Some(max_rows);
         self
     }
 
+    /// Refuse more bytes than this, read and held, across every object: of text, once it is
+    /// decompressed. Without it the limit is [`crate::DEFAULT_MAX_BYTES`].
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> BucketSource {
+        self.max_bytes = max_bytes;
+        self.read.max_bytes = Some(max_bytes);
+        self.afresh()
+    }
+
     /// Read only these columns of a Parquet object, as [`crate::FileSource::with_columns`]: by
-    /// ranged `GET`s of its footer and their chunks. A CSV object ignores it.
+    /// ranged `GET`s of its footer and their chunks. A text object is parsed whole, and refused
+    /// when this names some of it.
     pub fn with_columns(mut self, columns: Vec<String>) -> BucketSource {
         self.columns = Some(columns);
+        self.ask_files_for_their_own();
         self
     }
 
     /// Read only these columns of a Parquet object when [`BucketSource::with_columns`] names
-    /// none — what a source's declared columns choose. Softer than `columns`: a CSV object is
+    /// none — what a source's declared columns choose. Softer than `columns`: a text object is
     /// read whole rather than refused, and an object with no ETag to pin ranges to is fetched
-    /// whole and decodes only these.
+    /// whole and decodes only these. When they are all [partitions](BucketSource::with_partitions),
+    /// an object is read for how many rows it has and nothing else.
     pub fn with_parquet_columns(mut self, columns: Vec<String>) -> BucketSource {
         self.parquet_columns = Some(columns);
+        self.ask_files_for_their_own();
         self
     }
 
-    /// Read these columns of a CSV object as text whatever their values look like, as
+    /// Read these columns of a text object as text whatever their values look like, as
     /// [`crate::FileSource::with_text_columns`]. A Parquet object ignores it.
     pub fn with_text_columns(mut self, names: impl IntoIterator<Item = String>) -> BucketSource {
-        self.csv = self.csv.with_text_columns(names);
+        self.read.text.extend(names);
         self
+    }
+
+    /// The columns the objects are declared to have, as
+    /// [`crate::FileSource::with_declared_columns`]: the shape of JSON objects with no rows
+    /// between them.
+    pub fn with_declared_columns(mut self, columns: Vec<(String, ColumnType)>) -> BucketSource {
+        self.read.declared = columns;
+        self
+    }
+
+    /// Where the rows are inside each JSON document, as [`crate::FileSource::with_records`]:
+    /// `data.items`. With no format named, what an object is is known only once it is listed, and
+    /// one that is not JSON is refused then.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for a path that is not names with dots between, and where
+    /// [`BucketSource::with_format`] has named a format that is not JSON.
+    pub fn with_records(mut self, path: impl Into<String>) -> Result<BucketSource, SourceError> {
+        self.read
+            .set_records(path.into())
+            .and_then(|()| self.format.map_or(Ok(()), |format| self.read.check(format)))
+            .map_err(|e| e.of(self.describe()))?;
+        Ok(self)
+    }
+
+    /// Read CSV objects written with something other than commas between their fields, or commas in
+    /// their numbers, as [`crate::FileSource::with_dialect`]. Set after
+    /// [`BucketSource::with_format`]; with no format named, objects that are not CSV are refused
+    /// when they are listed, which is when what they are is known.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for a format that is not CSV.
+    pub fn with_dialect(mut self, dialect: CsvDialect) -> Result<BucketSource, SourceError> {
+        self.read.dialect = dialect;
+        self.format
+            .map_or(Ok(()), |format| self.read.check(format))
+            .map_err(|e| e.of(self.describe()))?;
+        Ok(self)
     }
 
     /// The columns a Parquet object reads, when not all of them.
-    #[cfg_attr(not(feature = "parquet"), allow(dead_code))]
     fn parquet_read(&self) -> Option<&[String]> {
         self.columns.as_deref().or(self.parquet_columns.as_deref())
+    }
+
+    /// Whether a Parquet object has no column to give: all that are declared are partitions, which
+    /// its key says. What is read of it is how many rows it has.
+    fn only_partitions(&self) -> bool {
+        !self.partitions.is_empty() && self.parquet_read().is_some_and(<[String]>::is_empty)
     }
 
     /// The columns a Parquet object reads by ranged requests, when it is read that way: when it
@@ -329,17 +376,15 @@ impl BucketSource {
 
     /// Wait no longer than this for one request.
     pub fn with_timeout(mut self, timeout: Duration) -> BucketSource {
-        self.timeout = timeout;
-        self.agent = OnceLock::new();
+        self.client = self.client.with_timeout(timeout);
         self
     }
 
     /// Find the store's addresses through `resolver`, and connect only to what it returns, as
     /// [`crate::HttpSource::with_resolver`]. No proxy is used.
     pub fn with_resolver(mut self, resolver: Arc<dyn crate::network::Resolve>) -> BucketSource {
-        self.resolver = Some(resolver);
-        self.agent = OnceLock::new();
-        self
+        self.client = self.client.with_resolver(resolver);
+        self.afresh()
     }
 
     /// Sign every request with credentials read from these environment variables at each
@@ -353,362 +398,113 @@ impl BucketSource {
         mut self,
         credentials: CredentialsEnv,
     ) -> Result<BucketSource, SourceError> {
-        let names = [Some(&credentials.access_key), Some(&credentials.secret_key)]
-            .into_iter()
-            .chain([credentials.session_token.as_ref()]);
-        if names.flatten().any(|n| n.trim().is_empty()) {
-            return Err(self.misconfigured(
-                "a credential's environment variable is named by its name, and an empty name \
-                 names none"
-                    .to_string(),
-            ));
-        }
-        self.credentials = Some(credentials);
-        self.agent = OnceLock::new();
-        self.check_transport()?;
-        Ok(self)
+        self.client = self.client.with_credentials_env(credentials)?;
+        Ok(self.afresh())
+    }
+
+    /// Sign every request with an Azure storage account's own key, as
+    /// [`BucketClient::with_account_key_env`].
+    ///
+    /// # Errors
+    ///
+    /// As it.
+    pub fn with_account_key_env(
+        mut self,
+        name: impl Into<String>,
+    ) -> Result<BucketSource, SourceError> {
+        self.client = self.client.with_account_key_env(name)?;
+        Ok(self.afresh())
+    }
+
+    /// Whether this is a container of an Azure storage account.
+    pub fn is_azure(&self) -> bool {
+        self.client.is_azure()
+    }
+
+    /// Whether this is a bucket on S3, or on a store that speaks its protocol: one with a region.
+    pub fn is_s3(&self) -> bool {
+        self.client.is_s3()
+    }
+
+    /// Sign every request with the credentials of where this process runs, as
+    /// [`BucketClient::with_ambient_credentials`] finds them. One lookup serves every source in the
+    /// process.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for an endpoint of plain `http` to anything but this
+    /// machine.
+    pub fn with_ambient_credentials(mut self) -> Result<BucketSource, SourceError> {
+        self.client = self.client.with_ambient_credentials()?;
+        Ok(self.afresh())
     }
 
     /// The bucket's name.
     pub fn bucket(&self) -> &str {
-        &self.bucket
+        self.client.bucket()
     }
 
     /// The prefix, or the key for [`Select::Key`].
     pub fn prefix(&self) -> &str {
-        &self.prefix
-    }
-
-    fn check_transport(&self) -> Result<(), SourceError> {
-        if let (Some(endpoint), Some(_)) = (&self.endpoint, &self.credentials) {
-            if endpoint.starts_with("http://") && !is_loopback(endpoint) {
-                return Err(self.misconfigured(
-                    "credentials are not sent over plain http to another machine; use an \
-                     https endpoint"
-                        .to_string(),
-                ));
-            }
-        }
-        Ok(())
+        self.client.prefix()
     }
 
     fn misconfigured(&self, reason: String) -> SourceError {
-        SourceError::Misconfigured {
-            source: self.describe(),
-            reason: kept(reason),
-        }
+        self.client.misconfigured(reason)
     }
 
     fn unreachable(&self, reason: impl Into<String>) -> SourceError {
-        SourceError::Unreachable {
-            source: self.describe(),
-            reason: kept(reason.into()),
-        }
+        self.client.unreachable(reason)
     }
 
     fn unreadable(&self, reason: impl Into<String>) -> SourceError {
-        SourceError::Unreadable {
-            source: self.describe(),
-            reason: kept(reason.into()),
-        }
-    }
-}
-
-/// The most characters of an error's reason. Keys, a listing's text and a store's messages are
-/// the store's to choose, and every error here passes through [`kept`] on its way out.
-const MAX_REASON: usize = 1000;
-
-/// `reason` as an error carries it: at most [`MAX_REASON`] characters, on one line. A key is
-/// percent-decoded from a listing, so `%0A` would otherwise be a newline in a log; a store's
-/// error message is whatever the store says.
-fn kept(reason: String) -> String {
-    match crate::text::capped(&reason, MAX_REASON) {
-        std::borrow::Cow::Borrowed(_) => reason,
-        std::borrow::Cow::Owned(capped) => capped,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Requests
-// ---------------------------------------------------------------------------
-
-/// What a `HEAD` or a listing says of one object, and the response a `GET` hands back.
-struct Response {
-    status: u16,
-    headers: ureq::http::HeaderMap,
-    body: ureq::Body,
-}
-
-impl BucketSource {
-    /// The origin, the `Host` header, and the path a key is at.
-    fn address(&self, key: &str) -> (String, String, String) {
-        let key = sigv4::encode(key, true);
-        match &self.endpoint {
-            Some(endpoint) => {
-                let host = endpoint
-                    .split_once("://")
-                    .map_or(endpoint.as_str(), |(_, h)| h)
-                    .to_string();
-                (endpoint.clone(), host, format!("/{}/{key}", self.bucket))
-            }
-            // A bucket name with a dot is not covered by AWS's wildcard certificate as a
-            // subdomain, so it is addressed by path, which AWS still serves for reads.
-            None if self.bucket.contains('.') => {
-                let host = format!("s3.{}.amazonaws.com", self.region);
-                (
-                    format!("https://{host}"),
-                    host,
-                    format!("/{}/{key}", self.bucket),
-                )
-            }
-            None => {
-                let host = format!("{}.s3.{}.amazonaws.com", self.bucket, self.region);
-                (format!("https://{host}"), host, format!("/{key}"))
-            }
-        }
+        self.client.unreadable(reason)
     }
 
-    fn credentials(&self) -> Result<Option<Credentials>, SourceError> {
-        let Some(names) = &self.credentials else {
-            return Ok(None);
-        };
-        let read = |var: &str| match std::env::var(var) {
-            Ok(v) if !v.trim().is_empty() => Ok(v.trim().to_string()),
-            // Not retryable: a variable does not set itself between two refreshes.
-            _ => Err(self.misconfigured(format!(
-                "the credentials are read from the environment variable `{var}`, and it is not \
-                 set (or is empty) in this process"
-            ))),
-        };
-        Ok(Some(Credentials {
-            access_key: read(&names.access_key)?,
-            secret_key: read(&names.secret_key)?,
-            session_token: names.session_token.as_deref().map(read).transpose()?,
-        }))
+    /// Whether `object`'s bytes are held for the next load: when it is one of many, and its ETag
+    /// can say that the next listing names the same bytes.
+    fn keeps(&self, object: &Object) -> bool {
+        self.select == Select::All && !object.etag.is_empty()
     }
 
-    fn agent(&self) -> ureq::Agent {
-        self.agent.get_or_init(|| self.new_agent()).clone()
-    }
-
-    fn new_agent(&self) -> ureq::Agent {
-        let builder = ureq::Agent::config_builder();
-        // As `HttpSource`: a signed request over plain http (to this machine, the only place
-        // `check_transport` allows one) does not go through a proxy in clear.
-        let builder = match &self.endpoint {
-            Some(e) if self.credentials.is_some() && e.starts_with("http://") => {
-                builder.proxy(None)
-            }
-            // A source with a resolver connects only where it said, which a proxy would not.
-            _ if self.resolver.is_some() => builder.proxy(None),
-            _ => builder,
-        };
-        let config = builder
-            .timeout_global(Some(self.timeout))
-            // A store that redirects a signed request is saying the bucket is in another
-            // region; the signature would not survive the move, and the error says where.
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .build();
-        crate::network::agent(config, self.resolver.as_ref())
-    }
-
-    /// Send `method` for `key` (or the bucket, for a listing) with `query` and `headers`,
-    /// signed when the source has credentials.
-    fn send(
-        &self,
-        method: &str,
-        key: &str,
-        query: &[(&str, &str)],
-        headers: &[(&str, &str)],
-    ) -> Result<Response, SourceError> {
-        let (origin, host, path) = self.address(key);
-        let query = sigv4::canonical_query(query);
-        let url = if query.is_empty() {
-            format!("{origin}{path}")
-        } else {
-            format!("{origin}{path}?{query}")
-        };
-        let signature = match self.credentials()? {
-            Some(credentials) => sigv4::sign(
-                &sigv4::Request {
-                    method,
-                    host: &host,
-                    path: &path,
-                    query: &query,
-                    headers,
-                    region: &self.region,
-                    amz_date: &sigv4::amz_date(SystemTime::now()),
-                },
-                &credentials,
-            ),
-            None => Vec::new(),
-        };
-        let agent = self.agent();
-        let result = if method == "HEAD" {
-            let mut request = agent.head(&url);
-            for (name, value) in headers.iter().copied() {
-                request = request.header(name, value);
-            }
-            for (name, value) in &signature {
-                request = request.header(*name, value.as_str());
-            }
-            request.call()
-        } else {
-            let mut request = agent.get(&url);
-            for (name, value) in headers.iter().copied() {
-                request = request.header(name, value);
-            }
-            for (name, value) in &signature {
-                request = request.header(*name, value.as_str());
-            }
-            request.call()
-        };
-        // `e.to_string()`, never the debug form: a request's debug form carries its headers.
-        let response = result.map_err(|e| match crate::network::refusal(&e) {
-            // A resolver's refusal is where the request may go, not an outage to retry.
-            Some(why) => self.misconfigured(format!("this host does not fetch it: {why}")),
-            None => self.unreachable(e.to_string()),
-        })?;
-        let status = response.status().as_u16();
-        let (parts, body) = response.into_parts();
-        Ok(Response {
-            status,
-            headers: parts.headers,
-            body,
-        })
-    }
-
-    /// A status that is not success, with what the store said about it, split as
-    /// `HttpSource` splits one: 5xx, 429 and a failed `If-Match` are worth waiting for; the
-    /// rest is configuration.
-    fn status_error(&self, what: &str, response: Response) -> SourceError {
-        // The first few KiB, whatever the body's length: S3's `<Code>` comes first, and a
-        // store that sends more than that is not owed the memory to say it.
-        let mut xml = Vec::new();
-        let _ = std::io::Read::read_to_end(
-            &mut std::io::Read::take(response.body.into_reader(), MAX_ERROR_BODY),
-            &mut xml,
-        );
-        let said = listing::error(&xml)
-            .map(|said| crate::text::capped(&said, crate::text::SHOWN_MESSAGE).into_owned());
-        let reason = match (&said, response.status) {
-            (_, 412) => format!(
-                "{what}: the object changed while it was read; the next refresh reads the new one"
-            ),
-            (Some(said), 301) => {
-                format!("{what}: HTTP 301, the bucket is in another region ({said}); set `region`")
-            }
-            (Some(said), status) => format!("{what}: HTTP {status}, {said}"),
-            (None, status) => format!("{what}: HTTP {status}"),
-        };
-        match response.status {
-            s if s >= 500 || s == 429 || s == 412 => self.unreachable(reason),
-            _ => self.unreadable(reason),
-        }
-    }
-
-    /// Every object under the prefix, page by page.
-    fn list(&self) -> Result<Vec<Object>, SourceError> {
-        let mut objects = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let mut query = vec![
-                ("list-type", "2"),
-                ("encoding-type", "url"),
-                ("prefix", self.prefix.as_str()),
-            ];
-            if let Some(token) = &token {
-                query.push(("continuation-token", token.as_str()));
-            }
-            let response = self.send("GET", "", &query, &[])?;
-            if response.status != 200 {
-                return Err(self.status_error("listing the prefix", response));
-            }
-            let xml = response
-                .body
-                .into_with_config()
-                .limit(MAX_LISTING_PAGE)
-                .read_to_vec()
-                .map_err(|e| self.unreachable(format!("reading the listing: {e}")))?;
-            let page =
-                listing::page(&xml).map_err(|e| self.unreadable(format!("the listing: {e}")))?;
-            objects.extend(page.objects);
-            if objects.len() > MAX_LISTED {
-                return Err(self.unreadable(format!(
-                    "more than {MAX_LISTED} objects under the prefix; a dashboard reads a \
-                     published mart, so narrow the prefix to one"
-                )));
-            }
-            match page.next {
-                Some(next) if Some(&next) != token.as_ref() => token = Some(next),
-                Some(_) => {
-                    return Err(self.unreadable(
-                        "the listing hands back the token it was given, and would never end",
-                    ))
-                }
-                None => return Ok(objects),
-            }
-        }
-    }
-
-    /// One object, by `HEAD`.
-    fn head(&self, key: &str) -> Result<Object, SourceError> {
-        self.head_if_present(key, false)?
-            .ok_or_else(|| self.unreadable(format!("`{key}`: HTTP 404")))
-    }
-
-    /// One object, by `HEAD` — or `None` when it is not there and `absent_ok`.
-    fn head_if_present(&self, key: &str, absent_ok: bool) -> Result<Option<Object>, SourceError> {
-        let response = self.send("HEAD", key, &[], &[])?;
-        if absent_ok && response.status == 404 {
-            return Ok(None);
-        }
-        if response.status != 200 {
-            return Err(self.status_error(&format!("`{key}`"), response));
-        }
-        let header = |name: &str| {
-            response
-                .headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-        Ok(Some(Object {
-            key: key.to_string(),
-            etag: header("etag").unwrap_or_default(),
-            size: header("content-length")
-                .and_then(|n| n.parse().ok())
-                .ok_or_else(|| self.unreadable(format!("`{key}`: HEAD gave no length")))?,
-            last_modified: header("last-modified").unwrap_or_default(),
-        }))
-    }
-
-    /// `object`'s bytes — all of them, or `len` at `start` — as the listing described it:
-    /// `If-Match` its ETag, so a replaced object is refused rather than read across.
+    /// `object`'s bytes — all of them, or `len` at `start` — as the listing described it, from
+    /// the cache when they are held there.
+    #[cfg(feature = "parquet")]
     fn get(&self, object: &Object, range: Option<(u64, usize)>) -> Result<Vec<u8>, SourceError> {
-        let range_header = range.map(|(start, len)| {
-            format!("bytes={start}-{}", start + (len as u64).saturating_sub(1))
-        });
-        let mut headers: Vec<(&str, &str)> = Vec::new();
-        if !object.etag.is_empty() {
-            headers.push(("if-match", object.etag.as_str()));
+        if !self.keeps(object) {
+            return self.fetch(object, range);
         }
-        if let Some(r) = &range_header {
-            headers.push(("range", r.as_str()));
+        let (start, len) = prefetch::span(object, range);
+        if let Some(bytes) = self.cache.find(object, start, len) {
+            return Ok(bytes);
         }
-        let response = self.send("GET", &object.key, &[], &headers)?;
-        let expected = if range.is_some() { 206 } else { 200 };
-        if response.status != expected {
-            return Err(self.status_error(&format!("`{}`", object.key), response));
+        let bytes = self.fetch(object, range)?;
+        self.cache
+            .keep(object, start, bytes.clone(), self.max_bytes);
+        Ok(bytes)
+    }
+
+    /// All of `object`'s bytes, shared with the cache when they are held there.
+    fn whole(&self, object: &Object) -> Result<Arc<Vec<u8>>, SourceError> {
+        if !self.keeps(object) {
+            return self.fetch(object, None).map(Arc::new);
         }
-        let want = range.map_or(object.size, |(_, len)| len as u64);
-        let bytes = response
-            .body
-            .into_with_config()
-            .limit(want.saturating_add(1))
-            .read_to_vec()
-            .map_err(|e| self.unreachable(format!("reading `{}`: {e}", object.key)))?;
+        if let Some(bytes) = self.cache.whole(object) {
+            return Ok(bytes);
+        }
+        let bytes = Arc::new(self.fetch(object, None)?);
+        self.cache
+            .keep(object, 0, Arc::clone(&bytes), self.max_bytes);
+        Ok(bytes)
+    }
+
+    /// The same, from the store: `If-Match` its ETag, so a replaced object is refused rather
+    /// than read across.
+    fn fetch(&self, object: &Object, range: Option<(u64, usize)>) -> Result<Vec<u8>, SourceError> {
+        let etag = Some(object.etag.as_str()).filter(|etag| !etag.is_empty());
+        let (_, want) = prefetch::span(object, range);
+        let mut bytes = self.client.get(&object.key, etag, range, want)?.bytes;
+        bytes.shrink_to_fit();
         if bytes.len() as u64 != want {
             return Err(self.unreachable(format!(
                 "`{}` sent {} bytes where {want} were asked for",
@@ -729,13 +525,18 @@ struct Selection {
     /// In key order.
     objects: Vec<Object>,
     marker: Option<Object>,
+    /// How many requests listed them, each as of its own moment.
+    pages: usize,
+    /// What each partition named reads as over every object that matched, chosen or not: see
+    /// [`BucketSource::partitions_of`].
+    partition_types: Vec<ColumnType>,
 }
 
 impl BucketSource {
     /// The key prefix's directory: where `ready` is looked for.
     fn directory(&self) -> &str {
-        match self.prefix.rfind('/') {
-            Some(i) => &self.prefix[..=i],
+        match self.prefix().rfind('/') {
+            Some(i) => &self.prefix()[..=i],
             None => "",
         }
     }
@@ -744,20 +545,38 @@ impl BucketSource {
         let name = key.rsplit('/').next().unwrap_or(key);
         // A key ending in `/` is a folder's placeholder, never data.
         !name.is_empty()
-            && match &self.pattern {
-                Some(pattern) => glob(pattern, name),
-                None => !name.starts_with(['_', '.']),
-            }
+            && several::wanted(self.pattern.as_deref(), name)
+            // Whatever the pattern: `*.parquet` is what an unfinished write's files are called
+            // too, and reading them counts their rows twice once it finishes.
+            && !self.in_hidden_directory(key)
+    }
+
+    /// Whether a directory of `key` beneath the prefix is hidden. One the prefix itself names, or
+    /// begins to, is one somebody asked for.
+    fn in_hidden_directory(&self, key: &str) -> bool {
+        let below = key.strip_prefix(self.prefix()).unwrap_or(key);
+        let below = match self.prefix() {
+            whole if whole.is_empty() || whole.ends_with('/') => below,
+            _ => below.split_once('/').map_or("", |(_, rest)| rest),
+        };
+        below.rsplit('/').skip(1).any(several::hidden)
     }
 
     fn selection(&self) -> Result<Selection, SourceError> {
         if self.select == Select::Key {
+            let key = self.prefix();
+            let object = self
+                .client
+                .head(key)?
+                .ok_or_else(|| self.unreadable(format!("`{key}`: HTTP 404")))?;
             return Ok(Selection {
-                objects: vec![self.head(&self.prefix)?],
+                partition_types: self.partition_types(std::slice::from_ref(&object)),
+                objects: vec![object],
                 marker: None,
+                pages: 1,
             });
         }
-        let listed = self.list()?;
+        let (listed, pages) = self.client.list_pages(self.prefix())?;
         let marker_key = self
             .ready
             .as_ref()
@@ -766,8 +585,12 @@ impl BucketSource {
         // prefix like `m/part-` puts the marker at `m/_SUCCESS` — it is asked for by `HEAD`.
         let marker = match &marker_key {
             None => None,
-            Some(k) if k.starts_with(&self.prefix) => listed.iter().find(|o| &o.key == k).cloned(),
-            Some(k) => self.head_if_present(k, true)?,
+            Some(k) if k.starts_with(self.prefix()) => listed.iter().find(|o| &o.key == k).cloned(),
+            Some(k) => self.client.head(k)?,
+        };
+        let tables = match self.select {
+            Select::All => several::lake_tables(listed.iter().map(|o| o.key.as_str())),
+            Select::Newest | Select::Key => BTreeMap::new(),
         };
         let mut chosen: Vec<Object> = listed
             .into_iter()
@@ -781,19 +604,24 @@ impl BucketSource {
             }));
         }
         chosen.sort_by(|a, b| a.key.cmp(&b.key));
-        if self.select == Select::Newest {
-            let newest = chosen
-                .iter()
-                .max_by(|a, b| {
-                    let (ta, tb) = (instant(&a.last_modified), instant(&b.last_modified));
-                    ta.as_ref()
-                        .map(Instant::key)
-                        .cmp(&tb.as_ref().map(Instant::key))
-                        .then_with(|| a.key.cmp(&b.key))
-                })
-                .cloned()
-                .expect("not empty");
-            chosen = vec![newest];
+        for (table, format) in &tables {
+            let first = chosen.partition_point(|o| o.key.as_str() < table.as_str());
+            if chosen
+                .get(first)
+                .is_some_and(|o| o.key.starts_with(table.as_str()))
+            {
+                return Err(self.misconfigured(several::lake_refusal(
+                    table,
+                    format,
+                    "the whole bucket",
+                )));
+            }
+        }
+        let partition_types = self.partition_types(&chosen);
+        match (self.select, self.last) {
+            (Select::Newest, _) => chosen = newest(chosen, 1),
+            (_, Some(last)) => chosen = newest(chosen, last),
+            _ => {}
         }
         if let Some(name) = &self.ready {
             let newest = chosen
@@ -836,7 +664,33 @@ impl BucketSource {
         Ok(Selection {
             objects: chosen,
             marker,
+            pages,
+            partition_types,
         })
+    }
+
+    /// Refuse a listing of several pages when an object of it that may be held is no longer as it
+    /// was listed. What moved between two pages is listed beside what took its place, and for
+    /// bytes that are fetched `If-Match` finds that out; for bytes that are held nothing is asked
+    /// of the store, so it is asked here, once for all of them.
+    fn pages_agree(&self, selection: &Selection) -> Result<(), SourceError> {
+        if selection.pages < 2 || !selection.objects.iter().any(|o| self.keeps(o)) {
+            return Ok(());
+        }
+        let now = self.client.list(self.prefix())?;
+        let now: HashMap<&str, &Object> = now.iter().map(|o| (o.key.as_str(), o)).collect();
+        match selection
+            .objects
+            .iter()
+            .find(|o| self.keeps(o) && now.get(o.key.as_str()) != Some(o))
+        {
+            None => Ok(()),
+            Some(moved) => Err(self.unreachable(format!(
+                "`{}` was replaced or deleted while the prefix was listed; the next refresh lists \
+                 it again",
+                moved.key
+            ))),
+        }
     }
 
     /// What one object is read as.
@@ -845,8 +699,9 @@ impl BucketSource {
             Some(f) => f,
             None => FileFormat::of_extension(Path::new(&object.key)).ok_or_else(|| {
                 self.misconfigured(format!(
-                    "`{}` has no `.csv` or `.parquet` extension; name the source's `format`",
-                    object.key
+                    "`{}` has none of the extensions {}; name the source's `format`",
+                    object.key,
+                    FileFormat::EXTENSIONS
                 ))
             })?,
         };
@@ -890,6 +745,24 @@ impl Instant {
     }
 }
 
+/// The `n` newest of `objects`, in key order. The newest is the one the store dates last, and of
+/// two dated alike the one whose key sorts last; one with no time that can be read is older than
+/// any that has one.
+fn newest(objects: Vec<Object>, n: usize) -> Vec<Object> {
+    let mut dated: Vec<(Option<Instant>, Object)> = objects
+        .into_iter()
+        .map(|o| (instant(&o.last_modified), o))
+        .collect();
+    dated.sort_by(|(a_at, a), (b_at, b)| {
+        let (a_at, b_at) = (a_at.as_ref(), b_at.as_ref());
+        (b_at.map(Instant::key), &b.key).cmp(&(a_at.map(Instant::key), &a.key))
+    });
+    dated.truncate(n);
+    let mut kept: Vec<Object> = dated.into_iter().map(|(_, o)| o).collect();
+    kept.sort_by(|a, b| a.key.cmp(&b.key));
+    kept
+}
+
 /// `text` as an [`Instant`], from either form; `None` for anything else.
 fn instant(text: &str) -> Option<Instant> {
     let t = text.trim();
@@ -909,49 +782,12 @@ fn instant(text: &str) -> Option<Instant> {
             nanos: Some(nanos),
         });
     }
-    let parts: Vec<&str> = t.split_whitespace().collect();
-    if let [_, day, month, year, time, "GMT"] = parts.as_slice() {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        let month = MONTHS.iter().position(|m| m == month)? + 1;
-        let (day, year): (u32, u32) = (day.parse().ok()?, year.parse().ok()?);
-        if time.len() == 8 && time.as_bytes()[2] == b':' && time.as_bytes()[5] == b':' {
-            return Some(Instant {
-                second: format!("{year:04}-{month:02}-{day:02}T{time}"),
-                nanos: None,
-            });
-        }
-    }
-    None
-}
-
-/// `name` against `pattern`: `*` any run of characters, `?` any one, everything else itself.
-fn glob(pattern: &str, name: &str) -> bool {
-    let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
-    let (mut i, mut j) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while j < n.len() {
-        match p.get(i) {
-            Some('*') => {
-                star = Some((i, j));
-                i += 1;
-            }
-            Some(&c) if c == '?' || c == n[j] => {
-                i += 1;
-                j += 1;
-            }
-            _ => match star {
-                Some((si, sj)) => {
-                    i = si + 1;
-                    j = sj + 1;
-                    star = Some((si, sj + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    p[i..].iter().all(|&c| c == '*')
+    let mut second = crate::calendar::http_date(t)?;
+    second.truncate(19);
+    Some(Instant {
+        second,
+        nanos: None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -959,40 +795,74 @@ fn glob(pattern: &str, name: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 impl BucketSource {
-    /// One object into `into`, held to `max_rows` and `max_bytes`.
-    fn load_object(
-        &self,
-        object: &Object,
-        format: FileFormat,
-        max_rows: u64,
-        max_bytes: u64,
-        into: Box<dyn FrameBuilder>,
-    ) -> Result<Arc<dyn Frame>, SourceError> {
-        match format {
-            FileFormat::Csv => {
-                let text = self.text(object, max_bytes)?;
-                csv::parse_into_with(&text, into, &self.csv)
-                    .map_err(|e| self.unreadable(format!("`{}`: {e}", object.key)))
+    /// What every object is read as, which is one format or a refusal.
+    fn one_format(&self, objects: &[Object]) -> Result<FileFormat, SourceError> {
+        let mut one: Option<(FileFormat, &Object)> = None;
+        for object in objects {
+            let format = self.format_of(object)?;
+            match one {
+                None => one = Some((format, object)),
+                Some((first, _)) if first == format => {}
+                Some((first, of)) => {
+                    return Err(self.unreadable(format!(
+                        "`{}` is {format} where `{}` is {first}; `select = \"all\"` reads objects \
+                         of one format",
+                        object.key, of.key
+                    )))
+                }
             }
-            FileFormat::Parquet => self.load_parquet(object, max_rows, max_bytes, into),
         }
+        let (format, first) =
+            one.ok_or_else(|| self.unreadable("no object was selected".to_string()))?;
+        self.read
+            .check(format)
+            .map_err(|e| self.text_error(e.within(&first.key)))?;
+        Ok(format)
     }
 
-    fn text(&self, object: &Object, max_bytes: u64) -> Result<String, SourceError> {
+    /// The bytes of every object of a text format, as they were fetched. They are held together,
+    /// which the limit allows for, because deciding a column over all of them takes every one
+    /// before the first can be kept; what they decompress to is not. What the cache holds is
+    /// shared with it, not copied.
+    fn texts(
+        &self,
+        objects: &[Object],
+        format: FileFormat,
+    ) -> Result<Vec<Arc<Vec<u8>>>, SourceError> {
         if self.columns.is_some() {
             return Err(self.misconfigured(format!(
-                "`columns` names what a Parquet object reads, and `{}` is CSV, which is parsed \
-                 whole",
-                object.key
+                "`columns` names what a Parquet object reads, and `{}` is {format}, which is \
+                 parsed whole",
+                objects[0].key
             )));
         }
-        self.fits(object, max_bytes)?;
-        String::from_utf8(self.get(object, None)?).map_err(|_| {
-            self.unreadable(format!(
-                "`{}` is not UTF-8 text; a CSV object is read as text",
-                object.key
-            ))
-        })
+        self.whole_fits(objects)?;
+        objects
+            .iter()
+            .map(|object| {
+                self.fits(object, self.max_bytes)?;
+                self.whole(object)
+            })
+            .collect()
+    }
+
+    /// Refuse objects read whole that are more bytes between them than the source may read,
+    /// before any is fetched.
+    fn whole_fits<'a>(
+        &self,
+        objects: impl IntoIterator<Item = &'a Object>,
+    ) -> Result<(), SourceError> {
+        let (count, total) = objects.into_iter().fold((0, 0u64), |(n, total), o| {
+            (n + 1, total.saturating_add(o.size))
+        });
+        if count > 1 && total > self.max_bytes {
+            return Err(self.unreadable(format!(
+                "the {count} objects selected that are read whole are {total} bytes, over this \
+                 source's limit of {} bytes",
+                self.max_bytes
+            )));
+        }
+        Ok(())
     }
 
     fn fits(&self, object: &Object, max_bytes: u64) -> Result<(), SourceError> {
@@ -1005,25 +875,25 @@ impl BucketSource {
         Ok(())
     }
 
-    /// One object's columns and their types, at no more cost than loading it.
-    fn object_schema(
-        &self,
-        object: &Object,
-        format: FileFormat,
-    ) -> Result<Vec<(String, ColumnType)>, SourceError> {
-        match format {
-            FileFormat::Csv => {
-                let text = self.text(object, self.max_bytes)?;
-                let columns = csv::parse_columns_with(&text, &self.csv)
-                    .map_err(|e| self.unreadable(format!("`{}`: {e}", object.key)))?;
-                Ok(columns
-                    .iter()
-                    .map(|c| (c.name.clone(), c.data.column_type()))
-                    .collect())
-            }
-            FileFormat::Parquet => self.parquet_schema(object),
+    fn text_error(&self, e: TextError) -> SourceError {
+        match e {
+            TextError::Unreadable(why) => self.unreadable(why),
+            TextError::Misconfigured(why) => self.misconfigured(why),
         }
     }
+}
+
+/// `objects`, each with its bytes in `texts`, as the reader takes them.
+fn parts<'a>(objects: &'a [Object], texts: &'a [Arc<Vec<u8>>]) -> Vec<TextPart<'a>> {
+    objects
+        .iter()
+        .zip(texts)
+        .map(|(object, bytes)| TextPart {
+            file: Some(&object.key),
+            name: Some(&object.key),
+            bytes,
+        })
+        .collect()
 }
 
 #[cfg(feature = "parquet")]
@@ -1047,41 +917,97 @@ impl BucketSource {
             None => {
                 self.fits(object, max_bytes)?;
                 let body = bytes::Bytes::from(self.get(object, None)?);
-                crate::parquet::load_bytes(body, limits, self.parquet_read(), into)
+                crate::parquet::refuse_columns(&body, object.size, limits, &self.partitions)
+                    .and_then(|()| {
+                        crate::parquet::load_bytes(body, limits, self.parquet_read(), into)
+                    })
                     .map_err(|e| self.parquet_error(object, e))
             }
             Some(columns) => {
                 self.pinned(object)?;
                 let remote = Remote::new(self, object, max_bytes);
-                crate::parquet::load_ranges(&remote, object.size, limits, columns, into).map_err(
-                    |e| {
+                crate::parquet::refuse_columns(&remote, object.size, limits, &self.partitions)
+                    .and_then(|()| {
+                        crate::parquet::load_ranges(&remote, object.size, limits, columns, into)
+                    })
+                    .map_err(|e| {
                         remote
                             .failure()
                             .unwrap_or_else(|| self.parquet_error(object, e))
-                    },
-                )
+                    })
             }
         }
     }
 
-    fn parquet_schema(&self, object: &Object) -> Result<Vec<(String, ColumnType)>, SourceError> {
+    /// How many rows `object` has, by its footer and nothing else in it.
+    fn parquet_rows(&self, object: &Object) -> Result<u64, SourceError> {
         let limits = self.limits(self.max_rows, self.max_bytes);
         match self.ranged(object) {
             None => {
                 self.fits(object, self.max_bytes)?;
                 let body = bytes::Bytes::from(self.get(object, None)?);
-                crate::parquet::schema_bytes(&body, limits, self.parquet_read())
+                crate::parquet::refuse_columns(&body, object.size, limits, &self.partitions)
+                    .and_then(|()| crate::parquet::count_rows(&body, object.size, limits))
+                    .map_err(|e| self.parquet_error(object, e))
+            }
+            Some(_) => {
+                let remote = Remote::new(self, object, self.max_bytes);
+                crate::parquet::refuse_columns(&remote, object.size, limits, &self.partitions)
+                    .and_then(|()| crate::parquet::count_rows(&remote, object.size, limits))
+                    .map_err(|e| {
+                        remote
+                            .failure()
+                            .unwrap_or_else(|| self.parquet_error(object, e))
+                    })
+            }
+        }
+    }
+
+    fn parquet_schema(&self, object: &Object) -> Result<Vec<(String, ColumnType)>, SourceError> {
+        if self.only_partitions() {
+            return self.parquet_rows(object).map(|_| Vec::new());
+        }
+        let limits = self.limits(self.max_rows, self.max_bytes);
+        match self.ranged(object) {
+            None => {
+                self.fits(object, self.max_bytes)?;
+                let body = bytes::Bytes::from(self.get(object, None)?);
+                crate::parquet::refuse_columns(&body, object.size, limits, &self.partitions)
+                    .and_then(|()| crate::parquet::schema_bytes(&body, limits, self.parquet_read()))
                     .map_err(|e| self.parquet_error(object, e))
             }
             Some(columns) => {
                 self.pinned(object)?;
                 let remote = Remote::new(self, object, self.max_bytes);
-                crate::parquet::schema_ranges(&remote, object.size, limits, columns).map_err(|e| {
-                    remote
-                        .failure()
-                        .unwrap_or_else(|| self.parquet_error(object, e))
-                })
+                crate::parquet::refuse_columns(&remote, object.size, limits, &self.partitions)
+                    .and_then(|()| {
+                        crate::parquet::schema_ranges(&remote, object.size, limits, columns)
+                    })
+                    .map_err(|e| {
+                        remote
+                            .failure()
+                            .unwrap_or_else(|| self.parquet_error(object, e))
+                    })
             }
+        }
+    }
+
+    /// The ranges a read of `object` by ranges asks for once it has the footer, which is asked
+    /// for here. Nothing, when the footer refuses: the read is what says why.
+    fn ranges_wanted(&self, object: &Object) -> Result<Vec<Option<(u64, usize)>>, SourceError> {
+        let Some(columns) = self.ranged(object) else {
+            return Ok(Vec::new());
+        };
+        let limits = self.limits(self.max_rows, self.max_bytes);
+        let remote = Remote::new(self, object, self.max_bytes);
+        let wanted = crate::parquet::ranges_wanted(&remote, object.size, limits, columns);
+        match remote.failure() {
+            Some(unreached) => Err(unreached),
+            None => Ok(wanted
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(start, end)| Some((start, (end - start) as usize)))
+                .collect()),
         }
     }
 
@@ -1117,6 +1043,18 @@ impl BucketSource {
         _max_bytes: u64,
         _into: Box<dyn FrameBuilder>,
     ) -> Result<Arc<dyn Frame>, SourceError> {
+        Err(self.misconfigured(
+            FileFormat::Parquet
+                .not_compiled_reason()
+                .unwrap_or_default(),
+        ))
+    }
+
+    fn ranges_wanted(&self, _object: &Object) -> Result<Vec<Option<(u64, usize)>>, SourceError> {
+        Ok(Vec::new())
+    }
+
+    fn parquet_rows(&self, _object: &Object) -> Result<u64, SourceError> {
         Err(self.misconfigured(
             FileFormat::Parquet
                 .not_compiled_reason()
@@ -1260,241 +1198,67 @@ impl crate::parquet::Ranges for Remote<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// `all`: several objects, one frame
+// `all`: several Parquet objects, one frame
 // ---------------------------------------------------------------------------
 
-/// The frame `all` builds: the caller's builder, filled by each object in turn.
-struct Concat {
-    inner: Box<dyn FrameBuilder>,
-    /// The first object's columns, which every later one must have.
-    schema: Vec<(String, ColumnType)>,
-    first: String,
-    /// The first difference found, which refuses the source.
-    mismatch: Option<String>,
-    /// Rows pushed so far: values pushed into the first column.
-    rows: u64,
-    /// What the frame holds so far, counted as the reader counts it under [`Part::layout`]:
-    /// a number's slot, a boolean's, a text's and its bytes.
-    held: u64,
-    /// Those slots' sizes, from the caller's builder's layout.
-    slots: (u64, u64, u64),
-}
-
-/// One object's view of [`Concat`]: the first object begins the columns, every later one is
-/// checked against them, column for column, and pushes into the same ones.
-struct Part {
-    shared: Rc<RefCell<Concat>>,
-    key: String,
-    first: bool,
-    begun: usize,
-}
-
-impl Part {
-    fn differs(&self, concat: &mut Concat, why: String) {
-        concat.mismatch.get_or_insert_with(|| {
-            format!(
-                "`select = \"all\"` reads objects of one shape, and `{}` {why} where `{}` has \
-                 the source's columns",
-                self.key, concat.first
-            )
-        });
-    }
-}
-
-impl FrameBuilder for Part {
-    fn begin_column(&mut self, name: &str, ty: ColumnType, hint: ColumnHint) -> usize {
-        let i = self.begun;
-        self.begun += 1;
-        let shared = Rc::clone(&self.shared);
-        let mut concat = shared.borrow_mut();
-        if self.first {
-            concat.schema.push((name.to_string(), ty));
-            // Sized for the rows this object has: later objects grow the buffers. Text is
-            // never hinted to be a dictionary, because the next object's values are not known.
-            return concat.inner.begin_column(
-                name,
-                ty,
-                ColumnHint {
-                    rows: hint.rows,
-                    ..ColumnHint::default()
-                },
-            );
-        }
-        match concat.schema.get(i).cloned() {
-            Some((n, t)) if n == name && t == ty => {}
-            Some((n, t)) if n == name => self.differs(
-                &mut concat,
-                format!("has column `{name}` as {ty:?}, not {t:?},"),
-            ),
-            Some((n, _)) => self.differs(
-                &mut concat,
-                format!("has column `{name}` where the source has `{n}`"),
-            ),
-            None => self.differs(&mut concat, format!("has an extra column `{name}`")),
-        }
-        i
-    }
-
-    fn push_int(&mut self, col: usize, v: Option<i64>) {
-        let mut concat = self.shared.borrow_mut();
-        if concat.mismatch.is_none() {
-            concat.rows += u64::from(col == 0);
-            concat.held = concat.held.saturating_add(concat.slots.0);
-            concat.inner.push_int(col, v);
-        }
-    }
-
-    fn push_float(&mut self, col: usize, v: Option<f64>) {
-        let mut concat = self.shared.borrow_mut();
-        if concat.mismatch.is_none() {
-            concat.rows += u64::from(col == 0);
-            concat.held = concat.held.saturating_add(concat.slots.0);
-            concat.inner.push_float(col, v);
-        }
-    }
-
-    fn push_bool(&mut self, col: usize, v: Option<bool>) {
-        let mut concat = self.shared.borrow_mut();
-        if concat.mismatch.is_none() {
-            concat.rows += u64::from(col == 0);
-            concat.held = concat.held.saturating_add(concat.slots.1);
-            concat.inner.push_bool(col, v);
-        }
-    }
-
-    fn push_text(&mut self, col: usize, v: Option<&str>) {
-        let mut concat = self.shared.borrow_mut();
-        if concat.mismatch.is_none() {
-            concat.rows += u64::from(col == 0);
-            let cost = concat.slots.2 + v.map_or(0, |v| v.len() as u64);
-            concat.held = concat.held.saturating_add(cost);
-            concat.inner.push_text(col, v);
-        }
-    }
-
-    /// The object is done: a later one that stopped short of the source's columns is a
-    /// mismatch too. The frame is [`Concat`]'s, finished once every object is in.
-    fn finish(self: Box<Self>) -> Arc<dyn Frame> {
-        let shared = Rc::clone(&self.shared);
-        let mut concat = shared.borrow_mut();
-        if !self.first && self.begun < concat.schema.len() {
-            let missing = concat.schema[self.begun].0.clone();
-            self.differs(&mut concat, format!("has no column `{missing}`"));
-        }
-        Box::new(TableBuilder::new()).finish()
-    }
-
-    /// Counted as plain text whatever the backend: whether the frame keeps a column as a
-    /// dictionary was decided from the first object, and a later one must not be counted as
-    /// if it shared that dictionary.
-    fn layout(&self) -> Layout {
-        match self.shared.borrow().inner.layout() {
-            Layout::Columnar => Layout::PerCell {
-                number: 8,
-                boolean: 1,
-                text: 4,
-            },
-            per_cell => per_cell,
-        }
-    }
-}
-
 impl BucketSource {
-    /// Every object selected, into one frame. The byte limit is a running budget: each object may
-    /// read and hold what the objects before it have not — counted as the reader counts it, a
-    /// slot a value and a text's bytes — so a small object beside a large one is never starved,
-    /// and the frame stays within the limit however they split it. Rows are counted down the
-    /// same way.
-    fn load_all(
+    /// The rows of every Parquet object selected, for a source of nothing but partitions.
+    fn count_all(
         &self,
         objects: &[Object],
         into: Box<dyn FrameBuilder>,
+        tally: &Tally,
     ) -> Result<Arc<dyn Frame>, SourceError> {
-        let formats = objects
-            .iter()
-            .map(|o| self.format_of(o))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(i) = formats.iter().position(|f| *f != formats[0]) {
-            return Err(self.unreadable(format!(
-                "`{}` is {} where `{}` is {}; `select = \"all\"` reads objects of one format",
-                objects[i].key, formats[i], objects[0].key, formats[0]
-            )));
-        }
-        // Refused up front only for what is fetched whole: an object read by ranges costs its
-        // footer and chunks, which the running budget below holds it to, never its size.
-        let whole: Vec<&Object> = objects
-            .iter()
-            .filter(|o| formats[0] != FileFormat::Parquet || self.ranged(o).is_none())
-            .collect();
-        let total: u64 = whole.iter().map(|o| o.size).fold(0, u64::saturating_add);
-        if total > self.max_bytes {
-            return Err(self.unreadable(format!(
-                "the {} objects selected that are read whole are {total} bytes, over this \
-                 source's limit of {} bytes",
-                whole.len(),
-                self.max_bytes
-            )));
-        }
-        let slots = match into.layout() {
-            Layout::Columnar => (8, 1, 4),
-            Layout::PerCell {
-                number,
-                boolean,
-                text,
-            } => (number as u64, boolean as u64, text as u64),
-        };
-        let shared = Rc::new(RefCell::new(Concat {
-            inner: into,
-            schema: Vec::new(),
-            first: objects[0].key.clone(),
-            mismatch: None,
-            rows: 0,
-            held: 0,
-            slots,
-        }));
-        let mut rows_left = self.max_rows;
-        for (k, object) in objects.iter().enumerate() {
-            let budget = self.max_bytes.saturating_sub(shared.borrow().held);
-            if budget == 0 {
-                return Err(self.unreadable(format!(
-                    "the objects before `{}` fill this source's limit of {} bytes",
-                    object.key, self.max_bytes
-                )));
-            }
-            let part = Box::new(Part {
-                shared: Rc::clone(&shared),
-                key: object.key.clone(),
-                first: k == 0,
-                begun: 0,
-            });
-            let frame = self.load_object(object, formats[k], rows_left.max(1), budget, part)?;
-            drop(frame);
-            if let Some(why) = shared.borrow_mut().mismatch.take() {
-                return Err(self.unreadable(why));
-            }
-            // Rows bound a Parquet source, as for a file; a CSV is read whole.
-            let rows = shared.borrow().rows;
-            if formats[0] == FileFormat::Parquet && rows > self.max_rows {
+        let mut rows = 0u64;
+        for object in objects {
+            let has = self.parquet_rows(object)?;
+            rows = rows.saturating_add(has);
+            if rows > self.max_rows {
                 return Err(self.unreadable(format!(
                     "the objects selected hold more than this source's limit of {} rows",
                     self.max_rows
                 )));
             }
-            rows_left = self.max_rows.saturating_sub(rows);
+            tally.object_of(has);
         }
-        let concat = Rc::try_unwrap(shared)
-            .map_err(|_| self.unreadable("an object's reader kept hold of the frame"))?
-            .into_inner();
-        let frame = concat.inner.finish();
-        if frame.memory_size() as u64 > self.max_bytes {
-            return Err(self.unreadable(format!(
-                "the objects selected hold {} bytes together, over this source's limit of {} \
-                 bytes",
-                frame.memory_size(),
-                self.max_bytes
-            )));
+        Ok(into.finish())
+    }
+
+    /// Every Parquet object selected, into one frame.
+    fn load_all(
+        &self,
+        objects: &[Object],
+        into: Box<dyn FrameBuilder>,
+        tally: &Tally,
+    ) -> Result<Arc<dyn Frame>, SourceError> {
+        // Refused up front only for what is fetched whole: an object read by ranges costs its
+        // footer and chunks, which the running budget holds it to, never its size.
+        self.whole_fits(objects.iter().filter(|o| self.ranged(o).is_none()))?;
+        several::load_each(
+            self.several(objects, &|why| self.unreadable(why)),
+            several::Limits {
+                rows: self.max_rows,
+                bytes: self.max_bytes,
+            },
+            into,
+            |object, limits, part| {
+                self.load_parquet(object, limits.rows, limits.bytes, part)
+                    .map(|_| tally.object_done())
+            },
+        )
+    }
+
+    fn several<'a>(
+        &self,
+        objects: &'a [Object],
+        unreadable: &'a dyn Fn(String) -> SourceError,
+    ) -> Several<'a, Object> {
+        Several {
+            what: "objects",
+            items: objects,
+            name: |object| &object.key,
+            unreadable,
         }
-        Ok(frame)
     }
 }
 
@@ -1506,60 +1270,73 @@ impl Source for BucketSource {
     /// `bucket s3://name/prefix`, and the endpoint when it is not AWS's — never a credential,
     /// which is never in this struct to render.
     fn describe(&self) -> String {
-        match &self.endpoint {
-            Some(endpoint) => format!(
-                "bucket s3://{}/{} at {}",
-                self.bucket,
-                self.prefix,
-                redact(endpoint)
-            ),
-            None => format!("bucket s3://{}/{}", self.bucket, self.prefix),
-        }
+        self.client.describe()
     }
 
     fn schema(&self) -> Result<Vec<(String, ColumnType)>, SourceError> {
         let selection = self.selection()?;
-        let mut schema: Option<(Vec<(String, ColumnType)>, &str)> = None;
-        for object in &selection.objects {
-            let format = self.format_of(object)?;
-            let this = self.object_schema(object, format)?;
-            match &schema {
-                None => schema = Some((this, &object.key)),
-                Some((first, key)) if *first != this => {
-                    let which = first
-                        .iter()
-                        .zip(&this)
-                        .find(|(a, b)| a != b)
-                        .map(|(a, _)| a.0.clone())
-                        .or_else(|| first.get(this.len()).map(|c| c.0.clone()))
-                        .or_else(|| this.get(first.len()).map(|c| c.0.clone()))
-                        .unwrap_or_default();
-                    return Err(self.unreadable(format!(
-                        "`select = \"all\"` reads objects of one shape, and `{}` differs from \
-                         `{key}` at column `{which}`",
-                        object.key
-                    )));
-                }
-                Some(_) => {}
-            }
+        let objects = &selection.objects;
+        let format = self.one_format(objects)?;
+        let partitions = self.partitions_of(&selection)?;
+        if format.is_text() {
+            let texts = self.texts(objects, format)?;
+            let schema = self
+                .text_read()
+                .schema(format, &parts(objects, &texts))
+                .map_err(|e| self.text_error(e))?;
+            return self.beside(schema, partitions);
         }
-        Ok(schema.map(|(s, _)| s).unwrap_or_default())
+        let schema = several::one_schema(
+            self.several(objects, &|why| self.unreadable(why)),
+            |object| self.parquet_schema(object),
+        )?;
+        self.beside(schema, partitions)
     }
 
     fn load(&self, into: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, SourceError> {
-        let selection = self.selection()?;
-        match selection.objects.as_slice() {
-            [one] => {
-                let format = self.format_of(one)?;
-                self.load_object(one, format, self.max_rows, self.max_bytes, into)
-            }
-            objects => self.load_all(objects, into),
+        // The listing the version was taken from, when this thread just asked for one: the rows
+        // are then of the very version it reports. One that has gone out of date since is found
+        // out by the first object it is wrong about, and the next refresh lists again.
+        let selection = match self.cache.take() {
+            Some(selection) => selection,
+            None => self.selection()?,
+        };
+        let objects = &selection.objects;
+        // Before anything is fetched: a prefix of two formats is refused by its listing alone.
+        let format = self.one_format(objects)?;
+        let partitions = self.partitions_of(&selection)?;
+        self.pages_agree(&selection)?;
+        let mark = self.cache.begin(objects);
+        self.prefetch(objects)?;
+        let tally = Rc::new(Tally::default());
+        let into = partitions::beside(into, partitions, &tally, self.max_bytes);
+        let frame = if format.is_text() {
+            let texts = self.texts(objects, format)?;
+            self.text_read()
+                .load_each(format, &parts(objects, &texts), into, || {
+                    tally.object_done()
+                })
+                .map_err(|e| self.text_error(e))
+        } else if self.only_partitions() {
+            self.count_all(objects, into, &tally)
+        } else if let [one] = objects.as_slice() {
+            self.load_parquet(one, self.max_rows, self.max_bytes, into)
+        } else {
+            self.load_all(objects, into, &tally)
+        }?;
+        if let Some(why) = tally.refusal() {
+            return Err(self.unreadable(why));
         }
+        self.cache.end(mark);
+        Ok(frame)
     }
 
     /// The digest of the selected listing. One list call (one `HEAD` for `key`); no object
     /// bytes.
     fn version(&self) -> Result<Version, SourceError> {
+        // An earlier listing of this thread's is of no use to a load after this one, least of
+        // all when this one fails.
+        drop(self.cache.take());
         let selection = self.selection()?;
         // An object with neither an ETag nor a time — a store whose `HEAD` sends neither — has
         // told us nothing a same-length rewrite would move: reload every time, as `HttpSource`
@@ -1570,6 +1347,7 @@ impl Source for BucketSource {
             .chain(&selection.marker)
             .any(|o| o.etag.is_empty() && o.last_modified.is_empty())
         {
+            self.cache.offer(selection);
             return Ok(Version::unknowable());
         }
         let mut parts: Vec<VersionPart<'_>> =
@@ -1580,7 +1358,13 @@ impl Source for BucketSource {
             parts.push(VersionPart::Num(o.size));
             parts.push(VersionPart::Text(&o.last_modified));
         }
-        Ok(Version::of(b'b', &parts))
+        let version = Version::of(b'b', &parts);
+        self.cache.offer(selection);
+        Ok(version)
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.cache.bytes()
     }
 }
 
@@ -1619,18 +1403,6 @@ mod tests {
     }
 
     #[test]
-    fn globs_as_a_shell_does() {
-        assert!(glob("*.parquet", "part-00000.parquet"));
-        assert!(!glob("*.parquet", "part-00000.parquet.crc"));
-        assert!(glob("part-?????.csv", "part-00001.csv"));
-        assert!(!glob("part-?????.csv", "part-001.csv"));
-        assert!(glob("*", ""));
-        assert!(glob("a*b*c", "aXXbYYc"));
-        assert!(!glob("a*b*c", "aXXbYY"));
-        assert!(glob("*_*", "dt_2026"));
-    }
-
-    #[test]
     fn a_uri_names_a_bucket_and_a_prefix() {
         let s = BucketSource::new("s3://acme-lake/marts/orders/").unwrap();
         assert_eq!((s.bucket(), s.prefix()), ("acme-lake", "marts/orders/"));
@@ -1665,24 +1437,6 @@ mod tests {
     }
 
     #[test]
-    fn a_dotted_bucket_is_addressed_by_path() {
-        let s = BucketSource::new("s3://acme.lake/m/")
-            .unwrap()
-            .with_region("eu-west-1");
-        assert_eq!(
-            s.address("m/a.csv"),
-            (
-                "https://s3.eu-west-1.amazonaws.com".to_string(),
-                "s3.eu-west-1.amazonaws.com".to_string(),
-                "/acme.lake/m/a.csv".to_string()
-            )
-        );
-        let s = BucketSource::new("s3://acme-lake/m/").unwrap();
-        assert_eq!(s.address("m/a b.csv").2, "/m/a%20b.csv");
-        assert_eq!(s.address("").2, "/");
-    }
-
-    #[test]
     fn credentials_never_travel_in_clear_to_another_machine() {
         let creds = CredentialsEnv {
             access_key: "A".into(),
@@ -1702,6 +1456,14 @@ mod tests {
             .unwrap()
             .with_endpoint("http://127.0.0.1:9000")
             .is_ok());
+        // Whichever is set first, and wherever the credentials come from.
+        let ambient = s.clone().with_ambient_credentials().unwrap();
+        let err = ambient
+            .clone()
+            .with_endpoint("http://minio.internal:9000")
+            .unwrap_err();
+        assert!(err.to_string().contains("plain http"), "{err}");
+        assert!(ambient.with_endpoint("http://127.0.0.1:9000").is_ok());
         assert!(s.clone().with_endpoint("https://u:p@host").is_err());
         assert!(s.with_endpoint("https://host/path").is_err());
     }

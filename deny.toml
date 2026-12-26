@@ -48,15 +48,16 @@ allow = [
     # arrived with the Arrow backend and was not caught then, because this gate runs on the
     # public mirror and the mirror had never been synced.
     "CC0-1.0",
-    # webpki-roots, via rustls <- ureq <- crates/connect's `http` feature. This is the
-    # Mozilla CA root store: a list of certificates, not code, under a permissive DATA
+    # webpki-roots, via crates/connect: its `sql` feature, and rustls <- ureq behind `http`.
+    # This is the Mozilla CA root store: a list of certificates, not code, under a permissive DATA
     # licence with no condition on a binary that embeds it. Listed rather than granted as an
     # exception, for the same reason Unicode-3.0 is — a reader should see in the allowlist
     # everything that ships.
     #
-    # NOTE this is reachable only with `--features http`, and `[graph] all-features = true`
-    # above is what makes this gate see it at all. A default build links no TLS stack and no
-    # root store; that is checked separately by the `invariants` job.
+    # NOTE this is reachable only with `--features http`, `sql` or `bucket`, which is also what the
+    # container image is built with, and `[graph] all-features = true` above is what makes this gate
+    # see it at all. A default build links no TLS stack and no root store; that is checked
+    # separately by the `invariants` job.
     "CDLA-Permissive-2.0",
 ]
 # `unicode-ident` is `(MIT OR Apache-2.0) AND Unicode-3.0`; the Unicode-3.0 half is listed
@@ -75,7 +76,7 @@ deny = [
     # A data-app runtime that can phone home is not one anybody self-hosts. `.github/workflows/ci.yml` also
     # greps for these, because a lockfile pin is not a policy; this is the policy.
     { name = "reqwest" },
-    # Except where the policy puts it: `crates/connect`'s opt-in `http` source, which
+    # Except where the policy puts it: `crates/connect`'s opt-in `http` and `bucket` sources, which
     # `[graph] all-features` above makes this check see. A plain ban here failed every run
     # from the day that source landed; `wrappers` keeps the ban for every other crate, and the
     # `invariants` job keeps the feature off by default and out of cli, serve and app.

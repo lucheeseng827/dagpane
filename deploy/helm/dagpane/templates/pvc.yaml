@@ -1,0 +1,17 @@
+{{- if and .Values.snapshots.persistence.enabled (not .Values.snapshots.persistence.existingClaim) }}
+# The snapshot store. Deleting it loses nothing but time: the workers pull the sources again.
+# So it goes with the release, and is not kept.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "dagpane.claim" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+spec:
+  accessModes: [{{ .Values.snapshots.persistence.accessMode }}]
+  {{- with .Values.snapshots.persistence.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests: { storage: {{ .Values.snapshots.persistence.size }} }
+{{- end }}

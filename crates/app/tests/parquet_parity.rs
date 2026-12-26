@@ -294,8 +294,7 @@ fn compile_error(dir: &std::path::Path, source: &str) -> String {
 }
 
 /// A Parquet source's limits are set in the manifest, where the person who knows the mart
-/// sets them — and refused where they would be ignored, rather than promising a bound nothing
-/// keeps.
+/// sets them, and kept whatever the format is.
 #[test]
 fn a_parquet_sources_limits_are_set_in_the_manifest() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,30 +329,32 @@ fn a_parquet_sources_limits_are_set_in_the_manifest() {
         err.contains("over this source's limit of 64 bytes"),
         "{err}"
     );
-    // On a CSV they would bound nothing.
+    // On a CSV, which nothing bounds until they do, they are kept the same way.
     let err = compile_error(
         dir.path(),
-        "[[source]]\nname = \"sales\"\nfile = { path = \"sales.csv\", max_rows = 10 }",
+        &format!(
+            "[[source]]\nname = \"sales\"\nfile = {{ path = \"sales.csv\", max_rows = {} }}",
+            rows - 1
+        ),
     );
-    assert!(err.contains("bound a Parquet file"), "{err}");
+    assert!(
+        err.contains(&format!("more than {} rows", rows - 1)),
+        "{err}"
+    );
+    let err = compile_error(
+        dir.path(),
+        "[[source]]\nname = \"sales\"\nfile = { path = \"sales.csv\", max_bytes = 64 }",
+    );
+    assert!(
+        err.contains("over this source's limit of 64 bytes"),
+        "{err}"
+    );
     // Zero is a typo.
     let err = compile_error(
         dir.path(),
         "[[source]]\nname = \"sales\"\nfile = { path = \"sales.parquet\", max_bytes = 0 }",
     );
     assert!(err.contains("`max_bytes = 0`"), "{err}");
-}
-
-#[cfg(feature = "http")]
-#[test]
-fn an_http_sources_row_limit_is_parquet_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let err = compile_error(
-        dir.path(),
-        "[[source]]\nname = \"sales\"\nhttp = { url = \"http://127.0.0.1:9/sales.csv\", \
-         max_rows = 10 }",
-    );
-    assert!(err.contains("bounds a Parquet body"), "{err}");
 }
 
 /// A source that names its columns reads only those (USER-JOURNEY A3): a file with columns

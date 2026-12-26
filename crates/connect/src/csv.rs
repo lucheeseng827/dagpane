@@ -6,23 +6,29 @@
 //! both in one pass is a hundred lines whose failure modes a reviewer can hold in their head,
 //! against a dependency that would still leave the interesting half to write.
 //!
-//! What it supports: RFC 4180's shape — a header row, comma separators, `"` quoting with
-//! `""` for a literal quote, `\r\n` or `\n` line endings, and an empty field meaning null.
-//! What it does not: alternative delimiters, comment lines, embedded newlines outside quotes,
-//! or any encoding other than UTF-8. This is enough for the CSV a data app is pointed at, and
+//! What it supports: RFC 4180's shape — a header row, commas between the fields or whatever a
+//! [`CsvDialect`] says is, `"` quoting with `""` for a literal quote, `\r\n` or `\n` line endings,
+//! and an empty field meaning null. What it does not: comment lines, embedded newlines, or any
+//! encoding other than UTF-8. This is enough for the CSV a data app is pointed at, and
 //! the parser says so rather than guessing when it meets something else.
+//!
+//! A byte-order mark before the header is dropped. A file is decompressed before it gets here
+//! (see [`crate::FileSource`]).
 //!
 //! Inference, per column, first match wins: every non-empty value parses as `i64` → int;
 //! as `f64` → float; every value is `true`/`false` (any case) → bool; otherwise text. A
 //! column of nothing but empty fields is text, which is the choice that loses the least.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use dagpane_core::frame::{ColumnHint, Frame, FrameBuilder, FrameRef, TableBuilder};
+use dagpane_core::frame::{Frame, FrameBuilder, FrameRef, TableBuilder};
 use dagpane_core::{Column, ColumnType, Table};
+
+use crate::shape::{self, ColumnProbe, Planned, Reads};
 // Only the `#[cfg(test)]` inference oracle names it now — the reader pushes into a builder
 // rather than constructing columns itself.
 #[cfg(test)]
@@ -96,6 +102,107 @@ pub fn load_columns(path: &Path) -> Result<Vec<Column>, CsvError> {
 /// [`load_columns`], told what the file's own text cannot say.
 pub fn load_columns_with(path: &Path, options: &CsvOptions) -> Result<Vec<Column>, CsvError> {
     parse_columns_with(&read(path)?, options)
+}
+
+/// How a CSV is written, where it is not with commas between its fields and points in its numbers.
+///
+/// Said and never guessed, but for a file named `.tsv`, whose name says it: a `;` in a header may be
+/// what separates two columns or part of what one is called.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CsvDialect {
+    separator: Option<char>,
+    decimal_comma: bool,
+}
+
+impl CsvDialect {
+    /// The dialect a manifest names: `separator` is one character, or `tab`, and `decimal` is `,`
+    /// where `12,5` is twelve and a half.
+    ///
+    /// # Errors
+    ///
+    /// What is wrong with either, for a separator that could not be told from what is in a field.
+    pub fn named(separator: Option<&str>, decimal: Option<&str>) -> Result<CsvDialect, String> {
+        let separator = match separator {
+            None => None,
+            Some("tab") => Some('\t'),
+            Some(named) => {
+                let mut chars = named.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None)
+                        if c.is_ascii()
+                            && !c.is_ascii_alphanumeric()
+                            && !matches!(c, '"' | '\n' | '\r' | ' ' | '.' | '-' | '+') =>
+                    {
+                        Some(c)
+                    }
+                    _ => {
+                        return Err(format!(
+                            "`separator = {named:?}` is not one: it is a single character, such as \
+                             `;` or `|`, or `tab`"
+                        ))
+                    }
+                }
+            }
+        };
+        let decimal_comma =
+            match decimal {
+                None | Some(".") => false,
+                Some(",") if matches!(separator, None | Some(',')) => return Err(
+                    "`decimal = \",\"` is for a CSV with something other than a comma between its \
+                     fields; name that as `separator`, such as `separator = \";\"`"
+                        .to_string(),
+                ),
+                Some(",") => true,
+                Some(named) => {
+                    return Err(format!(
+                    "`decimal = {named:?}` is not one: it is `.`, as it is when left out, or `,`"
+                ))
+                }
+            };
+        Ok(CsvDialect {
+            separator,
+            decimal_comma,
+        })
+    }
+
+    /// Whether it says anything.
+    pub(crate) fn is_default(self) -> bool {
+        self == CsvDialect::default()
+    }
+
+    /// The dialect of a text called `name`: tabs between the fields of a `.tsv` that nothing else
+    /// was said of.
+    pub(crate) fn of(mut self, name: Option<&str>) -> CsvDialect {
+        if self.separator.is_none() && name.is_some_and(is_tsv) {
+            self.separator = Some('\t');
+        }
+        self
+    }
+
+    fn separator(self) -> char {
+        self.separator.unwrap_or(',')
+    }
+
+    /// `field` as a number is written everywhere else.
+    fn number(self, field: &str) -> Cow<'_, str> {
+        // A point in such a number stands between thousands, and what `1.234` is then is not for a
+        // reader to say: it is left as something no number is.
+        match self.decimal_comma {
+            true if field.contains('.') => Cow::Borrowed(""),
+            true if field.contains(',') => Cow::Owned(field.replacen(',', ".", 1)),
+            _ => Cow::Borrowed(field),
+        }
+    }
+}
+
+/// Whether a file of this name is one with tabs, compressed or not.
+fn is_tsv(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let name = ["gz", "gzip", "zst", "zstd"]
+        .iter()
+        .find_map(|c| name.strip_suffix(c)?.strip_suffix('.'))
+        .unwrap_or(&name);
+    name.ends_with(".tsv")
 }
 
 /// What a reader is told about a CSV beyond its text.
@@ -177,20 +284,15 @@ pub fn parse_into_with(
     mut builder: Box<dyn FrameBuilder>,
     options: &CsvOptions,
 ) -> Result<Arc<dyn Frame>, CsvError> {
-    let header = header_of(text)?;
-    let probes = infer_types(text, &header)?;
-    let types: Vec<ColumnType> = header
-        .iter()
-        .zip(&probes)
-        .map(|(name, probe)| {
-            if options.text.contains(name) {
-                ColumnType::Text
-            } else {
-                probe.decide()
-            }
-        })
-        .collect();
-    read_into(text, &header, &probes, &types, &mut *builder)?;
+    let text = crate::decode::without_mark(text);
+    let mut probe = Probe::default();
+    let dialect = CsvDialect::default();
+    probe.see(text, dialect, None)?;
+    let rows = probe.rows();
+    let (columns, names) = probe.settle(&options.text);
+    // Not sized: a CSV read here is laid out as it always has been.
+    shape::begin(&columns, rows, false, &mut *builder);
+    fill(text, dialect, &columns, &names, &mut *builder)?;
     Ok(builder.finish())
 }
 
@@ -224,111 +326,126 @@ pub fn load_into_with(
 ///
 /// The price is parsing the text twice. That is CPU against an order of magnitude of memory,
 /// on a path that runs once at load rather than once per interaction.
-fn header_of(text: &str) -> Result<Vec<String>, CsvError> {
-    let (_, line) = rows(text).next().ok_or(CsvError::Empty)?;
-    split_line(line, 1)
+fn header_of(text: &str, separator: char) -> Result<Vec<String>, CsvError> {
+    let (_, line) = rows(text, separator).next().ok_or(CsvError::Empty)?;
+    split_line(line, 1, separator)
 }
 
 /// Data rows, numbered as the file numbers them, with blank lines skipped — the header is
 /// the caller's to drop.
-fn rows(text: &str) -> impl Iterator<Item = (usize, &str)> {
+fn rows(text: &str, separator: char) -> impl Iterator<Item = (usize, &str)> {
+    // A line of nothing but tabs is a row of nothing but nulls, where tabs are what separates.
+    let blank = move |c: char| c.is_whitespace() && c != separator;
     text.lines()
         .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
+        .filter(move |(_, l)| !l.trim_matches(blank).is_empty())
         .map(|(i, l)| (i + 1, l))
 }
 
-/// What a column could still be, after everything seen so far.
-///
-/// Each flag starts true and only ever falls, so the fold is order-independent and one row
-/// can never resurrect a possibility an earlier row ruled out.
-#[derive(Clone)]
-struct ColumnProbe {
-    /// Any non-empty value at all. A column of nothing but blanks is text, matching the
-    /// `!filled.is_empty()` guard the buffered version used on every branch.
-    filled: bool,
-    int: bool,
-    float: bool,
-    boolean: bool,
-    /// Distinct non-empty values, abandoned once there are more than a backend could use.
-    ///
-    /// Counted here because this pass already visits every field, and a streaming builder
-    /// has to choose a physical layout before it sees any. Carrying the count forward is
-    /// cheaper than the alternatives: guessing wrong makes a wide column larger, and
-    /// counting later means buffering the file again.
-    distinct: Option<BTreeSet<String>>,
+/// Where a header's names are among the columns. A name given twice is two columns, so what a
+/// name leads to is every one of them, in order.
+#[derive(Debug, Default)]
+pub(crate) struct Names(HashMap<String, Vec<usize>>);
+
+impl Names {
+    /// The column each field of `header` is: the first `x` in it is the first column `x`, the
+    /// second is the second. `None` for a name past the columns there are.
+    fn places(&self, header: &[String]) -> Vec<Option<usize>> {
+        let mut met: HashMap<&str, usize> = HashMap::new();
+        header
+            .iter()
+            .map(|name| {
+                let nth = met.entry(name).or_default();
+                *nth += 1;
+                self.0.get(name)?.get(*nth - 1).copied()
+            })
+            .collect()
+    }
 }
 
-impl ColumnProbe {
-    fn new() -> ColumnProbe {
-        ColumnProbe {
-            filled: false,
-            int: true,
-            float: true,
-            boolean: true,
-            distinct: Some(BTreeSet::new()),
-        }
-    }
+/// Pass one: decide each column's type, keeping no values — over one text, or over several in
+/// turn, whose columns are matched by name.
+#[derive(Debug, Default)]
+pub(crate) struct Probe {
+    columns: Vec<(String, ColumnProbe)>,
+    names: Names,
+    rows: u64,
+}
 
-    /// How many distinct values, if the count stayed small enough to be worth acting on.
-    fn distinct_count(&self) -> Option<usize> {
-        self.distinct.as_ref().map(BTreeSet::len)
-    }
-
-    fn see(&mut self, field: &str) {
-        if field.is_empty() {
-            return; // an empty field is a null in every type, so it rules nothing out
-        }
-        self.filled = true;
-        self.int &= field.parse::<i64>().is_ok();
-        self.float &= field.parse::<f64>().is_ok();
-        self.boolean &= matches!(field.to_ascii_lowercase().as_str(), "true" | "false");
-
-        // Bounded: past the cap no backend would encode the column anyway, so the set is
-        // dropped rather than grown into a second copy of it.
-        if let Some(seen) = &mut self.distinct {
-            if seen.len() > DISTINCT_CAP {
-                self.distinct = None;
-            } else if !seen.contains(field) {
-                seen.insert(field.to_string());
+impl Probe {
+    /// Fold one text in. Stops once there are more than `most` rows in all, which
+    /// [`Probe::rows`] then says and the caller refuses.
+    pub(crate) fn see(
+        &mut self,
+        text: &str,
+        dialect: CsvDialect,
+        most: Option<u64>,
+    ) -> Result<(), CsvError> {
+        let separator = dialect.separator();
+        let header = header_of(text, separator)?;
+        let places: Vec<usize> = self
+            .names
+            .places(&header)
+            .into_iter()
+            .zip(&header)
+            .map(|(place, name)| place.unwrap_or_else(|| self.add(name)))
+            .collect();
+        for (number, line) in rows(text, separator).skip(1) {
+            let fields = split_line(line, number, separator)?;
+            check_width(&fields, &header, number)?;
+            self.rows += 1;
+            if most.is_some_and(|most| self.rows > most) {
+                return Ok(());
+            }
+            for (&col, field) in places.iter().zip(&fields) {
+                // An empty field is a null in every type, so it rules nothing out.
+                if !field.is_empty() {
+                    let probe = &mut self.columns[col].1;
+                    probe.see(field, reads(field, probe.could(), dialect));
+                }
             }
         }
+        Ok(())
     }
 
-    /// The same ladder the buffered version walked, in the same order: int, then float, then
-    /// bool, then text. Order matters — `1` parses as both an integer and a float, and the
-    /// column is an integer.
-    fn decide(&self) -> ColumnType {
-        if !self.filled {
-            ColumnType::Text
-        } else if self.int {
-            ColumnType::Int
-        } else if self.float {
-            ColumnType::Float
-        } else if self.boolean {
-            ColumnType::Bool
-        } else {
-            ColumnType::Text
-        }
+    fn add(&mut self, name: &str) -> usize {
+        let col = self.columns.len();
+        self.columns.push((name.to_string(), ColumnProbe::new()));
+        self.names.0.entry(name.to_string()).or_default().push(col);
+        col
+    }
+
+    /// Data rows seen.
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// The columns, those named in `text` as text, and what [`fill`] finds them by.
+    pub(crate) fn settle(self, text: &BTreeSet<String>) -> (Vec<Planned>, Names) {
+        let columns = self
+            .columns
+            .into_iter()
+            .map(|(name, probe)| {
+                let as_text = text.contains(&name);
+                probe.planned(name, as_text)
+            })
+            .collect();
+        (columns, self.names)
     }
 }
 
-/// Pass one: decide each column's type, keeping no values.
-fn infer_types(text: &str, header: &[String]) -> Result<Vec<ColumnProbe>, CsvError> {
-    let mut probes = vec![ColumnProbe::new(); header.len()];
-    for (number, line) in rows(text).skip(1) {
-        let fields = split_line(line, number)?;
-        check_width(&fields, header, number)?;
-        for (probe, field) in probes.iter_mut().zip(&fields) {
-            probe.see(field);
-        }
+/// What a field that is not empty could be read as, of what its column still could: a column that
+/// is already text has nothing left to parse for.
+fn reads(field: &str, could: Reads, dialect: CsvDialect) -> Reads {
+    let int = could.int && field.parse::<i64>().is_ok();
+    Reads {
+        int,
+        // Whatever reads as an integer reads as a float.
+        float: could.float && (int || dialect.number(field).parse::<f64>().is_ok()),
+        boolean: could.boolean
+            && (field.eq_ignore_ascii_case("true") || field.eq_ignore_ascii_case("false")),
     }
-    Ok(probes)
 }
-
-/// Above this many distinct values a column is never dictionary-encoded, so counting further
-/// buys nothing and the set is dropped. Matches the backend's own ceiling.
-const DISTINCT_CAP: usize = 4096;
 
 /// Pass two: parse straight into a builder's arrays.
 ///
@@ -341,40 +458,34 @@ const DISTINCT_CAP: usize = 4096;
 /// reader did. It can only happen for a value pass one never saw, which cannot occur while
 /// both passes read the same text — but a reader that panicked on it would trade a null cell
 /// for a dead process, which is the wrong trade in a file loader.
-fn read_into(
+pub(crate) fn fill(
     text: &str,
-    header: &[String],
-    probes: &[ColumnProbe],
-    types: &[ColumnType],
+    dialect: CsvDialect,
+    columns: &[Planned],
+    names: &Names,
     builder: &mut dyn FrameBuilder,
 ) -> Result<(), CsvError> {
-    let rows_total = rows(text).skip(1).count();
+    let separator = dialect.separator();
+    let header = header_of(text, separator)?;
+    let places = names.places(&header);
+    // Columns another of the texts read together has and this one does not.
+    let absent: Vec<usize> = (0..columns.len())
+        .filter(|col| !places.contains(&Some(*col)))
+        .collect();
 
-    for (i, name) in header.iter().enumerate() {
-        builder.begin_column(
-            name,
-            types[i],
-            ColumnHint {
-                rows: Some(rows_total),
-                // Only meaningful for a column that stayed text; harmless elsewhere, since a
-                // backend only consults it when choosing a text layout.
-                distinct: probes[i].distinct_count(),
-                bytes: None,
-            },
-        );
-    }
-
-    for (number, line) in rows(text).skip(1) {
-        let fields = split_line(line, number)?;
-        check_width(&fields, header, number)?;
-        for (col, field) in fields.iter().enumerate() {
+    for (number, line) in rows(text, separator).skip(1) {
+        let fields = split_line(line, number, separator)?;
+        check_width(&fields, &header, number)?;
+        for (col, field) in places.iter().zip(&fields) {
+            let Some(col) = *col else { continue };
             let empty = field.is_empty();
-            match types[col] {
+            match columns[col].ty {
                 ColumnType::Int => {
                     builder.push_int(col, if empty { None } else { field.parse().ok() })
                 }
                 ColumnType::Float => {
-                    builder.push_float(col, if empty { None } else { field.parse().ok() })
+                    let float = || dialect.number(field).parse().ok();
+                    builder.push_float(col, if empty { None } else { float() })
                 }
                 ColumnType::Bool => builder.push_bool(
                     col,
@@ -392,6 +503,9 @@ fn read_into(
                 }
             }
         }
+        for &col in &absent {
+            shape::push_null(builder, col, columns[col].ty);
+        }
     }
     Ok(())
 }
@@ -407,7 +521,27 @@ fn check_width(fields: &[String], header: &[String], number: usize) -> Result<()
     Ok(())
 }
 
-fn split_line(line: &str, number: usize) -> Result<Vec<String>, CsvError> {
+fn split_line(line: &str, number: usize, separator: char) -> Result<Vec<String>, CsvError> {
+    // Most lines quote nothing, and then the separator is all there is to look for.
+    if !line.contains('"') {
+        return Ok(line
+            .split(separator)
+            .map(|f| trimmed(f).to_string())
+            .collect());
+    }
+    split_quoted(line, number, separator)
+}
+
+/// An unquoted field without the spaces around it.
+fn trimmed(field: &str) -> &str {
+    if field.starts_with(' ') || field.ends_with(' ') {
+        field.trim()
+    } else {
+        field
+    }
+}
+
+fn split_quoted(line: &str, number: usize, separator: char) -> Result<Vec<String>, CsvError> {
     // Each field carries whether it was quoted, because that decides whether it may be
     // trimmed. Tracking it only in a loop-local `quoted` flag was a bug: the flag was already
     // false by the time the trim ran, so `" x "` came back as `"x"` — the exact case the
@@ -434,7 +568,7 @@ fn split_line(line: &str, number: usize) -> Result<Vec<String>, CsvError> {
                     closed_quote = true;
                 }
             }
-            ',' if !quoted => {
+            c if c == separator && !quoted => {
                 out.push((std::mem::take(&mut field), was_quoted));
                 closed_quote = false;
                 was_quoted = false;
@@ -452,8 +586,8 @@ fn split_line(line: &str, number: usize) -> Result<Vec<String>, CsvError> {
     Ok(out
         .into_iter()
         .map(|(f, was_quoted)| {
-            if !was_quoted && (f.starts_with(' ') || f.ends_with(' ')) {
-                f.trim().to_string()
+            if !was_quoted && trimmed(&f).len() < f.len() {
+                trimmed(&f).to_string()
             } else {
                 f
             }
@@ -595,6 +729,139 @@ mod tests {
     }
 
     #[test]
+    fn a_line_with_no_quote_splits_as_the_reader_of_quotes_would_split_it() {
+        for line in [
+            "",
+            ",",
+            "a",
+            "a,b",
+            "a,,b,",
+            " a , b\t,\tc",
+            "  ,x",
+            " \t ",
+            "\u{a0}a",
+            " \u{a0}a",
+            "é,日本 ,",
+            "a;b,c|d",
+        ] {
+            assert!(!line.contains('"'));
+            assert_eq!(
+                split_line(line, 1, ',').unwrap(),
+                split_quoted(line, 1, ',').unwrap(),
+                "{line:?}"
+            );
+        }
+    }
+
+    fn read_as(
+        text: &str,
+        name: Option<&str>,
+        separator: Option<&str>,
+        decimal: Option<&str>,
+    ) -> Vec<Column> {
+        let dialect = CsvDialect::named(separator, decimal).unwrap().of(name);
+        let mut probe = Probe::default();
+        probe.see(text, dialect, None).unwrap();
+        let rows = probe.rows();
+        let (columns, names) = probe.settle(&BTreeSet::new());
+        let mut builder: Box<dyn FrameBuilder> = Box::new(TableBuilder::new());
+        shape::begin(&columns, rows, false, &mut *builder);
+        fill(text, dialect, &columns, &names, &mut *builder).unwrap();
+        FrameRef::new(builder.finish())
+            .to_table()
+            .columns()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_dialect_changes_what_separates_and_nothing_else() {
+        let plain = parse_columns("a,b,c\n1,\"x,y\",\n2,\"q\"\"q\",z\n").unwrap();
+        for (separator, c) in [(";", ';'), ("|", '|'), ("tab", '\t'), ("\t", '\t')] {
+            let text = format!("a{c}b{c}c\n1{c}\"x,y\"{c}\n2{c}\"q\"\"q\"{c}z\n");
+            assert_eq!(read_as(&text, None, Some(separator), None), plain, "{c:?}");
+            let quoted = format!("a{c}b\n1{c}\"x{c}y\"\n");
+            assert_eq!(
+                read_as(&quoted, None, Some(separator), None)[1].data,
+                ColumnData::Text(vec![Some(format!("x{c}y"))])
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_of_empty_tabs_is_a_row_of_nulls_and_a_blank_line_is_not_a_row() {
+        let columns = read_as("a\tb\n1\t2\n\t\n\n3\t\n", Some("x.tsv"), None, None);
+        assert_eq!(
+            columns[0].data,
+            ColumnData::Int(vec![Some(1), None, Some(3)])
+        );
+        assert_eq!(columns[1].data, ColumnData::Int(vec![Some(2), None, None]));
+    }
+
+    #[test]
+    fn a_tsv_is_known_by_its_name_until_something_else_is_said() {
+        for name in ["a.tsv", "in/A.TSV", "a.tsv.gz", "a.tsv.ZST"] {
+            assert_eq!(
+                read_as("a\tb\n1\t2\n", Some(name), None, None).len(),
+                2,
+                "{name}"
+            );
+        }
+        for name in ["a.csv", "tsv", "a.tsv.csv"] {
+            assert_eq!(
+                read_as("a\tb\n1\t2\n", Some(name), None, None).len(),
+                1,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            read_as("a|b\n1|2\n", Some("a.tsv"), Some("|"), None).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_decimal_comma_makes_a_float_and_a_point_beside_it_is_no_number() {
+        let columns = read_as(
+            "price;n;id\n12,5;1;1.234,50\n-0,25;2;7\n3;3;8\n",
+            None,
+            Some(";"),
+            Some(","),
+        );
+        assert_eq!(
+            columns[0].data,
+            ColumnData::Float(vec![Some(12.5), Some(-0.25), Some(3.0)])
+        );
+        assert_eq!(
+            columns[1].data,
+            ColumnData::Int(vec![Some(1), Some(2), Some(3)])
+        );
+        assert!(matches!(columns[2].data, ColumnData::Text(_)), "thousands");
+        // A point alone is thousands to one reader and a fraction to another.
+        let columns = read_as("v\n1.234\n", None, Some(";"), Some(","));
+        assert_eq!(
+            columns[0].data,
+            ColumnData::Text(vec![Some("1.234".into())])
+        );
+        // Two commas are not a number either.
+        let columns = read_as("v\n1,2,3\n", None, Some(";"), Some(","));
+        assert!(matches!(columns[0].data, ColumnData::Text(_)));
+    }
+
+    #[test]
+    fn a_separator_that_could_be_data_is_refused() {
+        for bad in ["", "ab", "a", "1", "\"", ".", "-", " ", "\n", "é", "::"] {
+            let why = CsvDialect::named(Some(bad), None).unwrap_err();
+            assert!(why.contains("single character"), "{bad:?}: {why}");
+        }
+        for separator in [None, Some(",")] {
+            let why = CsvDialect::named(separator, Some(",")).unwrap_err();
+            assert!(why.contains("other than a comma"), "{why}");
+        }
+        assert!(CsvDialect::named(Some(";"), Some("'")).is_err());
+        assert!(CsvDialect::named(Some(";"), Some(".")).is_ok());
+    }
+
+    #[test]
     fn a_short_row_is_an_error_that_names_the_line() {
         assert_eq!(
             parse("a,b\n1,2\n3\n"),
@@ -662,7 +929,7 @@ mod streaming_equivalence {
     fn buffered(fields: &[&str]) -> ColumnData {
         let split: Vec<String> = fields
             .iter()
-            .map(|f| split_line(&format!("{f},x"), 1).expect("one field and a pad")[0].clone())
+            .map(|f| split_line(&format!("{f},x"), 1, ',').expect("one field and a pad")[0].clone())
             .collect();
         infer(&split)
     }

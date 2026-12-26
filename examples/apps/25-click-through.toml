@@ -1,0 +1,138 @@
+# 25 — Click through: which orders make up that number?
+#
+# The mechanic: every chart is also a control. Click a bar and the region is picked, click a point of
+# the line and the period is that day, and the table at the bottom is the orders that are left. A
+# click does nothing a control could not: `on_click` names an input, and the page moves it.
+#
+# What to look at:
+#
+#   * the choices of `regions` and `states` are read from the orders (`options_from`), so nobody edits
+#     this file when a region opens;
+#   * each chart leaves its own control out of what it reads. `by_region` is filtered by the period and
+#     the state and not by the region, so the bars nobody picked stay, drawn faint, to be clicked next;
+#   * `skip_when = []` is what makes nothing picked mean everything;
+#   * the CSV button on each pane saves the rows it shows, under the filters as they are.
+
+[app]
+title = "Orders, click through"
+subtitle = "20,000 orders. Click a bar, a slice or a day; click it again to take it back"
+
+[[source]]
+name = "orders"
+csv = "../data/orders.csv"
+
+[[input]]
+name = "period"
+label = "Period"
+date_range = {}
+
+[[input]]
+name = "regions"
+label = "Regions"
+multi_select = { options_from = { source = "orders", column = "region" } }
+
+[[input]]
+name = "states"
+label = "Status"
+multi_select = { options_from = { source = "orders", column = "status" } }
+
+# ── one cell for each chart: every control but its own ─────────────────────────────────
+
+[[cell]]
+name = "in_period"
+from = "orders"
+[[cell.step]]
+filter = { column = "day", op = "between", param = "period" }
+
+[[cell]]
+name = "by_region"
+from = "in_period"
+[[cell.step]]
+filter = { column = "status", op = "in", param = "states", skip_when = [] }
+[[cell.step]]
+group_by = { by = ["region"], agg = [{ column = "amount", agg = "sum", as = "revenue" }] }
+
+[[cell]]
+name = "by_status"
+from = "in_period"
+[[cell.step]]
+filter = { column = "region", op = "in", param = "regions", skip_when = [] }
+[[cell.step]]
+group_by = { by = ["status"], agg = [{ agg = "count", as = "orders" }] }
+
+[[cell]]
+name = "by_day"
+from = "orders"
+[[cell.step]]
+filter = { column = "region", op = "in", param = "regions", skip_when = [] }
+[[cell.step]]
+filter = { column = "status", op = "in", param = "states", skip_when = [] }
+[[cell.step]]
+group_by = { by = ["day"], agg = [{ column = "amount", agg = "sum", as = "revenue" }] }
+[[cell.step]]
+sort = { column = "day" }
+
+# ── and what is left when all of them are asked ─────────────────────────────────────────
+
+[[cell]]
+name = "picked"
+from = "in_period"
+[[cell.step]]
+filter = { column = "region", op = "in", param = "regions", skip_when = [] }
+[[cell.step]]
+filter = { column = "status", op = "in", param = "states", skip_when = [] }
+
+[[cell]]
+name = "revenue"
+from = "picked"
+[[cell.step]]
+group_by = { agg = [{ column = "amount", agg = "sum", as = "total" }] }
+[[cell.step]]
+scalar = { column = "total" }
+
+[[cell]]
+name = "how_many"
+from = "picked"
+[[cell.step]]
+count = true
+
+[[cell]]
+name = "largest"
+from = "picked"
+[[cell.step]]
+sort = { column = "amount", descending = true }
+[[cell.step]]
+select = ["order_id", "day", "region", "status", "amount"]
+
+# ── the page ────────────────────────────────────────────────────────────────────────────
+
+[[pane]]
+cell = "revenue"
+metric = { label = "Revenue", prefix = "$", decimals = 0 }
+
+[[pane]]
+cell = "how_many"
+metric = { label = "Orders" }
+
+[[pane]]
+cell = "by_day"
+title = "Revenue by day"
+on_click = "period"
+chart = { kind = "area", x = "day", y = "revenue", prefix = "$" }
+
+[[pane]]
+cell = "by_region"
+title = "Revenue by region"
+on_click = "regions"
+chart = { kind = "bar", x = "region", y = "revenue", prefix = "$" }
+
+[[pane]]
+cell = "by_status"
+title = "Orders by status"
+on_click = "states"
+chart = { kind = "donut", x = "status", y = "orders" }
+
+[[pane]]
+cell = "largest"
+title = "The orders, largest first"
+table = { max_rows = 100 }

@@ -2,7 +2,7 @@
 //! are the same app.**
 //!
 //! `the_same_question_written_both_ways_gives_the_same_answer` is that, as a differential test
-//! over eight queries. Everything else here is about the two things the ROADMAP said would
+//! over eleven queries. Everything else here is about the two things the ROADMAP said would
 //! decide whether SQL could exist at all — that the edges are resolved rather than scanned,
 //! and that what cannot be resolved is refused rather than guessed at.
 
@@ -55,6 +55,7 @@ fn table(sql_or_steps: &str) -> String {
             head,
             rows,
             total_rows,
+            ..
         } => {
             let names: Vec<&str> = head.iter().map(|h| h.name.as_str()).collect();
             let body: Vec<String> = rows
@@ -88,7 +89,7 @@ fn the_same_question_written_both_ways_gives_the_same_answer() {
     // The assertion ADR-0005 rests on. If a SQL cell could differ from the pipeline it
     // lowers to, it would be a second evaluator with a second set of null rules, and every
     // sentence this project writes about `transform`'s semantics would have an exception.
-    let pairs: [(&str, &str); 8] = [
+    let pairs: [(&str, &str); 11] = [
         (
             "select region, amount from sales where amount >= 400.0",
             r#"from = "sales"
@@ -179,6 +180,49 @@ filter = { column = "b", op = "eq", value = true }
 [[cell.step]]
 select = ["order_id", "region"]"#,
         ),
+        (
+            "select order_id, region from sales where region = 'north' or amount > 700.0",
+            r#"from = "sales"
+[[cell.step]]
+filter = "region == 'north' or amount > 700.0"
+[[cell.step]]
+select = ["order_id", "region"]"#,
+        ),
+        // By its alias, by the aggregate again, and by one the select list does not have.
+        (
+            "select region, sum(amount) as revenue from sales group by region having revenue > 1000.0 and sum(amount) < 1e9 and count(*) > 2 order by region",
+            r#"from = "sales"
+[[cell.step]]
+group_by = { by = ["region"], agg = [
+  { column = "amount", agg = "sum", as = "revenue" },
+  { agg = "count", as = "n" },
+] }
+[[cell.step]]
+filter = { column = "revenue", op = "gt", value = 1000.0 }
+[[cell.step]]
+filter = { column = "revenue", op = "lt", value = 1e9 }
+[[cell.step]]
+filter = { column = "n", op = "gt", value = 2 }
+[[cell.step]]
+sort = { column = "region" }
+[[cell.step]]
+select = ["region", "revenue"]"#,
+        ),
+        (
+            "select region from sales group by region having max(amount) - min(amount) > 100.0 or region = 'north' order by region",
+            r#"from = "sales"
+[[cell.step]]
+group_by = { by = ["region"], agg = [
+  { column = "amount", agg = "max", as = "high" },
+  { column = "amount", agg = "min", as = "low" },
+] }
+[[cell.step]]
+filter = "high - low > 100.0 or region == 'north'"
+[[cell.step]]
+sort = { column = "region" }
+[[cell.step]]
+select = ["region"]"#,
+        ),
     ];
 
     for (sql, steps) in pairs {
@@ -191,6 +235,99 @@ select = ["order_id", "region"]"#,
             from_sql.lines().count() > 2,
             "the fixture returned nothing, so it asserts nothing: {sql}"
         );
+    }
+}
+
+/// A condition is `and`, `or` and `not` as SQL has them: a missing value makes a row neither pass
+/// nor hide that another part of the condition did.
+#[test]
+fn a_condition_keeps_a_row_that_one_part_of_it_keeps_whatever_the_other_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("t.csv"),
+        "id,region,amount\n1,eu,1\n2,,9\n3,eu,\n4,us,9\n5,us,1\n6,,1\n",
+    )
+    .unwrap();
+    let kept = |cell: &str| {
+        let text = format!(
+            "[app]\ntitle = \"T\"\n[[source]]\nname = \"t\"\ncsv = \"t.csv\"\n\
+             [[input]]\nname = \"floor\"\nslider = {{ min = 0, max = 10, default = 5 }}\n\
+             [[cell]]\nname = \"c\"\n{cell}\n[[pane]]\ncell = \"c\"\ntable = {{}}\n"
+        );
+        let app = compile(&manifest::parse(&text).unwrap(), dir.path()).unwrap();
+        let views = AppSession::open(Arc::new(app)).0.full_views();
+        let View::Table { rows, .. } = &views[0].view else {
+            panic!("a table: {:?}", views[0].view)
+        };
+        rows.iter()
+            .map(|row| row[0].as_int().expect("an id"))
+            .collect::<Vec<_>>()
+    };
+    for (condition, sql, ids) in [
+        (
+            "region == 'eu' or amount > $floor",
+            "region = 'eu' or amount > :floor",
+            vec![1, 2, 3, 4],
+        ),
+        (
+            "not (region == 'eu' and amount > $floor)",
+            "not (region = 'eu' and amount > :floor)",
+            vec![1, 4, 5, 6],
+        ),
+        (
+            "not (region == 'eu' or amount > $floor)",
+            "not (region = 'eu' or amount > :floor)",
+            vec![5],
+        ),
+        (
+            "is_null(region) or amount < 2",
+            "region is null or amount < 2",
+            vec![1, 2, 5, 6],
+        ),
+    ] {
+        assert_eq!(
+            kept(&format!(
+                "from = \"t\"\n[[cell.step]]\nfilter = \"{condition}\""
+            )),
+            ids,
+            "{condition}"
+        );
+        assert_eq!(
+            kept(&format!(
+                "sql = \"select id, region, amount from t where {sql}\""
+            )),
+            ids,
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn a_filter_that_is_not_a_condition_is_refused_before_the_app_runs() {
+    let refused = |step: &str| {
+        let text = format!("[[cell]]\nname = \"out\"\nfrom = \"sales\"\n[[cell.step]]\n{step}\n");
+        match manifest::parse(&format!("{HEAD}{text}")) {
+            Err(e) => e.to_string(),
+            Ok(_) => err(&text).to_string(),
+        }
+    };
+    for (step, wanted) in [
+        (
+            "filter = \"amount * 2\"",
+            "is float, and a filter keeps the rows where",
+        ),
+        ("filter = \"amont > 2\"", "did you mean `amount`?"),
+        ("filter = \"amount >\"", "step `filter`: `amount >`"),
+        ("filter = \"amount > $flour\"", "`flour`"),
+        ("filter = \"amount > $sales\"", "`$sales` is a table"),
+        ("filter = 3", "a condition in quotes"),
+        (
+            "filter = { column = \"amount\", opp = \"ge\" }",
+            "unknown field `opp`",
+        ),
+    ] {
+        let message = refused(step);
+        assert!(message.contains(wanted), "{step}\n  {message}");
     }
 }
 
@@ -340,8 +477,12 @@ fn everything_outside_the_dialect_is_refused_by_name() {
         "`union` is not supported",
     );
     refuses(
-        "select region, count(*) as n from sales group by region having n > 1",
-        "`having` is not supported",
+        "select region from sales having amount > 1",
+        "`having` filters groups, and this statement makes none",
+    );
+    refuses(
+        "select region from sales group by region having amount > 1",
+        "`amount` is neither grouped nor aggregated",
     );
     refuses(
         "select distinct region from sales",
@@ -380,6 +521,17 @@ fn everything_outside_the_dialect_is_refused_by_name() {
         "select count(amount) as n from sales",
         "counts non-null values",
     );
+    for call in [
+        "list()",
+        "list(region, amount)",
+        "sum()",
+        "avg(amount, amount)",
+    ] {
+        refuses(
+            &format!("select {call} as n from sales"),
+            "takes one argument",
+        );
+    }
     refuses(
         "select region from sales where 1 < amount < 2",
         "comparisons do not chain",

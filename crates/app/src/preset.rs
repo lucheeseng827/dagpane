@@ -149,6 +149,16 @@ fn value_for(widget: &Widget, raw: &toml::Value) -> Result<Value, String> {
             Ok(Value::text(s.clone()))
         }
         (WidgetKind::Select { .. } | WidgetKind::Text { .. }, _) => Err(wrong("text")),
+        (WidgetKind::MultiSelect { .. } | WidgetKind::DateRange, toml::Value::Array(items)) => {
+            let v = items
+                .iter()
+                .map(|item| item.as_str().map(Value::text))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| wrong("a list of text"))?;
+            Ok(Value::List { v })
+        }
+        (WidgetKind::MultiSelect { .. }, _) => Err(wrong("a list of its options")),
+        (WidgetKind::DateRange, _) => Err(wrong("two days, `[\"2026-01-01\", \"2026-01-31\"]`")),
         (WidgetKind::Checkbox, toml::Value::Boolean(b)) => Ok(Value::bool(*b)),
         (WidgetKind::Checkbox, _) => Err(wrong("`true` or `false`")),
     }
@@ -166,6 +176,7 @@ mod tests {
                 default: Value::text("all"),
                 kind: WidgetKind::Select {
                     options: vec!["all".into(), "north".into(), "south".into()],
+                    from: None,
                 },
             },
             Widget {

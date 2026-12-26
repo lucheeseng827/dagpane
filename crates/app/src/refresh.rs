@@ -158,6 +158,12 @@ pub struct Reading {
     /// The version each source that was asked about now holds, for the next read to compare
     /// against. A source that **failed** keeps the version it had — see [`Refresh::versions`].
     pub versions: BTreeMap<String, Version>,
+    /// The choices the new rows give, by input, for every control that reads its choices from a
+    /// source that [`reloaded`]. Worked out here, where rows that cannot be a list of choices
+    /// can still be refused as a failed read, and not by [`App::with_sources`], where it is late.
+    ///
+    /// [`reloaded`]: SourceRefresh::reloaded
+    pub options: BTreeMap<String, Vec<String>>,
 }
 
 impl Reading {
@@ -196,6 +202,7 @@ pub fn read(
         sources: Vec::new(),
         values: Vec::new(),
         versions: BTreeMap::new(),
+        options: BTreeMap::new(),
     };
     for bound in app.sources.iter().filter(|b| due(b)) {
         read_one(app, bound, previous, outcome, &builder, &mut out);
@@ -220,6 +227,7 @@ pub fn read_replaced(
         sources: Vec::new(),
         values: Vec::new(),
         versions: BTreeMap::new(),
+        options: BTreeMap::new(),
     };
     let Some(had) = app.sources.iter().find(|b| b.cell == cell) else {
         out.sources.push((
@@ -262,6 +270,7 @@ fn read_one(
         sources,
         values,
         versions,
+        options,
     } = out;
     let was = previous
         .get(&bound.cell)
@@ -398,6 +407,24 @@ fn read_one(
             return;
         }
     };
+    let mut choices = Vec::new();
+    for widget in &app.widgets {
+        let Some(from) = widget.options_from().filter(|f| f.source == bound.cell) else {
+            continue;
+        };
+        match from.over(&*frame) {
+            Ok(read) => choices.push((widget.cell.clone(), read)),
+            Err(reason) => {
+                let error = SourceError::Refused {
+                    source: bound.source.describe(),
+                    reason: format!("input `{}`: {reason}", widget.cell),
+                };
+                fail(sources, versions, error);
+                return;
+            }
+        }
+    }
+    options.extend(choices);
     let rows = frame.rows();
 
     // The rows arrived and the version did not: keeping the old one means the next refresh
@@ -456,6 +483,7 @@ pub fn refresh(
         mut sources,
         values,
         mut versions,
+        options: _, // a session's controls are not redrawn by the command line
     } = read(app, previous, outcome, |_| true, builder);
 
     for (cell, value) in values {

@@ -95,6 +95,24 @@ impl Label {
         Label::shown(name.map(str::to_string), None, false, created_at_ms)
     }
 
+    /// A label kept elsewhere — in a snapshot's status — and read back: the fields as they were,
+    /// each held again to what a page may be shown, since whoever may write there wrote them.
+    #[cfg(feature = "snapshots")]
+    pub(crate) fn read_back(
+        table: Option<String>,
+        version: Option<String>,
+        withdrawn: bool,
+        made_unix_ms: Option<u64>,
+    ) -> Option<Label> {
+        let label = Label {
+            table: table.filter(|t| fits(t, MAX_TABLE)),
+            version: version.filter(|v| fits(v, MAX_VERSION) && !v.contains(' ')),
+            withdrawn,
+            made_unix_ms: made_unix_ms.filter(|ms| *ms < MAX_MS),
+        };
+        (label != Label::default()).then_some(label)
+    }
+
     /// The label these fields make, each held to what a page may be shown, or `None` when
     /// nothing is left. A table named for a mart's version (`marts/revenue/v20261130T040000Z`)
     /// is shown as the mart, with the version beside it.

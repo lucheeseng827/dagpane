@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use dagpane_app::refresh::{self, SourceRefresh};
 use dagpane_app::view::format_scalar;
-use dagpane_app::{App, AppSession, PaneUpdate};
+use dagpane_app::{App, AppSession, PaneUpdate, WidgetKind};
 use dagpane_core::frame::{column_digest, Frame};
 use dagpane_core::value::{Column, ColumnType, Table};
 use dagpane_core::{StepOutcome, Trace, Value};
@@ -24,11 +24,37 @@ use serde_json::json;
 /// matters for a select whose options are `"1"` and `"2"` — quoting is how an author says
 /// text, and `--set region="1"` reaches this function with the quotes already eaten by the
 /// shell, so `--set` on such an app is ambiguous and documented as such.
-fn parse_set(arg: &str) -> Result<(String, Value), String> {
+///
+/// A control that holds a list says so, and is written as one: `--set regions=north,south`, and
+/// `--set days=2026-01-01..2026-01-31` with either end left out. An empty one is nothing picked.
+/// A name with a comma in it, or an empty one, is said in a JSON array:
+/// `--set 'cities=["Washington, DC", ""]'`.
+fn parse_set(app: &App, arg: &str) -> Result<(String, Value), String> {
     let (name, raw) = arg
         .split_once('=')
         .ok_or_else(|| format!("`{arg}` is not `name=value`"))?;
-    let value = if let Ok(i) = raw.parse::<i64>() {
+    let list = |items: Vec<&str>| Value::List {
+        v: items.into_iter().map(Value::text).collect(),
+    };
+    let value = match app.widget(name).map(|w| &w.kind) {
+        Some(WidgetKind::MultiSelect { .. }) if raw.is_empty() => list(Vec::new()),
+        Some(WidgetKind::MultiSelect { .. }) => match serde_json::from_str::<Vec<String>>(raw) {
+            Ok(names) => list(names.iter().map(String::as_str).collect()),
+            Err(_) => list(raw.split(',').collect()),
+        },
+        Some(WidgetKind::DateRange) => {
+            let (from, to) = raw
+                .split_once("..")
+                .ok_or_else(|| format!("`{name}` is a range of days: `--set {name}=FROM..TO`"))?;
+            list(vec![from, to])
+        }
+        _ => plain(raw),
+    };
+    Ok((name.to_string(), value))
+}
+
+fn plain(raw: &str) -> Value {
+    if let Ok(i) = raw.parse::<i64>() {
         Value::int(i)
     } else if let Ok(f) = raw.parse::<f64>() {
         Value::float(f)
@@ -36,8 +62,7 @@ fn parse_set(arg: &str) -> Result<(String, Value), String> {
         Value::bool(raw.eq_ignore_ascii_case("true"))
     } else {
         Value::text(raw)
-    };
-    Ok((name.to_string(), value))
+    }
 }
 
 /// What the command found out.
@@ -319,7 +344,7 @@ pub fn run(
 
     let mut values = BTreeMap::new();
     for arg in set {
-        let (name, value) = parse_set(arg)?;
+        let (name, value) = parse_set(&app, arg)?;
         values.insert(name, value);
     }
 

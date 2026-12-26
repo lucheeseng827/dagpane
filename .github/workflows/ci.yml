@@ -23,6 +23,11 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   RUSTFLAGS: "-D warnings"
+  # What a debug build leaves on the runner's disk: 13 GB for the workspace and its tests, 5 GB so.
+  # A backtrace still names its file and line. A full disk does not say so: the linker dies of a bus
+  # error.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_INCREMENTAL: "0"
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -146,15 +151,14 @@ jobs:
       - name: the engine runs in a browser engine, and an export of it does too
         run: ./crates/wasm/tests/run.sh
 
-      # The one test in the tree that needs a real BROWSER rather than a JavaScript engine,
-      # because what it asserts is what a browser does about a closed socket — and that logic
-      # lives in `client.html`, which nothing else here executes. A rolling update closes every
-      # open connection on purpose, so this is what decides whether the drain buys a viewer
-      # anything. The runner skips itself with exit 0 when no Chromium is on the machine, which
-      # is why the step installs one rather than hoping.
-      - name: the page comes back when the server does
+      # The tests that need a real BROWSER rather than a JavaScript engine, because the page is
+      # executed nowhere else here. One is what a browser does about a closed socket: a rolling
+      # update closes every open connection on purpose, so this is what decides whether the drain
+      # buys a viewer anything. The other is the charts: drawn, read from the keyboard, refreshed
+      # and printed. The runner skips itself with exit 0 when no Chromium is on the machine.
+      - name: the page comes back when the server does, and its charts draw
         # `DAGPANE_REQUIRE_BROWSER` turns the runner's contributor-friendly skip into a
-        # failure. Without it a runner with no browser would produce a green tick over a test
+        # failure. Without it a runner with no browser would produce a green tick over tests
         # that never ran, which is worse than not having the step.
         #
         # Nothing is installed here: the GitHub-hosted image ships Google Chrome, and the
@@ -166,7 +170,9 @@ jobs:
         run: ./crates/serve/tests/run.sh
 
       # Exit criterion 4 — the single-binary claim is a tested artefact, not a README
-      # sentence, and it includes the front end, which lives inside the executable.
+      # sentence, and it includes the front end, which lives inside the executable. On arm64
+      # the `image` job makes the same claim: the Dockerfile builds this target's twin and
+      # fails if it names an interpreter, and the image is run.
       - name: static musl build
         run: |
           rustup target add x86_64-unknown-linux-musl
@@ -183,87 +189,62 @@ jobs:
           "$BIN" --version
           "$BIN" check examples/sales.toml
 
+  # The Dockerfile is the documented deployment path on the public mirror, and it was broken on
+  # this branch until review caught it: the final stage copied LICENSE and NOTICE out of a
+  # builder they had never been copied into. Nothing built the image, so nothing noticed. This
+  # job is that "nothing": it builds what .github/workflows/docker.yml publishes, on each architecture, and
+  # runs the same script against it.
   image:
-    name: the Dockerfile builds
-    runs-on: ubuntu-latest
+    name: the image works (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: amd64, runner: ubuntu-24.04, features: default }
+          - { name: arm64, runner: ubuntu-24.04-arm, features: default }
+          # `--build-arg FEATURES=` is documented as the image with no network client in it.
+          - { name: no network clients, runner: ubuntu-24.04, features: none }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      # The Dockerfile is the documented deployment path on the public mirror, and it was
-      # broken on this branch until review caught it: the final stage copied LICENSE and
-      # NOTICE out of a builder they had never been copied into. Nothing built the image, so
-      # nothing noticed. This step is that "nothing".
-      - name: docker build
-        run: docker build -t dagpane:ci .
-
-      - name: the image is the binary, and the binary works
-        run: |
-          set -euo pipefail
-          # The image is `scratch` + one static binary: no shell, and no examples inside it.
-          # The app is therefore mounted, which is also how anybody would really run this.
-          docker run --rm dagpane:ci --version
-          docker run --rm -v "$PWD/examples:/app:ro" dagpane:ci check /app/sales.toml
-
-      # The same step runs against the image about to be published, in .github/workflows/docker.yml, before
-      # anything is pushed.
-      # Keep the two `run:` bodies identical; only REF differs.
-      - name: a browser can open the socket, and docker stop stops it
+      - name: build it and run it
         env:
-          REF: dagpane:ci
+          FEATURES: ${{ matrix.features }}
         run: |
           set -euo pipefail
-          # A browser-shaped upgrade, which `--version` and `check` never were. The documented
-          # `docker run` served a page whose socket refused every browser (the bound address
-          # was the only origin, and a browser never names 0.0.0.0), and nothing caught it,
-          # because the image was only ever asked those two questions.
-          cleanup() {
-            rc=$?
-            [ "$rc" = 0 ] || docker logs dagpane-smoke || true
-            docker rm -f dagpane-smoke >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          docker run -d --name dagpane-smoke -p 8787:8787 -p 9787:9787 \
-            -v "$PWD/examples:/app:ro" "$REF" \
-            serve /app/sales.toml --origin http://localhost:8787 --drain-seconds 1
+          if [ "$FEATURES" = none ]; then
+            docker build --build-arg FEATURES= -t dagpane:ci .
+            NO_CLIENT=1 bash scripts/image-smoke.sh dagpane:ci
+          else
+            docker build -t dagpane:ci .
+            bash scripts/image-smoke.sh dagpane:ci
+          fi
 
-          ready=""
-          for _ in $(seq 100); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
-              http://127.0.0.1:9787/readyz || true)
-            if [ "$code" = 200 ]; then ready=1; break; fi
-            sleep 0.2
-          done
-          [ -n "$ready" ] || { echo "::error::/readyz never answered 200"; exit 1; }
+      # The page, the worker and the store between them, on the image just built.
+      - name: the compose file runs on it
+        if: matrix.features == 'default'
+        run: bash scripts/compose-check.sh dagpane:ci
 
-          # --max-time because a successful upgrade holds the socket open: curl may then exit
-          # 28 having already printed 101, so the status is read and the exit code is not.
-          upgrade() {
-            curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
-              -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-              -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-              -H "Origin: $1" http://127.0.0.1:8787/ws || true
-          }
-          expect() {
-            got=$(upgrade "$2")
-            echo "Origin $2 -> $got"
-            [ "$got" = "$1" ] || { echo "::error::Origin $2 got $got, expected $1"; exit 1; }
-          }
-          expect 101 http://localhost:8787   # the origin it was given
-          expect 403 https://evil.example    # any other page
-          expect 403 http://0.0.0.0:8787     # the bind's own: --origin replaces it, not adds
+  # What deploys the image and what watches it. The same scripts run upstream on the changes
+  # that touch them; here they run on every push, because a renamed flag or metric breaks them
+  # from the outside.
+  deploy:
+    name: helm chart · alerts · dashboard
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: rustup toolchain install 1.94.0 --profile minimal && rustup default 1.94.0
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
 
-          # And it stops on the signal every supervisor sends. The binary is PID 1 on scratch,
-          # where SIGTERM has no default action: unhandled, `docker stop` waits out its whole
-          # grace period and then SIGKILLs, which shows as exit code 137 rather than 0.
-          # In milliseconds, and under the 5 s default drain, so a binary that ignored
-          # --drain-seconds fails here too rather than passing on a rounded-down second.
-          start=$(date +%s%N)
-          docker stop -t 10 dagpane-smoke >/dev/null
-          took=$(( ($(date +%s%N) - start) / 1000000 ))
-          code=$(docker inspect -f '{{.State.ExitCode}}' dagpane-smoke)
-          echo "docker stop: ${took} ms, exit ${code}"
-          [ "$code" = 0 ] || { echo "::error::exit ${code} after docker stop: SIGTERM went unhandled"; exit 1; }
-          [ "$took" -le 4000 ] || { echo "::error::docker stop took ${took} ms with a 1 s drain"; exit 1; }
+      - name: helm, promtool and kubeconform
+        run: |
+          set -euo pipefail
+          bash scripts/deploy-tools.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - run: bash scripts/monitoring-check.sh
+      - run: bash scripts/helm-chart-check.sh
 
   invariants:
     name: architecture invariants
@@ -374,7 +355,7 @@ jobs:
 
           connect = tomllib.loads(HOME.read_text())
           if connect.get("features", {}).get("default"):
-              bad.append(f"{HOME}: `default` must stay empty — `http` and `sql` are opt-in")
+              bad.append(f"{HOME}: `default` must stay empty — `http`, `sql` and `bucket` are opt-in")
 
           for line in bad:
               print(f"::error::{line}")
@@ -403,15 +384,18 @@ jobs:
           # Also asserted by a unit test, which is the authoritative one — it enumerates the
           # two `fetch`es and the two `import`s the page is allowed and fails on a third. A
           # grep here catches the obvious shapes before a compile.
-          if grep -qE 'script src=|@import |//cdn\.|insertAdjacentHTML|document\.write' \
-               crates/serve/src/client.html; then
-            echo "::error::the client must be one self-contained file that builds DOM nodes."
+          #
+          # The page is one document made of several files. `ls` fails the step if one of them
+          # has moved, where grep alone would pass a file it never read.
+          page="crates/serve/src/client.html crates/serve/src/boot.html crates/serve/src/charts/*.js"
+          ls $page
+          if grep -qE 'script src=|@import |//cdn\.|insertAdjacentHTML|document\.write' $page; then
+            echo "::error::the client must be one self-contained page that builds DOM nodes."
             exit 1
           fi
           # A renderer is served with the app. An import naming a host is a CDN with extra
           # steps, and `manifest::compile_renderers` refuses one — this is the other end.
-          if grep -qE 'import\(["'"'"']?https?:|import\(["'"'"']?//' \
-               crates/serve/src/client.html; then
+          if grep -qE 'import\(["'"'"']?https?:|import\(["'"'"']?//' $page; then
             echo "::error::the client must not import code from another origin."
             exit 1
           fi
@@ -452,6 +436,32 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
+      # `mysql:8.4` and `mariadb:11.4`, by digest as above. Both, because they are two servers:
+      # they sign a user in differently and give the same column different types.
+      mysql:
+        image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: dagpane-ci
+          MYSQL_DATABASE: dagpane
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pdagpane-ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+      mariadb:
+        image: mariadb@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0
+        env:
+          MARIADB_ROOT_PASSWORD: dagpane-ci
+          MARIADB_DATABASE: dagpane
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
 
     env:
       DAGPANE_TEST_PG_URL: postgres://postgres:dagpane-ci@127.0.0.1:5432/dagpane_ci
@@ -459,6 +469,9 @@ jobs:
       # A green tick over a test that never ran is the failure this whole file exists to
       # prevent, so in CI the skip is made impossible: the helper panics instead.
       DAGPANE_REQUIRE_PG: "1"
+      DAGPANE_TEST_MYSQL_URL: mysql://root:dagpane-ci@127.0.0.1:3306/dagpane
+      DAGPANE_TEST_MARIADB_URL: mariadb://root:dagpane-ci@127.0.0.1:3307/dagpane
+      DAGPANE_REQUIRE_MYSQL: "1"
 
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -467,18 +480,98 @@ jobs:
 
       - name: lint with every source feature on
         run: |
-          cargo clippy -p dagpane-connect --features http,sql,bucket,parquet --all-targets -- -D warnings
+          cargo clippy -p dagpane-connect --features http,sql,bucket,parquet,snapshots --all-targets -- -D warnings
           cargo clippy -p dagpane-cli --features http,sql,bucket -- -D warnings
 
       # The http tests need no network: each starts a listener on 127.0.0.1 and answers its
       # own requests, because what is being tested is what happens to bytes off a socket —
       # an absent validator, a status that is not 200, a body past the cap — and a stubbed
       # client would prove none of it.
+      # What makes the tables in MySQL and MariaDB: the source under test only reads.
+      - run: command -v mysql || { sudo apt-get update && sudo apt-get install -y mysql-client; }
+
       - name: the sources
-        run: cargo test -p dagpane-connect --features http,sql,bucket,parquet --locked
+        run: cargo test -p dagpane-connect --features http,sql,bucket,parquet,snapshots --locked
 
       - name: an app over a table renders what the same app over a CSV renders
-        run: cargo test -p dagpane-app --features sql,bucket --locked
+        run: cargo test -p dagpane-app --features sql,bucket,snapshots --locked
+
+  # Everything above that runs a test runs it on amd64, and the image is published for arm64
+  # too. An image that starts is not one that answers right: rows published by a process on
+  # one architecture are compared by digest on the other, and what a page is told must not
+  # depend on which of them it reached. tests/sameness.rs in crates/core and tests/same.rs in
+  # crates/wasm hold the digests and the text, and the rest of the suite is as true there or
+  # it is a bug. Two answers did differ, until they were compared: the larger of 0.0 and
+  # -0.0, and where a NaN sorts.
+  #
+  # Tests only. fmt, clippy and the counts say the same on every architecture.
+  arm64:
+    name: the same tests on arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    services:
+      postgres:
+        # The digest `sources` pins, which is an index: arm64 is one of the images it names.
+        image: postgres@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+        env:
+          POSTGRES_PASSWORD: dagpane-ci
+          POSTGRES_DB: dagpane_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      mysql:
+        image: mysql@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: dagpane-ci
+          MYSQL_DATABASE: dagpane
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -pdagpane-ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+      mariadb:
+        image: mariadb@sha256:a106fece95d9c406df814614fb6c7922df0687a04b38810c794223e12758eca0
+        env:
+          MARIADB_ROOT_PASSWORD: dagpane-ci
+          MARIADB_DATABASE: dagpane
+        ports:
+          - 3307:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 24
+    env:
+      # The target of the image, so what is tested is the libc and the static binary it ships:
+      # crates/cli's tests start the `dagpane` this builds.
+      CARGO_BUILD_TARGET: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: rustup toolchain install 1.94.0 --profile minimal --target aarch64-unknown-linux-musl && rustup default 1.94.0
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2
+
+      # For the C in `ring` and `zstd-sys`, and what makes the tables in MySQL and MariaDB.
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools mysql-client
+
+      - run: cargo test --workspace --locked
+
+      - name: the sources
+        env:
+          DAGPANE_TEST_PG_URL: postgres://postgres:dagpane-ci@127.0.0.1:5432/dagpane_ci
+          DAGPANE_REQUIRE_PG: "1"
+          DAGPANE_TEST_MYSQL_URL: mysql://root:dagpane-ci@127.0.0.1:3306/dagpane
+          DAGPANE_TEST_MARIADB_URL: mariadb://root:dagpane-ci@127.0.0.1:3307/dagpane
+          DAGPANE_REQUIRE_MYSQL: "1"
+        run: |
+          set -euo pipefail
+          cargo test -p dagpane-connect --features http,sql,bucket,parquet,snapshots --locked
+          cargo test -p dagpane-app --features sql,bucket,snapshots --locked
 
   supplychain:
     name: cargo-deny · audit

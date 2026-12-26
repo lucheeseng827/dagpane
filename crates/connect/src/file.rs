@@ -1,20 +1,24 @@
 //! A source that is a file on this machine.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dagpane_core::frame::{Frame, FrameBuilder};
 use dagpane_core::ColumnType;
 
+use crate::csv::CsvDialect;
+use crate::decode::{decode, Codec};
 use crate::error::SourceError;
+use crate::read::{Part, TextRead};
 use crate::version::{Version, VersionPart};
-use crate::{csv, Loaded, Source};
+use crate::{Loaded, Source};
 
 /// What a file holds.
 ///
 /// The roadmap's own finding was that the manifest had `csv: PathBuf` — "a hardcoded field, not
 /// a format enum" — so extending it to Parquet meant changing the manifest type, the compiler
-/// and the reader at once. This enum is what that turned into, and Parquet is its second
+/// and the reader at once. This enum is what that turned into, and Parquet was its second
 /// variant.
 ///
 /// **Every variant exists in every build.** A build without the `parquet` feature still knows a
@@ -26,30 +30,70 @@ pub enum FileFormat {
     /// RFC 4180-shaped CSV with a header row. See [`crate::csv`] for exactly which shape.
     #[default]
     Csv,
+    /// Objects as rows: an array of them, one a line, back to back, or one alone. See
+    /// [`crate::json`] for what becomes a column.
+    Json,
     /// Apache Parquet, Snappy or zstd. See `crate::parquet` (the `parquet` feature) for what it
     /// maps and refuses.
     Parquet,
 }
 
+/// The extensions a compressed text's own extension may be followed by. What says a file is
+/// compressed is its first bytes; these only let `sales.csv.gz` say it is a CSV.
+const COMPRESSED: [&str; 4] = ["gz", "gzip", "zst", "zstd"];
+
 impl FileFormat {
-    /// The format a path's extension implies.
+    /// The names a manifest may give a format, as an error lists them.
+    pub const NAMES: &'static str = "json (or ndjson, jsonl), csv and parquet";
+
+    /// The extensions a format is told by, as an error lists them.
+    pub const EXTENSIONS: &'static str =
+        "`.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl` (each also `.gz` or `.zst`) and `.parquet`";
+
+    /// The format a path's extension implies: `sales.csv`, `sales.csv.gz`, `events.ndjson.zst`,
+    /// `sales.parquet`.
+    ///
+    /// A compression's extension counts only after a text format's. `sales.parquet.gz` is not a
+    /// Parquet file a reader can open, whose compression is inside it, and `sales.gz` does not say
+    /// what it holds.
     pub fn of_extension(path: &Path) -> Option<FileFormat> {
-        FileFormat::of_name(path.extension()?.to_str()?)
+        let extension = path.extension()?.to_str()?;
+        if COMPRESSED.iter().any(|c| extension.eq_ignore_ascii_case(c)) {
+            let inner = Path::new(path.file_stem()?).extension()?.to_str()?;
+            return FileFormat::of_plain_extension(inner).filter(|f| f.is_text());
+        }
+        FileFormat::of_plain_extension(extension)
+    }
+
+    fn of_plain_extension(extension: &str) -> Option<FileFormat> {
+        // Not a name for a format, because it says one thing more than that this is a CSV.
+        match extension.eq_ignore_ascii_case("tsv") {
+            true => Some(FileFormat::Csv),
+            false => FileFormat::of_name(extension),
+        }
     }
 
     /// The format a manifest names (`format = "parquet"`) or an extension implies.
     pub fn of_name(name: &str) -> Option<FileFormat> {
         match name.to_ascii_lowercase().as_str() {
             "csv" => Some(FileFormat::Csv),
+            "json" | "ndjson" | "jsonl" => Some(FileFormat::Json),
             "parquet" => Some(FileFormat::Parquet),
             _ => None,
         }
     }
 
-    /// Whether this build can read the format. CSV always; Parquet with the `parquet` feature.
+    /// Whether the format is text, which may be compressed as a whole and which an in-memory
+    /// source can hold. Parquet is binary, and compresses its own pages.
+    pub fn is_text(self) -> bool {
+        self != FileFormat::Parquet
+    }
+
+    /// Whether this build can read the format. CSV and JSON always; Parquet with the `parquet`
+    /// feature.
     pub fn is_compiled(self) -> bool {
         match self {
-            FileFormat::Csv => true,
+            FileFormat::Csv | FileFormat::Json => true,
             FileFormat::Parquet => cfg!(feature = "parquet"),
         }
     }
@@ -70,6 +114,7 @@ impl std::fmt::Display for FileFormat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             FileFormat::Csv => "csv",
+            FileFormat::Json => "json",
             FileFormat::Parquet => "parquet",
         })
     }
@@ -86,14 +131,11 @@ impl std::fmt::Display for FileFormat {
 pub struct FileSource {
     path: PathBuf,
     format: FileFormat,
-    /// Rows and bytes a Parquet file may hold. Ignored for CSV.
-    max_rows: u64,
-    max_bytes: u64,
     /// The columns of a Parquet file to read, in this order; every column when `None`.
-    /// Ignored for CSV.
+    /// Ignored for text.
     columns: Option<Vec<String>>,
-    /// What a CSV is told beyond its text. Ignored for Parquet.
-    csv: csv::CsvOptions,
+    /// What a text file is told beyond its text, and the limits every format is held to.
+    read: TextRead,
 }
 
 impl FileSource {
@@ -102,37 +144,89 @@ impl FileSource {
         FileSource {
             path: path.into(),
             format,
-            max_rows: crate::DEFAULT_MAX_ROWS,
-            max_bytes: crate::DEFAULT_MAX_BYTES,
             columns: None,
-            csv: csv::CsvOptions::default(),
+            read: TextRead::default(),
         }
     }
 
-    /// Hold a Parquet file to these limits instead of [`crate::DEFAULT_MAX_ROWS`] and
-    /// [`crate::DEFAULT_MAX_BYTES`]. A CSV is not bounded by them.
-    pub fn with_limits(mut self, max_rows: u64, max_bytes: u64) -> FileSource {
-        self.max_rows = max_rows;
-        self.max_bytes = max_bytes;
+    /// Hold the file to these limits: [`FileSource::with_max_rows`] and
+    /// [`FileSource::with_max_bytes`].
+    pub fn with_limits(self, max_rows: u64, max_bytes: u64) -> FileSource {
+        self.with_max_rows(max_rows).with_max_bytes(max_bytes)
+    }
+
+    /// Refuse a file of more rows than this. Without it the limit is
+    /// [`crate::DEFAULT_MAX_ROWS`] — except for a CSV that is not compressed, which is then read
+    /// however long it is.
+    pub fn with_max_rows(mut self, max_rows: u64) -> FileSource {
+        self.read.max_rows = Some(max_rows);
+        self
+    }
+
+    /// Refuse a file of more bytes than this. Counted for Parquet as `crate::parquet` says; for
+    /// text, once decompressed, and — except for a CSV that is not compressed — also as what its
+    /// rows hold in memory. Without it the limit is [`crate::DEFAULT_MAX_BYTES`], and again a CSV
+    /// that is not compressed is read whatever its size.
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> FileSource {
+        self.read.max_bytes = Some(max_bytes);
         self
     }
 
     /// Read only these columns of a Parquet file, by the names the file gives them, in this
     /// order — the others are never read off disk, never decoded, and never a reason to refuse
     /// the file, and the byte limit holds the footer and these columns' chunks rather than the
-    /// whole file. A name the file does not have is refused when the file is read. A CSV is
+    /// whole file. A name the file does not have is refused when the file is read. A text file is
     /// read whole and ignores it.
     pub fn with_columns(mut self, columns: Vec<String>) -> FileSource {
         self.columns = Some(columns);
         self
     }
 
-    /// Read these columns of a CSV as text whatever their values look like, each field as
-    /// written: a column of zip codes keeps `01234` rather than becoming the integer `1234`.
-    /// A Parquet file has its types in its footer and ignores it.
+    /// Read these columns of a text file as text whatever their values look like, each as
+    /// written: a column of zip codes keeps `01234` rather than becoming the integer `1234`, and
+    /// an object in a JSON row is one column of its JSON rather than a column for each of its
+    /// keys. A Parquet file has its types in its footer and ignores it.
     pub fn with_text_columns(mut self, names: impl IntoIterator<Item = String>) -> FileSource {
-        self.csv = self.csv.with_text_columns(names);
+        self.read.text.extend(names);
         self
+    }
+
+    /// The columns this file is declared to have. They are the shape of a JSON file that holds no
+    /// rows, which would otherwise be refused: unlike a CSV it has no header to say what its
+    /// columns would be. Every other file says so itself, and ignores this.
+    pub fn with_declared_columns(mut self, columns: Vec<(String, ColumnType)>) -> FileSource {
+        self.read.declared = columns;
+        self
+    }
+
+    /// Where the rows are inside each JSON document: the names of the fields that lead to them,
+    /// with dots between — `data.items`. They are the objects of the array there, or the one
+    /// object.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for a path that is not names with dots between, and for a
+    /// file that is not JSON.
+    pub fn with_records(mut self, path: impl Into<String>) -> Result<FileSource, SourceError> {
+        self.read
+            .set_records(path.into())
+            .and_then(|()| self.read.check(self.format))
+            .map_err(|e| e.of(self.describe()))?;
+        Ok(self)
+    }
+
+    /// Read a CSV written with something other than commas between its fields, or commas in its
+    /// numbers. A `.tsv` needs no telling that it has tabs.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for a format that is not CSV.
+    pub fn with_dialect(mut self, dialect: CsvDialect) -> Result<FileSource, SourceError> {
+        self.read.dialect = dialect;
+        self.read
+            .check(self.format)
+            .map_err(|e| e.of(self.describe()))?;
+        Ok(self)
     }
 
     /// A file whose format its extension names.
@@ -148,9 +242,10 @@ impl FileSource {
             Some(format) => Ok(FileSource::new(path, format)),
             None => Err(SourceError::Misconfigured {
                 source: format!("file {}", path.display()),
-                reason: "a file source reads `.csv` and `.parquet`; name the format explicitly \
-                         if the extension is wrong"
-                    .to_string(),
+                reason: format!(
+                    "a file source reads {}; name the format explicitly if the extension is wrong",
+                    FileFormat::EXTENSIONS
+                ),
             }),
         }
     }
@@ -163,6 +258,37 @@ impl FileSource {
     /// Which format it is read as.
     pub fn format(&self) -> FileFormat {
         self.format
+    }
+
+    /// This source over another file, of `format`: how a folder reads each of its own. The limits
+    /// are named, so that a folder of plain CSVs is held to them however many of them it has.
+    pub(crate) fn for_file(&self, path: &Path, format: FileFormat) -> FileSource {
+        let (max_rows, max_bytes) = self.read.limits();
+        FileSource {
+            path: path.to_path_buf(),
+            format,
+            ..self.clone()
+        }
+        .with_limits(max_rows, max_bytes)
+    }
+
+    /// The rows and the bytes [`FileSource::for_file`] holds a file to.
+    pub(crate) fn limits_held_to(&self) -> (u64, u64) {
+        self.read.limits()
+    }
+
+    /// What a text is read with, under those limits.
+    pub(crate) fn text_read(&self) -> TextRead {
+        let (max_rows, max_bytes) = self.read.limits();
+        TextRead {
+            max_rows: Some(max_rows),
+            max_bytes: Some(max_bytes),
+            ..self.read.clone()
+        }
+    }
+
+    fn file_name(&self) -> std::borrow::Cow<'_, str> {
+        self.path.to_string_lossy()
     }
 
     fn unreachable(&self, e: std::io::Error) -> SourceError {
@@ -189,21 +315,17 @@ impl Source for FileSource {
 
     fn schema(&self) -> Result<Vec<(String, ColumnType)>, SourceError> {
         match self.format {
-            FileFormat::Csv => {
-                // A CSV's types are decided by reading it, so this reads it. The trait promises
-                // only that `schema` costs no more than a `load`, and for this implementation
-                // it costs the same — which is worth saying here rather than leaving a caller
-                // to discover it by timing one.
-                let columns = csv::load_columns_with(&self.path, &self.csv)
-                    .map_err(|e| self.read_error(e))?;
-                Ok(columns
-                    .iter()
-                    .map(|c| (c.name.clone(), c.data.column_type()))
-                    .collect())
-            }
             // A Parquet file's types are in its footer, so this reads the footer — and makes
             // every refusal a load would make before decoding, so `dagpane check` reports it.
             FileFormat::Parquet => self.parquet_schema(),
+            // A text file's types are decided by reading it, so this reads it. The trait promises
+            // only that `schema` costs no more than a `load`, and for this implementation it
+            // costs the first of a load's two passes — which is worth saying here rather than
+            // leaving a caller to discover it by timing one.
+            format => self
+                .read
+                .schema(format, &Part::only(&self.file_name(), &self.bytes()?))
+                .map_err(|e| e.of(self.describe())),
         }
     }
 
@@ -215,12 +337,14 @@ impl Source for FileSource {
     /// the footer of the read the rows came from.
     fn load_labelled(&self, into: Box<dyn FrameBuilder>) -> Result<Loaded, SourceError> {
         match self.format {
-            FileFormat::Csv => Ok(Loaded {
-                frame: csv::load_into_with(&self.path, into, &self.csv)
-                    .map_err(|e| self.read_error(e))?,
+            FileFormat::Parquet => self.parquet_load(into),
+            format => Ok(Loaded {
+                frame: self
+                    .read
+                    .load(format, &Part::only(&self.file_name(), &self.bytes()?), into)
+                    .map_err(|e| e.of(self.describe()))?,
                 label: None,
             }),
-            FileFormat::Parquet => self.parquet_load(into),
         }
     }
 
@@ -259,9 +383,10 @@ impl Source for FileSource {
 #[cfg(feature = "parquet")]
 impl FileSource {
     fn limits(&self) -> crate::parquet::Limits {
+        let (max_rows, max_bytes) = self.read.limits();
         crate::parquet::Limits {
-            max_rows: self.max_rows,
-            max_bytes: self.max_bytes,
+            max_rows,
+            max_bytes,
         }
     }
 
@@ -334,19 +459,63 @@ impl FileSource {
 }
 
 impl FileSource {
-    fn read_error(&self, e: csv::CsvError) -> SourceError {
-        // A missing or unreadable file is `Unreachable` — a retry may find it, and a
-        // scheduler that gives up on a file that is being rewritten is worse than one that
-        // waits. Anything else the reader complains about is the file's own content.
-        match &e {
-            csv::CsvError::Io(_) => SourceError::Unreachable {
-                source: self.describe(),
-                reason: e.to_string(),
-            },
-            _ => SourceError::Unreadable {
-                source: self.describe(),
-                reason: e.to_string(),
-            },
+    /// A text file's bytes, as they are on disk: no more of them than its limit when it has one.
+    ///
+    /// A missing or unreadable file is `Unreachable` — a retry may find it, and a scheduler that
+    /// gives up on a file that is being rewritten is worse than one that waits. Anything else
+    /// that is wrong with it is the file's own content.
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>, SourceError> {
+        let unreachable = |e: std::io::Error| SourceError::Unreachable {
+            source: self.describe(),
+            reason: format!("{}: {e}", self.path.display()),
+        };
+        let mut file = std::fs::File::open(&self.path).map_err(unreachable)?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(Codec::MAGIC as u64)
+            .read_to_end(&mut bytes)
+            .map_err(unreachable)?;
+        let Some(most) = self.read.most(self.format, &bytes) else {
+            file.read_to_end(&mut bytes).map_err(unreachable)?;
+            return Ok(bytes);
+        };
+        let over = |len: u64| SourceError::Unreadable {
+            source: self.describe(),
+            reason: format!("the file is {len} bytes, over this source's limit of {most} bytes"),
+        };
+        let len = file.metadata().map_err(unreachable)?.len();
+        if len > most {
+            return Err(over(len));
         }
+        // The length is the file system's word, and the file may be growing.
+        let rest = most.saturating_add(1).saturating_sub(bytes.len() as u64);
+        file.take(rest)
+            .read_to_end(&mut bytes)
+            .map_err(unreachable)?;
+        if bytes.len() as u64 > most {
+            return Err(over(bytes.len() as u64));
+        }
+        Ok(bytes)
+    }
+
+    /// The file as text — decompressed, and without a byte-order mark — held to the limits a
+    /// load would hold it to. For a caller that hands the text on rather than reading its rows,
+    /// as `dagpane export` does.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError`] for a file that cannot be read or is not text, and for a Parquet file,
+    /// which is never text.
+    pub fn text(&self) -> Result<String, SourceError> {
+        if !self.format.is_text() {
+            return Err(SourceError::Misconfigured {
+                source: self.describe(),
+                reason: "a Parquet file is not text".to_string(),
+            });
+        }
+        let bytes = self.bytes()?;
+        decode(&bytes, self.format, self.read.most(self.format, &bytes))
+            .map(|text| text.into_owned())
+            .map_err(|e| e.of(self.describe()))
     }
 }

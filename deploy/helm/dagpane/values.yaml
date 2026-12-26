@@ -1,0 +1,353 @@
+# dagpane on Kubernetes. The smallest install that shows something:
+#
+#   mode: serve
+#   origins: [https://sales.example.com]
+#   manifests:
+#     sales.toml: |
+#       [app]
+#       ...
+#
+# README.md beside this file has whole examples: one app, many apps, and a worker that pulls
+# the sources once for every replica.
+
+# serve: one app, on as many replicas as you like. Needs `origins`.
+# host:  every app in `manifests`, routed by host name. `sales.toml` answers at
+#        sales.<each of domains>. Needs `domains`.
+mode: serve
+
+image:
+  repository: docker.io/mancube/dagpane
+  # Default: the chart's appVersion.
+  tag: ""
+  # "sha256:...": pin the image by digest. The tag is then only a label.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# ── the apps ────────────────────────────────────────────────────────────────────────────
+
+# File name to TOML. In serve mode exactly one. The name is not only a file name: without its
+# .toml it is what the metrics call the app, and in host mode the first label of its address.
+# A change here rolls the pods.
+manifests: {}
+#  sales.toml: |
+#    [app]
+#    title = "Sales"
+
+# Small files the manifests name by a relative path: a CSV, a renderer, a database's CA
+# certificate. File name to text, in the same directory as the manifests. A ConfigMap holds a
+# megabyte in all, so rows of any size belong in a bucket, a database or a volume.
+files: {}
+
+# A ConfigMap of your own in place of `manifests` and `files`, one key for each file. The chart
+# cannot see it change: after an edit, run `kubectl rollout restart`.
+existingConfigMap: ""
+# In serve mode, the key in existingConfigMap that is the app's manifest.
+manifest: app.toml
+
+# ── who may reach them, and at which address ────────────────────────────────────────────
+
+# serve mode: every address people open the app at, as the browser shows it, without a
+# trailing slash: https://sales.example.com. A page opened at any other address loads, and its
+# controls do nothing, because the server refuses the socket behind them.
+origins: []
+
+# host mode: the domains the apps sit under. With example.com, sales.toml answers at
+# sales.example.com. Any other name gets 404.
+domains: []
+
+# Sign-in, checked by dagpane itself. Without it anybody who can reach the Service can read
+# every pane.
+auth:
+  # The provider's key set (its JWKS document), as JSON text. Public keys, so not a secret:
+  #   --set-file auth.jwks=jwks.json
+  # dagpane never fetches it. When the provider rotates its keys, give it the new document.
+  jwks: ""
+  # Or a ConfigMap that already holds it, and the key it is under.
+  existingConfigMap: ""
+  existingConfigMapKey: jwks.json
+  # The `iss` and the `aud` every token must carry. Both are required with a key set.
+  issuer: ""
+  audience: ""
+  # Which apps a token opens. Exactly one of: the claim that lists app names (`*` for all), or
+  # every valid token opening everything.
+  appsClaim: ""
+  anyApp: false
+  # The browser sign-in: all three, or none when something in front already brings a token.
+  authorizeUrl: ""
+  tokenUrl: ""
+  clientId: ""
+  # Default: the binary's own, openid profile email.
+  scope: ""
+
+# ── the replicas people open ────────────────────────────────────────────────────────────
+
+# Replicas share nothing and need no session affinity: a page that loses its replica
+# reconnects to another and brings its control values with it. Without a worker every replica
+# pulls every source for itself, so two replicas ask a database twice.
+replicas: 2
+
+# host mode: megabytes of source rows one replica keeps across all its apps. What viewers hold
+# is beside it, so resources.limits.memory must be well above it (at least above it is checked).
+budgetMb: 512
+
+# On SIGTERM a replica turns /readyz 503 and keeps serving for this long, while the endpoints
+# and the load balancer stop sending it people. The pod's grace period is this and 20 s more.
+drainSeconds: 10
+
+# How long a pod may take from its start to its first answer. Without a snapshot store, serve
+# reads every source before it listens, so a slow warehouse query on the first load counts. A pod
+# that takes longer is restarted. With a store it is never less than snapshots.waitSeconds and
+# a minute.
+startupSeconds: 300
+
+# More arguments for `dagpane serve` or `dagpane host`, one item each:
+#   ["--heartbeat-seconds", "15"]
+# Not ones the chart writes itself, which it refuses here.
+extraArgs: []
+
+# What the sources need: the variables the manifests name (dsn_env, bearer_env, access_key_env, …),
+# from a Secret. They go to the pods that read the sources and to no others: to the replicas
+# while each pulls for itself, and to the worker alone once there is a snapshot store. What the
+# store itself needs is snapshots.env, below.
+#   - name: DATABASE_URL
+#     valueFrom: { secretKeyRef: { name: warehouse, key: url } }
+# A pod reads them once, when it starts: after a password is rotated, `kubectl rollout restart`.
+env: []
+envFrom: []
+
+# No CPU limit on purpose: a pass is short and wants a whole core for it, and a limit makes
+# the dashboard stutter while the node sits idle. Memory is the one to size: the source rows,
+# once for each replica, and what each viewer holds.
+resources:
+  requests: { cpu: 100m, memory: 256Mi }
+  limits: { memory: 1Gi }
+
+# Scale the replicas on CPU, in place of `replicas`. People already connected stay where they
+# are: a new replica takes new connections only. Scaling down closes the sockets of the replica
+# that goes and its pages reconnect, so it is slow: one replica at a time, and only after the
+# load has been low for scaleDownStabilizationSeconds.
+#
+# Turning it on keeps the replicas there are, which the chart asks the cluster for. A tool that
+# renders the chart without asking (`helm template`, Argo CD) cannot know, and Kubernetes then
+# starts again from one: do it at a quiet hour.
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+  scaleDownStabilizationSeconds: 600
+
+# At most one replica down at once for a node drain. Rendered only with two replicas or more:
+# with one it would promise nothing. The workers have none, however many there are: a worker that
+# is away for a minute costs only freshness, and a budget over a single one would hold up a drain
+# for nothing.
+podDisruptionBudget:
+  enabled: false
+
+# ── pulling the sources once ────────────────────────────────────────────────────────────
+
+# Workers pull the http, sql and bucket sources of the manifests on their refresh_secs, whether
+# or not anybody is looking, and publish each as a snapshot. Every replica then reads the
+# snapshots and never asks the source itself. Needs a store in `snapshots`.
+#
+# A worker is ready when every source of its manifests has a snapshot. So a release whose query
+# does not work never replaces the worker before it, and in mode serve that one goes on pulling
+# what the old replicas show. (In mode host every pod reads its manifests again when they change:
+# README.md, "Rolling out".) The worker does not look past the sources: a broken cell is for
+# `dagpane check`, in CI. A release with one replaces the worker and not the replicas, and what they
+# show of a source that the same release changed is not refreshed until `helm rollback`.
+worker:
+  enabled: false
+  # Identical workers share the sources between them, and one can pull them all. With two, data
+  # keeps moving while one of them is being replaced.
+  replicas: 1
+  # How many sources one worker pulls at once. Each is held in memory while it is pulled, so
+  # this and the largest source decide resources.limits.memory.
+  parallel: 4
+  # On SIGTERM a worker starts no new pull and gives the running ones this long. One that is cut
+  # off costs only itself: a snapshot is published whole or not at all.
+  drainSeconds: 40
+  # Pull on a schedule of your own in place of a worker that stays up: "0 5 * * *" makes a
+  # CronJob, in the time zone of the cluster's controllers, which is nearly always UTC. Each run
+  # pulls every source once and exits. An install, and an upgrade that changes the worker's pod,
+  # also run it at once, since the new replicas would otherwise wait for the next hour on the
+  # clock. Three things are then different:
+  #   * Give every source a refresh_secs of the schedule's own interval. It no longer decides when
+  #     the source is pulled, but it is what a page says and what the alert on late checks
+  #     compares with, and a source without one is read once by a replica and never again.
+  #   * There is no worker for Prometheus to ask. metrics.prometheusRule watches the CronJob
+  #     instead, through kube-state-metrics, which you have to run.
+  #   * replicas and drainSeconds have no meaning.
+  schedule: ""
+  # A run that takes longer is stopped. Without a limit, one read that never returns would hold
+  # up every run after it.
+  scheduleTimeoutSeconds: 3600
+  # More arguments for `dagpane worker`, one item each.
+  extraArgs: []
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 1Gi }
+  # The worker's own account: the one that may write the store and read the sources. An
+  # annotation gives it a role in AWS:
+  #   eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/dagpane-worker
+  serviceAccount:
+    create: true
+    # Default with create: the release's name and -worker. Without create, an account that
+    # already exists, or the replicas' when this is empty.
+    name: ""
+    annotations: {}
+
+# Where the snapshots live: `store` or `persistence`, one of the two.
+#
+# One prefix, or one volume, for each environment. A snapshot is found by what the manifest says
+# of its source, and a manifest says `dsn_env = "DATABASE_URL"` in staging and in production
+# alike: on one prefix, each would show the other's rows.
+#
+# Whoever can write it decides what the dashboards show, and the rows lie there as they were read.
+snapshots:
+  # A bucket: s3://bucket/prefix, on S3 or another store that speaks its protocol;
+  # gs://bucket/prefix, on Google Cloud Storage; abfss://container@account.dfs.core.windows.net/prefix,
+  # on Azure. README.md has the roles of the last two. What each role needs on S3:
+  #
+  #   the worker     s3:GetObject, s3:PutObject and s3:DeleteObject on bucket/prefix/*,
+  #                  s3:ListBucket on the bucket, and to read the sources
+  #   the replicas   s3:GetObject on bucket/prefix/*, and s3:ListBucket on the bucket. Without
+  #                  the second, S3 answers 403 and not 404 for a snapshot that is not there yet,
+  #                  and nobody can tell that from a role that is wrong
+  #
+  # and with a KMS key of your own, kms:GenerateDataKey and kms:Decrypt for the worker,
+  # kms:Decrypt for the replicas. README.md has it as two policies. No lifecycle rule that
+  # expires objects by age: a source that does not change keeps its one snapshot for ever.
+  store: ""
+  # Environment of every pod that uses the store, the replicas and the worker: AWS_REGION,
+  # AWS_ENDPOINT_URL_S3 for a store that is not Amazon's (https and a public certificate: no
+  # credential is ever sent over plain http). Credentials come from where the pod runs, by its
+  # account: an annotation (IRSA) or EKS Pod Identity. Without either, AWS_ACCESS_KEY_ID and
+  # AWS_SECRET_ACCESS_KEY from a Secret: here a key that may only read, and one that may write in
+  # `env`, which wins in the worker.
+  #
+  # The region and the address belong here and nowhere else, or the worker and the replicas would
+  # look for the store in two places. Another value in `env` is refused. The chart cannot see into
+  # a Secret or a ConfigMap, so keep both out of the ones that `envFrom` names.
+  env: []
+  envFrom: []
+  # serve mode: how long a replica that starts waits for the first snapshot of each source,
+  # which on a new install the worker is still pulling. It answers /healthz meanwhile and is not
+  # ready. After that it exits, saying what it waited for, and starts again.
+  waitSeconds: 120
+  # Or a volume that every pod mounts: read and write in the worker, read-only in the replicas.
+  persistence:
+    enabled: false
+    # A claim you made, in place of the one the chart would make.
+    existingClaim: ""
+    size: 10Gi
+    # Default: the cluster's. It has to be one that offers ReadWriteMany (NFS, EFS, Filestore,
+    # CephFS): most defaults are disks, which one node mounts at a time.
+    #
+    # And runAsUser, below, has to be able to write it. Kubernetes gives a disk to the pod's
+    # group, but leaves a shared file system as it is unless its driver asks otherwise. For EFS,
+    # put uid, gid and directoryPerms in the StorageClass; for an NFS export, chown it, or set
+    # runAsUser to its owner. When the worker cannot, its log says "Permission denied".
+    storageClass: ""
+    accessMode: ReadWriteMany
+
+# ── the network ─────────────────────────────────────────────────────────────────────────
+
+service:
+  # ClusterIP for an Ingress in front, LoadBalancer for a balancer made from the Service.
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+# The dashboards hold a WebSocket open for as long as a page is open, and that is what to check
+# in whatever is in front:
+#   * An idle timeout has to be longer than 25 seconds, which is how often dagpane pings a
+#     quiet connection. nginx and an AWS ALB default to 60 and are fine as they are.
+#   * A limit on how long a request may take at all cuts every page off when it is reached,
+#     busy or not. Google Cloud's load balancer has one, 30 seconds by default: raise
+#     timeoutSec in the Service's BackendConfig (or GCPBackendPolicy) to an hour or more.
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  # Default: the hosts of `origins` in serve mode, and *.<domain> for each of `domains` in host
+  # mode. Name them only to serve fewer: a host the server was not given is refused.
+  hosts: []
+  tls: []
+  #  - secretName: sales-tls
+  #    hosts: [sales.example.com]
+
+# Who may connect to the pods. The admin port has no sign-in, and /metrics and /healthz on it
+# name your apps and sources, so this is what keeps the rest of the cluster from reading them, if
+# the cluster's network enforces policies. Off by default, and any pod can then read them: a policy
+# that does not name your Prometheus, or the load balancer that checks the pods, cuts it off, and the
+# chart does not know either. Each list holds NetworkPolicy peers (podSelector, namespaceSelector,
+# ipBlock).
+networkPolicy:
+  enabled: false
+  # The app's port. Empty: anyone.
+  ingressFrom: []
+  # The admin port, for Prometheus. Empty: no one but the kubelet, whose probes Kubernetes
+  # always lets through.
+  adminFrom: []
+
+# ── the pods ────────────────────────────────────────────────────────────────────────────
+
+# The account of the replicas, the pods people reach. The worker has one of its own, so that
+# these can be given less: to read the store and nothing else. An annotation gives it a role:
+#   eks.amazonaws.com/role-arn: arn:aws:iam::111122223333:role/dagpane-replica
+# With EKS Pod Identity leave the annotations out, and associate each role with its account.
+serviceAccount:
+  create: true
+  # Default with create: the release's name. Without create, an account that already exists, and
+  # the namespace's `default` when this is empty.
+  name: ""
+  annotations: {}
+  # Mount the accounts' Kubernetes API token, the worker's too. dagpane never talks to the
+  # Kubernetes API, and neither IRSA nor Pod Identity needs this, so it is off.
+  automount: false
+
+# The user and the group the pods run as, and the group their volumes are given. The image's own.
+# null leaves all three to the cluster: OpenShift assigns each namespace a range and refuses
+# anything outside it.
+runAsUser: 65532
+
+# Mounted in every pod, the worker's too, since the manifests are the same in both.
+extraVolumes: []
+extraVolumeMounts: []
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+# Spread the pods of a kind over nodes, when the scheduler can.
+topologySpread: true
+
+# ── watching it ─────────────────────────────────────────────────────────────────────────
+
+# /metrics is always on, on the admin port, with no sign-in: every pod in the cluster can read it
+# until networkPolicy, above, says who may. These hand it to a Prometheus that the Prometheus
+# Operator runs, and need the Operator's CRDs in the cluster.
+metrics:
+  serviceMonitor:
+    enabled: false
+    # Labels your Prometheus selects ServiceMonitors by, such as release: kube-prometheus-stack.
+    labels: {}
+    interval: 30s
+  # Alerts. With a worker, one that says it is not there; with worker.schedule, two about the
+  # CronJob, which need kube-state-metrics.
+  prometheusRule:
+    enabled: false
+    # And the alerts in files/monitoring/alerts.yml, which cover every dagpane this Prometheus
+    # scrapes. Leave them on in one release only, or each alert comes once for each release.
+    shared: true
+    labels: {}
+  # The Grafana dashboard, as a ConfigMap for Grafana's dashboard sidecar. One release only,
+  # for the same reason.
+  dashboards:
+    enabled: false
+    labels: { grafana_dashboard: "1" }
+    annotations: {}

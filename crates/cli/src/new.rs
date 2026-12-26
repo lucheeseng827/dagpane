@@ -1,13 +1,14 @@
-//! `dagpane new <dir> --from data.csv`: a working dashboard from a CSV, in one command.
+//! `dagpane new <dir> --from data.csv`: a working dashboard from a file, in one command — a CSV,
+//! JSON or NDJSON, compressed or not, or Parquet: whatever a `file` source reads.
 //!
 //! The first hour of a dashboard used to be a blank TOML file and the reference beside it. This
-//! reads the CSV's columns — their types, the values a text column takes, the range a number
+//! reads the file's columns — their types, the values a text column takes, the range a number
 //! spans, whether a column holds dates — and writes a manifest that already works: a control or
 //! two, a row of headline numbers, a breakdown, a trend when there is a date, and the rows
 //! themselves, in sections. It is meant to be edited, under `dagpane run --watch`, and every
 //! choice it makes is written as ordinary TOML a person would have written.
 //!
-//! **What it writes always compiles.** The manifest is compiled against the CSV before it is
+//! **What it writes always compiles.** The manifest is compiled against the file before it is
 //! written, and a manifest that does not compile is a bug in this module, reported as one —
 //! never a file left behind for the person to debug. An existing manifest is never overwritten.
 //!
@@ -19,6 +20,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use dagpane_app::{FileFormat, FileSource, Source};
+use dagpane_core::frame::{FrameRef, TableBuilder};
 use dagpane_core::{Column, ColumnData};
 
 /// The most values a text column may take and still be offered as a dropdown. Past this a
@@ -258,8 +261,8 @@ fn num(x: f64) -> String {
     }
 }
 
-/// The starter manifest for `columns`, read from the CSV at `data` (as the manifest will name
-/// it) and titled `title`.
+/// The starter manifest for `columns`, titled `title`. `data` is the line of the source that
+/// says where they were read from: `csv = "…"`.
 pub fn starter(title: &str, data: &str, columns: &[Column]) -> Made {
     let roles = roles(columns);
     let mut m = String::new();
@@ -274,9 +277,8 @@ pub fn starter(title: &str, data: &str, columns: &[Column]) -> Made {
         m,
         "# The data. Re-read every {} minutes while anybody is viewing, so a file your pipeline\n\
          # rewrites each morning is what the page shows that morning. Change to taste.\n\
-         [[source]]\nname = \"data\"\ncsv = {}\nrefresh_secs = {REFRESH_SECS}\n",
-        REFRESH_SECS / 60,
-        q(data)
+         [[source]]\nname = \"data\"\n{data}\nrefresh_secs = {REFRESH_SECS}\n",
+        REFRESH_SECS / 60
     );
 
     // ── controls ──
@@ -284,15 +286,16 @@ pub fn starter(title: &str, data: &str, columns: &[Column]) -> Made {
     let category_input = roles.category.as_ref().map(|(col, values)| {
         let name = names.take(&ident(col));
         let all = everything(values);
-        let mut options = vec![q(&all)];
-        options.extend(values.iter().map(|v| q(v)));
+        // The values are read from the data, so one that arrives next week is in the list then.
         let _ = writeln!(
             m,
-            "[[input]]\nname = {}\nlabel = {}\nselect = {{ options = [{}], default = {} }}\n",
+            "[[input]]\nname = {}\nlabel = {}\nselect = {{ options = [{}], default = {}, \
+             options_from = {{ source = \"data\", column = {} }} }}\n",
             q(&name),
             q(&label(col)),
-            options.join(", "),
-            q(&all)
+            q(&all),
+            q(&all),
+            q(col)
         );
         controls.push(format!("{} ({}, {} values)", label(col), col, values.len()));
         (name, col.clone(), all)
@@ -409,6 +412,8 @@ pub fn starter(title: &str, data: &str, columns: &[Column]) -> Made {
         );
         summary.push("total");
     }
+    // `bar` and `line` panes, and not a `chart`: these draw whatever the file holds tomorrow, and a
+    // chart refuses rows it has no one number for, so that nobody's first page can stop working.
     let wide = if roles.category.is_some() && roles.time.is_some() {
         6
     } else {
@@ -637,8 +642,82 @@ fn publish(target: &Path, text: &str) -> Result<(), String> {
     }
 }
 
-/// `dagpane new`: write `<dir>/app.toml` from `data`, refusing to overwrite one.
-pub fn run(dir: &Path, data: &Path, title: Option<&str>) -> Result<String, String> {
+/// The file at `path`, as a source of what its name says it is, and the format to write into the
+/// manifest when the name says nothing.
+///
+/// A name that says nothing has always been read as CSV, and is, unless its text begins as JSON
+/// does: read as CSV, that is one column named `{"id":1` and no error.
+fn source_of(path: &Path) -> Result<(FileSource, Option<&'static str>), String> {
+    if let Some(format) = FileFormat::of_extension(path) {
+        return Ok((FileSource::new(path, format), None));
+    }
+    let csv = FileSource::new(path, FileFormat::Csv);
+    let text = csv.text().map_err(|e| e.to_string())?;
+    if begins_as_json(&text) {
+        return Ok((FileSource::new(path, FileFormat::Json), Some("json")));
+    }
+    Ok((csv, None))
+}
+
+/// Whether `text` begins as an object or an array of them does. The bracket alone would not say:
+/// `[Order ID],[Amount]` is how some databases export the header of a CSV. Nor does an empty pair
+/// of them: what follows a whole document is another, and what follows a column named `[]` is not.
+fn begins_as_json(text: &str) -> bool {
+    let mut marks = text.chars().filter(|c| !c.is_whitespace());
+    match (marks.next(), marks.next()) {
+        (Some('{'), Some('"')) | (Some('['), Some('{' | '[')) => true,
+        (Some('{'), Some('}')) | (Some('['), Some(']')) => {
+            matches!(marks.next(), None | Some('{' | '['))
+        }
+        _ => false,
+    }
+}
+
+/// The source's line in the manifest: `csv`, the short form, for a CSV, and `file` for the rest.
+fn source_line(
+    path: &str,
+    source: &FileSource,
+    format: Option<&str>,
+    records: Option<&str>,
+) -> String {
+    if source.format() == FileFormat::Csv {
+        return format!("csv = {}", q(path));
+    }
+    let mut line = format!("file = {{ path = {}", q(path));
+    for (key, value) in [("format", format), ("records", records)] {
+        if let Some(value) = value {
+            let _ = write!(line, ", {key} = {}", q(value));
+        }
+    }
+    line.push_str(" }");
+    line
+}
+
+/// What a file is called, without what says how it is written: `sales` for `sales.csv.gz`.
+fn stem(path: &Path) -> String {
+    let once = |p: &Path| {
+        let stem = p.file_stem().and_then(|s| s.to_str());
+        stem.unwrap_or("data").to_string()
+    };
+    let name = once(path);
+    // A compression came off, and the format is still there.
+    let compressed = FileFormat::of_extension(path).is_some()
+        && FileFormat::of_extension(Path::new(&name)).is_some();
+    if compressed {
+        once(Path::new(&name))
+    } else {
+        name
+    }
+}
+
+/// `dagpane new`: write `<dir>/app.toml` from `data`, refusing to overwrite one. `records` is
+/// where a JSON file's rows are, when it is not all rows.
+pub fn run(
+    dir: &Path,
+    data: &Path,
+    title: Option<&str>,
+    records: Option<&str>,
+) -> Result<String, String> {
     let target = dir.join("app.toml");
     if target.exists() {
         return Err(format!(
@@ -647,15 +726,26 @@ pub fn run(dir: &Path, data: &Path, title: Option<&str>) -> Result<String, Strin
         ));
     }
     let data_abs = std::fs::canonicalize(data).map_err(|e| format!("{}: {e}", data.display()))?;
-    let columns = dagpane_app::csv::load_columns(&data_abs)
-        .map_err(|e| format!("{}: {e}", data.display()))?;
+    // Read by the name given, which the manifest will say again: a link's own name tells what it
+    // is, whatever the file it points at today is called.
+    let (mut source, format) = source_of(data)?;
+    if let Some(path) = records {
+        source = source.with_records(path).map_err(|e| e.to_string())?;
+    }
+    let frame = source
+        .load(Box::new(TableBuilder::new()))
+        .map_err(|e| e.to_string())?;
+    let table = FrameRef::new(frame).to_table();
+    let columns = table.columns();
     let rows = columns.first().map(|c| c.data.len()).unwrap_or(0);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let dir_abs = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let reference = reference(data, &dir_abs, &data_abs);
-    let stem = data.file_stem().and_then(|s| s.to_str()).unwrap_or("data");
-    let title = title.map(str::to_string).unwrap_or_else(|| label(stem));
-    let made = starter(&title, &reference.to_string_lossy(), &columns);
+    let title = title
+        .map(str::to_string)
+        .unwrap_or_else(|| label(&stem(data)));
+    let line = source_line(&reference.to_string_lossy(), &source, format, records);
+    let made = starter(&title, &line, columns);
 
     // Compiled before it is written: what this command leaves behind always works.
     let parsed = dagpane_app::manifest::parse(&made.manifest)
@@ -778,7 +868,7 @@ mod tests {
 
     /// The starter for `cols` parses and compiles against an in-memory frame of them.
     fn compiles(cols: &[Column]) -> String {
-        let made = starter("T", "data.csv", cols);
+        let made = starter("T", "csv = \"data.csv\"", cols);
         let dir = tempfile::tempdir().unwrap();
         let mut csv = cols
             .iter()
@@ -814,7 +904,7 @@ mod tests {
             Column::float("amount", vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]),
         ]);
         assert!(
-            m.contains(r#"options = ["(all)", "all", "basic", "pro"], default = "(all)""#),
+            m.contains(r#"options = ["(all)"], default = "(all)", options_from = { source = "data", column = "plan" }"#),
             "{m}"
         );
         assert!(m.contains(r#"skip_when = "(all)""#), "{m}");
@@ -843,6 +933,51 @@ mod tests {
     }
 
     #[test]
+    fn a_file_whose_name_says_nothing_is_json_when_it_begins_as_json_does() {
+        for json in [
+            "{\"a\":1}",
+            " \n{ \"a\": 1 }",
+            "{}",
+            "[{\"a\":1}]",
+            "[\n  {",
+            "[]",
+            "[]\n",
+            "{}\n{\"a\":1}\n",
+            "[] [{\"a\":1}]",
+        ] {
+            assert!(begins_as_json(json), "{json}");
+        }
+        for csv in [
+            "",
+            "a,b\n",
+            "[Order ID],[Amount]\n1,2\n",
+            "{id},n\n",
+            "[],amount\n1,2\n",
+            "{},amount\n1,2\n",
+            "[]\n1\n2\n",
+            "[]amount;n\n1;2\n",
+            "\"a\",\"b\"\n",
+        ] {
+            assert!(!begins_as_json(csv), "{csv}");
+        }
+    }
+
+    #[test]
+    fn a_title_is_the_files_name_without_what_says_how_it_is_written() {
+        for (path, title) in [
+            ("a/daily_sales.csv", "Daily sales"),
+            ("daily_sales.csv.gz", "Daily sales"),
+            ("events.ndjson.zst", "Events"),
+            ("events.2026.json", "Events.2026"),
+            ("sales.parquet", "Sales"),
+            ("delivery-1", "Delivery 1"),
+            ("orders.gz", "Orders"),
+        ] {
+            assert_eq!(label(&stem(Path::new(path))), title, "{path}");
+        }
+    }
+
+    #[test]
     fn a_decimal_id_is_not_a_measure() {
         let cols = vec![
             Column::float(
@@ -862,7 +997,13 @@ mod tests {
         let real = w.path().join("snapshots/2026-12-19.csv");
         std::fs::write(&real, "region,amount\nnorth,1.5\nsouth,2\n").unwrap();
         std::os::unix::fs::symlink(&real, w.path().join("current.csv")).unwrap();
-        run(&w.path().join("dash"), &w.path().join("current.csv"), None).unwrap();
+        run(
+            &w.path().join("dash"),
+            &w.path().join("current.csv"),
+            None,
+            None,
+        )
+        .unwrap();
         let m = std::fs::read_to_string(w.path().join("dash/app.toml")).unwrap();
         assert!(m.contains("\"../current.csv\""), "{m}");
         assert!(!m.contains("snapshots"), "{m}");
@@ -885,7 +1026,7 @@ mod tests {
         symlink(root.join("snapshots/one.csv"), root.join("b/current.csv")).unwrap();
         symlink(root.join("b/sub"), root.join("a/link")).unwrap();
         let dash = root.join("dash");
-        run(&dash, &root.join("a/link/../current.csv"), None).unwrap();
+        run(&dash, &root.join("a/link/../current.csv"), None, None).unwrap();
         let m = std::fs::read_to_string(dash.join("app.toml")).unwrap();
         assert!(!m.contains("snapshots"), "{m}");
         let named = |m: &str| {
@@ -931,7 +1072,7 @@ mod tests {
         .unwrap();
         symlink(root.join("b/sub"), root.join("a/link")).unwrap();
         let dir = root.join("a/link/../dash");
-        run(&dir, &root.join("a/dash/current.csv"), None).unwrap();
+        run(&dir, &root.join("a/dash/current.csv"), None, None).unwrap();
         let m = std::fs::read_to_string(root.join("b/dash/app.toml")).unwrap();
         let line = m.lines().find(|l| l.starts_with("csv = ")).unwrap();
         let named: String = serde_json::from_str(line.trim_start_matches("csv = ")).unwrap();

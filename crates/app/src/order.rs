@@ -93,7 +93,13 @@ fn columns(rows: &dyn Frame, by: &[String]) -> Result<Vec<KeyColumn>, String> {
             })?;
             let floats = (schema[col].1 == ColumnType::Float).then(|| {
                 (0..rows.rows())
-                    .map(|row| rows.value_at(row, col).as_float().unwrap_or(f64::NAN))
+                    .map(|row| match rows.value_at(row, col).as_float() {
+                        Some(v) if !v.is_nan() => v,
+                        // One NaN, and a positive one. `total_cmp` puts a negative one before
+                        // every number, and the sign of a computed NaN is the machine's: `0.0 /
+                        // 0.0` has it set on x86-64 and clear on arm64.
+                        _ => f64::NAN.copysign(1.0),
+                    })
                     .collect()
             });
             Ok((col, floats))
@@ -105,7 +111,8 @@ fn columns(rows: &dyn Frame, by: &[String]) -> Result<Vec<KeyColumn>, String> {
 ///
 /// A total order, which a sort needs and a float's own ordering is not: NaN compares with
 /// nothing, so a key holding one could order the same rows two ways — or make the sort panic.
-/// Floats are compared with [`f64::total_cmp`], which puts every NaN after every number.
+/// Floats are compared with [`f64::total_cmp`], which puts the one NaN that [`columns`] leaves after
+/// every number.
 fn compare(rows: &dyn Frame, key: &[KeyColumn], a: usize, b: usize) -> Ordering {
     for (col, floats) in key {
         let col = *col;
@@ -227,5 +234,12 @@ mod tests {
         // in one order whatever order it came in.
         assert_eq!(names(two.as_ref())[..3], names(one.as_ref())[..3]);
         assert_eq!(ties(one.as_ref(), &by).unwrap(), 2);
+
+        // Nor does it matter what sign a NaN has, which is the machine's that computed it. A
+        // digest does not see one either, so two reads that differ in it are the same rows.
+        let signed = rows(&[-nan, 0.5, nan, 1.0, 2.0], &["n", "a", "m", "b", "c"]);
+        let signed = sorted(signed, &by).unwrap();
+        assert_eq!(names(signed.as_ref()), names(two.as_ref()));
+        assert_eq!(ties(signed.as_ref(), &by).unwrap(), 2);
     }
 }

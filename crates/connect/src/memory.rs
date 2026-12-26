@@ -24,16 +24,19 @@ use std::sync::Arc;
 use dagpane_core::frame::{ColumnHint, Frame, FrameBuilder};
 use dagpane_core::ColumnType;
 
+use crate::csv::CsvDialect;
 use crate::error::SourceError;
 use crate::file::FileFormat;
+use crate::read::{Part, TextRead};
 use crate::version::{Version, VersionPart};
-use crate::{csv, Source};
+use crate::Source;
 
 /// Why a `BytesSource` refuses Parquet. It holds **text** — the browser hands it a JavaScript
 /// string — and Parquet is binary, so there is nothing here to read it from. A Parquet file is a
-/// `file` or `http` source on a server build; the browser export reads CSV.
-const TEXT_ONLY: &str = "an in-memory source holds text and reads CSV; Parquet is binary and is \
-                         read from a `file` or `http` source (the browser export reads CSV)";
+/// `file` or `http` source on a server build; the browser export reads CSV and JSON.
+const TEXT_ONLY: &str = "an in-memory source holds text and reads CSV and JSON; Parquet is \
+                         binary and is read from a `file` or `http` source (the browser export \
+                         reads CSV and JSON)";
 
 /// Bytes the caller already holds, read as one of the formats this build understands.
 #[derive(Clone, Debug)]
@@ -44,8 +47,8 @@ pub struct BytesSource {
     name: String,
     format: FileFormat,
     text: Arc<str>,
-    /// What the CSV is told beyond its text.
-    csv: csv::CsvOptions,
+    /// What the source is told beyond its text, and the limits it is held to.
+    read: TextRead,
 }
 
 impl BytesSource {
@@ -58,14 +61,69 @@ impl BytesSource {
             name: name.into(),
             format,
             text: text.into(),
-            csv: csv::CsvOptions::default(),
+            read: TextRead::default(),
         }
+    }
+
+    /// Text whose format nobody named, read as a URL's body is then: as CSV, and refused when it
+    /// is JSON objects or arrays.
+    pub fn of_unnamed_format(name: impl Into<String>, text: impl Into<Arc<str>>) -> BytesSource {
+        let mut source = BytesSource::new(name, FileFormat::Csv, text);
+        source.read.unnamed = true;
+        source
     }
 
     /// Read these columns as text whatever their values look like, as
     /// [`crate::FileSource::with_text_columns`].
     pub fn with_text_columns(mut self, names: impl IntoIterator<Item = String>) -> BytesSource {
-        self.csv = self.csv.with_text_columns(names);
+        self.read.text.extend(names);
+        self
+    }
+
+    /// The columns the bytes are declared to have, as
+    /// [`crate::FileSource::with_declared_columns`].
+    pub fn with_declared_columns(mut self, columns: Vec<(String, ColumnType)>) -> BytesSource {
+        self.read.declared = columns;
+        self
+    }
+
+    /// Where the rows are inside each JSON document, as [`crate::FileSource::with_records`].
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for a path that is not names with dots between, and for
+    /// bytes that are not read as JSON.
+    pub fn with_records(mut self, path: impl Into<String>) -> Result<BytesSource, SourceError> {
+        self.read
+            .set_records(path.into())
+            .and_then(|()| self.read.check(self.format))
+            .map_err(|e| e.of(self.describe()))?;
+        Ok(self)
+    }
+
+    /// Read a CSV written with something other than commas between its fields, or commas in its
+    /// numbers.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Misconfigured`] for a format that is not CSV.
+    pub fn with_dialect(mut self, dialect: CsvDialect) -> Result<BytesSource, SourceError> {
+        self.read.dialect = dialect;
+        self.read
+            .check(self.format)
+            .map_err(|e| e.of(self.describe()))?;
+        Ok(self)
+    }
+
+    /// Refuse more rows than this, as [`crate::FileSource::with_max_rows`].
+    pub fn with_max_rows(mut self, max_rows: u64) -> BytesSource {
+        self.read.max_rows = Some(max_rows);
+        self
+    }
+
+    /// Refuse more bytes than this, as [`crate::FileSource::with_max_bytes`].
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> BytesSource {
+        self.read.max_bytes = Some(max_bytes);
         self
     }
 
@@ -83,15 +141,15 @@ impl BytesSource {
     ) -> Result<Self, SourceError> {
         let name = name.into();
         match FileFormat::of_extension(std::path::Path::new(&name)) {
-            Some(FileFormat::Csv) => Ok(BytesSource::new(name, FileFormat::Csv, text)),
             Some(FileFormat::Parquet) => Err(SourceError::Misconfigured {
                 source: format!("bytes named {name}"),
                 reason: TEXT_ONLY.to_string(),
             }),
+            Some(format) => Ok(BytesSource::new(name, format, text)),
             None => Err(SourceError::Misconfigured {
                 source: format!("bytes named {name}"),
-                reason: "bytes handed to an app are read as `.csv`; name the format explicitly \
-                         if the extension is wrong"
+                reason: "bytes handed to an app are read as `.csv`, `.tsv`, `.json`, `.ndjson` or \
+                         `.jsonl`; name the format explicitly if the extension is wrong"
                     .to_string(),
             }),
         }
@@ -107,21 +165,17 @@ impl BytesSource {
         self.format
     }
 
-    fn text_only(&self) -> SourceError {
-        SourceError::Misconfigured {
-            source: self.describe(),
-            reason: TEXT_ONLY.to_string(),
+    /// The bytes, as the one text they are read as. Whatever is wrong with them is never
+    /// `Unreachable`: that means "ask again later", and there is no later — the bytes are already
+    /// here and they will not improve, so a scheduler that retried would retry forever.
+    fn part(&self) -> Result<[Part<'_>; 1], SourceError> {
+        if !self.format.is_text() {
+            return Err(SourceError::Misconfigured {
+                source: self.describe(),
+                reason: TEXT_ONLY.to_string(),
+            });
         }
-    }
-
-    fn unreadable(&self, e: csv::CsvError) -> SourceError {
-        // Never `Unreachable`. That variant means "ask again later", and there is no later:
-        // the bytes are already here and they will not improve. A scheduler that retried
-        // this would retry forever.
-        SourceError::Unreadable {
-            source: self.describe(),
-            reason: e.to_string(),
-        }
+        Ok(Part::only(&self.name, self.text.as_bytes()))
     }
 }
 
@@ -133,24 +187,15 @@ impl Source for BytesSource {
     }
 
     fn schema(&self) -> Result<Vec<(String, ColumnType)>, SourceError> {
-        if self.format != FileFormat::Csv {
-            return Err(self.text_only());
-        }
-        let columns =
-            csv::parse_columns_with(&self.text, &self.csv).map_err(|e| self.unreadable(e))?;
-        Ok(columns
-            .iter()
-            .map(|c| (c.name.clone(), c.data.column_type()))
-            .collect())
+        self.read
+            .schema(self.format, &self.part()?)
+            .map_err(|e| e.of(self.describe()))
     }
 
     fn load(&self, into: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, SourceError> {
-        match self.format {
-            FileFormat::Csv => {
-                csv::parse_into_with(&self.text, into, &self.csv).map_err(|e| self.unreadable(e))
-            }
-            FileFormat::Parquet => Err(self.text_only()),
-        }
+        self.read
+            .load(self.format, &self.part()?, into)
+            .map_err(|e| e.of(self.describe()))
     }
 
     /// A digest of the bytes.

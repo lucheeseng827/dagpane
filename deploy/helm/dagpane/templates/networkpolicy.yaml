@@ -1,0 +1,55 @@
+{{- if .Values.networkPolicy.enabled }}
+# The app's port from networkPolicy.ingressFrom, or from anyone when it is empty. The admin port
+# from networkPolicy.adminFrom, or from no one. What the pods may reach is not limited: where the
+# sources are is the manifests' to say.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "dagpane.fullname" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dagpane.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: app
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { port: http, protocol: TCP }
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- with .Values.networkPolicy.adminFrom }}
+    - ports:
+        - { port: admin, protocol: TCP }
+      from:
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+{{- if .Values.worker.enabled }}
+---
+# A worker has an admin port and nothing else to connect to, and a scheduled one not even that.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "dagpane.fullname" . }}-worker
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "dagpane.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  policyTypes: [Ingress]
+  {{- with and (not .Values.worker.schedule) .Values.networkPolicy.adminFrom }}
+  ingress:
+    - ports:
+        - { port: admin, protocol: TCP }
+      from:
+        {{- toYaml . | nindent 8 }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+{{- end }}
+{{- end }}

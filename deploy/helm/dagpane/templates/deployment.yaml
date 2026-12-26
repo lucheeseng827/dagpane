@@ -1,0 +1,137 @@
+{{- include "dagpane.validate" . -}}
+# The replicas people open: `dagpane serve`, or `dagpane host`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "dagpane.fullname" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ int .Values.replicas }}
+  {{- else }}
+  {{- with lookup "apps/v1" "Deployment" .Release.Namespace (include "dagpane.fullname" .) }}
+  # As many as there are, which is the autoscaler's to change. Without a number the upgrade that
+  # turns autoscaling on takes the old one away, and Kubernetes reads none as 1: every page of
+  # every other replica reconnects to that one.
+  replicas: {{ int .spec.replicas }}
+  {{- end }}
+  {{- end }}
+  # One new pod before an old one goes. A manifest that does not compile leaves the new pod
+  # restarting and the old ones serving, however long it takes somebody to notice.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  # When Kubernetes calls the rollout failed. Not before the first pod has had its time.
+  progressDeadlineSeconds: {{ max 600 (add (int (include "dagpane.startupSeconds" .)) 60) }}
+  selector:
+    matchLabels:
+      {{- include "dagpane.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: app
+  template:
+    metadata:
+      labels:
+        {{- include "dagpane.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: app
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        {{- include "dagpane.podAnnotations" (dict "root" . "role" "replicas") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "dagpane.serviceAccountName" . }}
+      # drainSeconds, then the rest of a pass that was running and 2 s to close the sockets.
+      terminationGracePeriodSeconds: {{ add (int .Values.drainSeconds) 20 }}
+      {{- include "dagpane.podSpec" (dict "root" $ "component" "app") | nindent 6 }}
+      containers:
+        - name: dagpane
+          image: {{ include "dagpane.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- if eq .Values.mode "host" }}
+            - host
+            - {{ include "dagpane.app" . | quote }}
+            - --bind
+            - 0.0.0.0
+            {{- range .Values.domains }}
+            - --domain
+            - {{ . | quote }}
+            {{- end }}
+            - --budget-mb
+            - {{ int64 .Values.budgetMb | quote }}
+            {{- else }}
+            - serve
+            - {{ include "dagpane.app" . | quote }}
+            {{- range .Values.origins }}
+            - --origin
+            - {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with include "dagpane.store" . }}
+            - --snapshots
+            - {{ . | quote }}
+            {{- if eq $.Values.mode "serve" }}
+            - --snapshots-wait-seconds
+            - {{ int $.Values.snapshots.waitSeconds | quote }}
+            {{- end }}
+            {{- end }}
+            - --drain-seconds
+            - {{ int .Values.drainSeconds | quote }}
+            {{- if include "dagpane.auth" . }}
+            - --auth-jwks
+            - /etc/dagpane-auth/jwks.json
+            {{- range $flag, $value := dict "--auth-issuer" .Values.auth.issuer "--auth-audience" .Values.auth.audience "--auth-apps-claim" .Values.auth.appsClaim "--auth-authorize-url" .Values.auth.authorizeUrl "--auth-token-url" .Values.auth.tokenUrl "--auth-client-id" .Values.auth.clientId "--auth-scope" .Values.auth.scope }}
+            {{- if $value }}
+            - {{ $flag }}
+            - {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.auth.anyApp }}
+            - --auth-any-app
+            {{- end }}
+            {{- end }}
+            {{- range .Values.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          {{- with include "dagpane.environment" (dict "root" . "role" "replicas") }}
+          {{- . | trim | nindent 10 }}
+          {{- end }}
+          ports:
+            - { name: http, containerPort: 8787, protocol: TCP }
+            # Probes and metrics. On a Service of its own, never on the app's.
+            - { name: admin, containerPort: 9787, protocol: TCP }
+          {{- include "dagpane.probes" (include "dagpane.startupSeconds" .) | nindent 10 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- include "dagpane.containerSecurity" . | nindent 10 }}
+          volumeMounts:
+            - { name: apps, mountPath: /etc/dagpane, readOnly: true }
+            {{- if include "dagpane.auth" . }}
+            - { name: auth, mountPath: /etc/dagpane-auth, readOnly: true }
+            {{- end }}
+            {{- if .Values.snapshots.persistence.enabled }}
+            - { name: snapshots, mountPath: /var/lib/dagpane/snapshots, readOnly: true }
+            {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: apps
+          configMap: { name: {{ .Values.existingConfigMap | default (include "dagpane.fullname" .) }} }
+        {{- if include "dagpane.auth" . }}
+        - name: auth
+          configMap:
+            name: {{ .Values.auth.existingConfigMap | default (printf "%s-auth" (include "dagpane.fullname" .)) }}
+            items:
+              - { key: {{ if .Values.auth.jwks }}jwks.json{{ else }}{{ .Values.auth.existingConfigMapKey }}{{ end }}, path: jwks.json }
+        {{- end }}
+        {{- if .Values.snapshots.persistence.enabled }}
+        - name: snapshots
+          persistentVolumeClaim: { claimName: {{ include "dagpane.claim" . }} }
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

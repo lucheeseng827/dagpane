@@ -2,11 +2,14 @@
 //! compiled graph per [`AppKey`], however many viewers, and never one shared slot vector.**
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
-use dagpane_app::{manifest, App};
+#[cfg(feature = "snapshots")]
+use dagpane_app::snapshot::Published;
+use dagpane_app::{manifest, App, Manifest, ManifestError};
 use dagpane_core::Session;
 
 use crate::budget::{Budget, Footprint, SessionFootprint, SharedBaseline};
@@ -126,6 +129,9 @@ const EVICTION_LOG_CAP: usize = 256;
 pub struct Host {
     apps: RwLock<HashMap<AppKey, Arc<AppSlot>>>,
     source: Arc<dyn AppSource>,
+    /// Where the apps' `http`, `sql` and `bucket` sources are read from, in place of their origins.
+    #[cfg(feature = "snapshots")]
+    published: Option<Published>,
     budget: Budget,
     started: Instant,
     evictions: Mutex<Vec<Eviction>>,
@@ -137,6 +143,55 @@ pub struct Host {
     leases: Mutex<Vec<Weak<LeaseCell>>>,
     /// The next [`AppSlot::admission`].
     admissions: AtomicU64,
+    /// How many compiles ended each [`Ending`] way, in the order it declares them. Counts for the
+    /// life of the host, where everything else here is what it holds now.
+    compiles: [AtomicU64; 3],
+    /// How many apps have been evicted for each [`EvictReason`], in the order it declares them.
+    /// Beside the log and not taken from it: the log is capped, so its length is not a count.
+    evicted: [AtomicU64; 3],
+}
+
+/// What one open found: see [`Host::open_slot`].
+#[derive(Clone, Debug)]
+pub struct Opened {
+    /// The app's slot.
+    pub slot: Arc<AppSlot>,
+    /// Whether this open is the one that compiled it. True for exactly one open of each
+    /// [`AppSlot::admission`], whichever of several at once it was, so whoever records what a
+    /// compile read — its sources' first reads — records it once.
+    pub compiled: bool,
+}
+
+/// How many compiles a host has run, by how they ended: see [`Host::compiles`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Compiles {
+    /// Compiled, and within the budget.
+    pub ok: u64,
+    /// Did not parse, did not compile, or would not fit in the whole budget on its own: an app
+    /// whose viewers were sent an error. One that waits for a source to be published is counted by
+    /// [`Host::unpublished`] instead: there is nothing in it to put right.
+    pub failed: u64,
+}
+
+/// How a compile ended.
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    Ok,
+    Failed,
+    Unpublished,
+}
+
+/// One compile, counted when it ends: as failed, unless it was told otherwise first. A guard
+/// and not a count at each way out, because there are several of them and the last is a panic.
+struct Compiling<'h> {
+    compiles: &'h [AtomicU64; 3],
+    ending: Ending,
+}
+
+impl Drop for Compiling<'_> {
+    fn drop(&mut self) {
+        self.compiles[self.ending as usize].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl Host {
@@ -145,12 +200,16 @@ impl Host {
         Host {
             apps: RwLock::new(HashMap::new()),
             source,
+            #[cfg(feature = "snapshots")]
+            published: None,
             budget,
             started: Instant::now(),
             evictions: Mutex::new(Vec::new()),
             on_evict: None,
             leases: Mutex::new(Vec::new()),
             admissions: AtomicU64::new(0),
+            compiles: Default::default(),
+            evicted: Default::default(),
         }
     }
 
@@ -162,6 +221,19 @@ impl Host {
     #[must_use]
     pub fn on_evict(mut self, tell: fn(&Eviction)) -> Host {
         self.on_evict = Some(tell);
+        self
+    }
+
+    /// The same host, reading the `http`, `sql` and `bucket` sources of every app it opens from
+    /// `published`, where a worker puts them, and never from their origins. Files are read as they
+    /// were. Before anything is opened.
+    ///
+    /// Nothing here waits for a source to be published: an app that needs one that is not yet is
+    /// [`HostError::Unpublished`] to whoever opens it, and every other app is served meanwhile.
+    #[cfg(feature = "snapshots")]
+    #[must_use]
+    pub fn with_snapshots(mut self, published: Published) -> Host {
+        self.published = Some(published);
         self
     }
 
@@ -186,9 +258,41 @@ impl Host {
     /// Any [`HostError`]: nothing routed, nothing to fetch, bytes that do not match the key,
     /// a manifest that does not compile, or an app larger than the whole budget.
     pub fn open(&self, host_header: &str) -> Result<Arc<App>, HostError> {
-        let host = normalise_host(host_header);
-        let key = self.source.resolve(&host)?;
-        Ok(self.open_key(&key)?.app.clone())
+        Ok(self.open_slot(host_header)?.slot.app.clone())
+    }
+
+    /// [`Host::open`], with everything the host knows about the app it opened, and whether this
+    /// open is the one that compiled it — for a caller that keeps a record of what was read and
+    /// when, as `crates/serve` does. A session over it takes its lease from [`Host::lease`].
+    ///
+    /// # Errors
+    ///
+    /// Any [`HostError`] [`Host::open`] can return.
+    pub fn open_slot(&self, host_header: &str) -> Result<Opened, HostError> {
+        let key = self.resolve(host_header)?;
+        self.open_key(&key)
+    }
+
+    /// The app version a request for this host header wants. The first half of
+    /// [`Host::open_slot`], for a caller that does the second — which may read every source of the
+    /// app — somewhere it may take its time.
+    ///
+    /// # Errors
+    ///
+    /// What [`AppSource::resolve`] says of a name nothing is routed at.
+    pub fn resolve(&self, host_header: &str) -> Result<AppKey, HostError> {
+        self.source.resolve(&normalise_host(host_header))
+    }
+
+    /// The app `key` names if it is resident, and opened by this: what [`Host::open_key`] does
+    /// first, and all it does then. Reads nothing and compiles nothing.
+    pub fn open_resident(&self, key: &AppKey) -> Option<Arc<AppSlot>> {
+        // A read lock, a hash lookup, an `Arc` clone, and a relaxed store. No writer is woken and
+        // no allocation happens.
+        let apps = self.apps.read().expect("host lock");
+        let slot = apps.get(key)?;
+        slot.last_opened_ms.store(self.now_ms(), Ordering::Relaxed);
+        Some(Arc::clone(slot))
     }
 
     /// A fresh session over the app routed at this host header, and the lease that tells the
@@ -207,8 +311,9 @@ impl Host {
     }
 
     /// The app routed at this host header, and a lease for one session over it, for a caller
-    /// that builds the session itself — which is what `crates/serve` does, because its session
-    /// type carries the app's panes as well as its slots.
+    /// that builds the session itself — which `crates/serve` does, because its session type
+    /// carries the app's panes as well as its slots. [`Host::open_slot`] and [`Host::lease`] are
+    /// the same two steps apart, for a caller that needs what is between them.
     ///
     /// There is no way to get a session from this type without a lease, on purpose. A path
     /// that skipped it would be a viewer the process holds memory for and cannot see, which is
@@ -218,13 +323,12 @@ impl Host {
     ///
     /// Any [`HostError`] [`Host::open`] can return.
     pub fn open_session(&self, host_header: &str) -> Result<(Arc<App>, SessionLease), HostError> {
-        let host = normalise_host(host_header);
-        let key = self.source.resolve(&host)?;
-        let slot = self.open_key(&key)?;
+        let slot = self.open_slot(host_header)?.slot;
         Ok((slot.app.clone(), self.lease(&slot)))
     }
 
-    fn lease(&self, slot: &AppSlot) -> SessionLease {
+    /// A lease for one session over an app [`Host::open_slot`] opened.
+    pub fn lease(&self, slot: &AppSlot) -> SessionLease {
         let cell = Arc::new(LeaseCell {
             key: slot.key.clone(),
             admission: slot.admission,
@@ -242,16 +346,20 @@ impl Host {
         }
     }
 
-    /// The slot for a key, loading it if it is not resident. The whole miss path lives here.
-    fn open_key(&self, key: &AppKey) -> Result<Arc<AppSlot>, HostError> {
-        let now = self.now_ms();
-
-        // Hit path: a read lock, a hash lookup, an `Arc` clone, and a relaxed store. No
-        // writer is woken and no allocation happens.
-        if let Some(slot) = self.apps.read().expect("host lock").get(key) {
-            slot.last_opened_ms.store(now, Ordering::Relaxed);
-            return Ok(slot.clone());
+    /// The slot for a key [`Host::resolve`] gave, loading it if it is not resident. The whole miss
+    /// path lives here.
+    ///
+    /// # Errors
+    ///
+    /// Any [`HostError`] [`Host::open`] can return, but for a name nothing is routed at.
+    pub fn open_key(&self, key: &AppKey) -> Result<Opened, HostError> {
+        if let Some(slot) = self.open_resident(key) {
+            return Ok(Opened {
+                slot,
+                compiled: false,
+            });
         }
+        let now = self.now_ms();
 
         // Miss path. Fetch and compile OUTSIDE the lock: compiling reads the app's CSVs, and
         // holding a write lock across a disk read would stall every other app's hit path for
@@ -266,14 +374,31 @@ impl Host {
                 found,
             });
         }
+        let mut compiling = Compiling {
+            compiles: &self.compiles,
+            ending: Ending::Failed,
+        };
         let parsed = manifest::parse(&bytes.text).map_err(|e| HostError::Manifest {
             key: key.clone(),
             reason: e.to_string(),
         })?;
-        let app = manifest::compile(&parsed, &bytes.base_dir).map_err(|e| HostError::Manifest {
-            key: key.clone(),
-            reason: e.to_string(),
-        })?;
+        let app = match self.compile(&parsed, &bytes.base_dir) {
+            Ok(app) => app,
+            Err(e) => {
+                let (key, reason) = (key.clone(), e.to_string());
+                return Err(match self.unpublished_source(&parsed, &e) {
+                    Some(source) => {
+                        compiling.ending = Ending::Unpublished;
+                        HostError::Unpublished {
+                            key,
+                            source,
+                            reason,
+                        }
+                    }
+                    None => HostError::Manifest { key, reason },
+                });
+            }
+        };
         let footprint = Footprint::of(&app);
 
         if footprint.source_bytes > self.budget.max_bytes {
@@ -285,6 +410,10 @@ impl Host {
         }
 
         let baseline = Arc::new(SharedBaseline::of(&app));
+        // Counted here, where the app is compiled, and so counted for the loser of the race
+        // below as well: the work was done, and the figure is how much of it there was.
+        compiling.ending = Ending::Ok;
+        drop(compiling);
         let slot = Arc::new(AppSlot {
             key: key.clone(),
             app: Arc::new(app),
@@ -306,7 +435,10 @@ impl Host {
             // other session holds, so ours is dropped — one graph per key, always.
             if let Some(existing) = apps.get(key) {
                 existing.last_opened_ms.store(now, Ordering::Relaxed);
-                existing.clone()
+                Opened {
+                    slot: existing.clone(),
+                    compiled: false,
+                }
             } else {
                 // A different version of the same app is a redeploy: it goes now, before the
                 // new one is admitted, so the budget never has to hold both.
@@ -323,12 +455,52 @@ impl Host {
 
                 apps.insert(key.clone(), slot.clone());
                 evict_to_budget(&mut apps, self.budget.max_bytes, key, now, &mut evicted);
-                slot
+                Opened {
+                    slot,
+                    compiled: true,
+                }
             }
         };
 
         self.log(evicted);
         Ok(admitted)
+    }
+
+    /// `parsed`, with its sources read: from their origins, or from where they are published.
+    fn compile(&self, parsed: &Manifest, base_dir: &Path) -> Result<App, ManifestError> {
+        #[cfg(feature = "snapshots")]
+        if let Some(published) = &self.published {
+            let sources = manifest::Sources::Published {
+                base_dir,
+                published,
+            };
+            return manifest::compile_with(parsed, sources);
+        }
+        manifest::compile(parsed, base_dir)
+    }
+
+    /// The source that `error` is about, where all that is wrong is that nobody has published it
+    /// yet, that its rows are gone from the store, or that the store cannot be reached now: nothing
+    /// is wrong with the manifest, and the same open can succeed in a minute. Asks the store once
+    /// more, because a compile's error is a sentence and this is a question of kind.
+    #[cfg(feature = "snapshots")]
+    fn unpublished_source(&self, parsed: &Manifest, error: &ManifestError) -> Option<String> {
+        let (published, ManifestError::Source { name, .. }) = (self.published.as_ref()?, error)
+        else {
+            return None;
+        };
+        let spec = parsed.source.iter().find(|spec| &spec.name == name)?;
+        if !dagpane_app::source::is_pulled(spec) {
+            return None;
+        }
+        let source = dagpane_app::source::published_source(spec, published).ok()?;
+        let unpublished = source.look().is_err_and(|e| e.is_retryable());
+        unpublished.then(|| name.clone())
+    }
+
+    #[cfg(not(feature = "snapshots"))]
+    fn unpublished_source(&self, _: &Manifest, _: &ManifestError) -> Option<String> {
+        None
     }
 
     /// Replace an admission's data with refreshed data, and say what its sessions now share.
@@ -477,6 +649,34 @@ impl Host {
         self.evictions.lock().expect("eviction log").clone()
     }
 
+    /// How many apps have been evicted for `reason` since the host started. A count, where
+    /// [`Host::evictions`] is a log that forgets.
+    pub fn evicted(&self, reason: EvictReason) -> u64 {
+        self.evicted[reason as usize].load(Ordering::Relaxed)
+    }
+
+    /// How many compiles have run since the host started, by how they ended. A request for an
+    /// app that is resident runs none, and neither does one refused before there was anything to
+    /// compile: a name nothing is routed at, or bytes that are not the ones the key names.
+    pub fn compiles(&self) -> Compiles {
+        let ended = |how: Ending| self.compiles[how as usize].load(Ordering::Relaxed);
+        Compiles {
+            ok: ended(Ending::Ok),
+            failed: ended(Ending::Failed),
+        }
+    }
+
+    /// How many compiles ended in [`HostError::Unpublished`] since the host started. `None` for a
+    /// host that reads its apps' sources from their origins, which has nothing to count.
+    pub fn unpublished(&self) -> Option<u64> {
+        #[cfg(feature = "snapshots")]
+        if self.published.is_some() {
+            let ended = &self.compiles[Ending::Unpublished as usize];
+            return Some(ended.load(Ordering::Relaxed));
+        }
+        None
+    }
+
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis().min(u64::MAX as u128) as u64
     }
@@ -484,6 +684,9 @@ impl Host {
     fn log(&self, evicted: Vec<Eviction>) {
         if evicted.is_empty() {
             return;
+        }
+        for gone in &evicted {
+            self.evicted[gone.reason as usize].fetch_add(1, Ordering::Relaxed);
         }
         {
             let mut log = self.evictions.lock().expect("eviction log");

@@ -5,29 +5,42 @@ How to run this in front of other people, what it costs, and what it will not do
 wrong.
 
 Everything below was checked against a running `dagpane` — 0.2.0 or a build of the commits
-leading to it — rather than inferred from the source. Where a number comes from `BENCHMARKS.md`
-it says so, because those were measured on one machine and yours is not that machine.
+leading to it, and what 0.5.0 added against a build of that — rather than inferred from the
+source. Where a number comes from `BENCHMARKS.md` it says so, because those were measured on one
+machine and yours is not that machine.
+
+**Coming from 0.4.1?** Read [Upgrading to 0.5.0](#upgrading-to-050) first: a query is now stopped
+after 30 seconds, and the image no longer runs as root.
 
 ---
 
 ## What you are deploying
 
-One statically linked binary that reads files and serves HTTP. It serves **one** app on one
+One statically linked binary that reads your data and serves HTTP. It serves **one** app on one
 machine (`dagpane run`), **one app as any number of replicas** (`dagpane serve`), or **many
 apps on one port** (`dagpane host`), and which of those you run is the only structural choice
 in this document. Everything below holds whichever it is:
 
-* **No database, no cache, no broker, no sidecar** it depends on.
-* **No writes.** It opens your sources read-only and never writes to disk.
+* **No database, no cache, no broker, no sidecar** it depends on. One more role is there if you
+  want it: `dagpane worker` reads each source once for all the replicas, and hands them the rows
+  through a bucket or a directory. *[Pulling each source
+  once](#pulling-each-source-once-dagpane-worker)* says when that is worth running.
+* **No writes.** It opens your sources read-only — a Postgres query runs in a read-only
+  transaction — and never writes to disk. A worker writes, and only to the store you give it:
+  never to anything a manifest names.
 * **No server-side session state.** A session *is* a WebSocket connection: no session store,
   no reconnection token, nothing to back up. The viewer's own control values live in their
   page's URL **fragment** — which a browser never puts on the network — and the client
   replays them on connect, so a reload returns to the same filtered view and a filtered
   dashboard is a link somebody can be sent, with nothing kept here.
-* **No outbound network in the build you are running.** The published image is compiled with
-  default features, so it links no HTTP client and no database driver at all. Build `http` or
-  `sql` in and `crates/connect` is the one place either may appear. The front door never makes
-  a request whichever way you build it: it verifies tokens against a JWKS **file**.
+* **It calls out only for a source a manifest names.** The published image is compiled with the
+  `http`, `sql` and `bucket` sources, so it can reach a URL, a database and a bucket,
+  and it opens a connection only when a manifest has such a source, to what that source
+  names. A replica given `--snapshots` connects to that store and to none of them. A plain
+  `cargo build` or `cargo install` links no HTTP client and no database driver,
+  and neither does an image built with `docker build --build-arg FEATURES= -t dagpane:offline .`;
+  `crates/connect` is the one place either may appear. The front door never makes a request
+  whichever way you build it: it verifies tokens against a JWKS **file**.
 * **Authentication is optional, and off unless you turn it on** with `--auth-jwks`. Read the
   front door section before the topology section either way — what it covers and what it does
   not is the constraint the rest of this bends around.
@@ -48,20 +61,25 @@ pointing this process at a directory still does not put that directory on the ne
 
 The process is therefore horizontally scalable by accident — any number of replicas behind a
 load balancer are correct, because there is nothing to share and nothing to stick. What they
-must share is the *same snapshot of the data*, and under `dagpane host` the same manifest
-directory: a manifest's bytes are its identity, so two replicas holding different bytes are
+must agree on is the *data*, and under `dagpane host` the manifest directory. A worker sees to the
+first: the replicas show what it published last, and not what each happened to read. For the
+second, a manifest's bytes are its identity, so two replicas holding different bytes are
 serving two different apps under one name. That is a deployment problem, not a runtime one —
 but it is now one you can **see**, which it was not before. See **Refreshing the data**.
 
-**`dagpane serve` adds a second listener, and it is not on the app's port.** Two more
-endpoints, for the supervisor rather than the public:
+**`dagpane serve` adds a second listener, and it is not on the app's port.** Three more
+endpoints, for the supervisor and the monitoring rather than the public:
 
 | endpoint | what it is |
 |---|---|
 | `GET /healthz` | liveness, plus this replica's identity: the app name, the **digest of the manifest bytes it holds**, its cell and pane counts, its state and its version. `200` for as long as the process runs, **including while it drains** — see below on why |
-| `GET /readyz` | readiness: `200` while serving, `503` the moment a drain begins. This is the one a load balancer polls |
+| `GET /readyz` | readiness: `200` while serving, `503` the moment a drain begins and, with `--snapshots`, until the app's rows are in the store. This is the one a load balancer polls |
+| `GET /metrics` | the process as numbers, for Prometheus: who is connected, what their interactions cost, and how each source is doing. *[Metrics](#metrics)*, below, has every name |
 
-`dagpane host` takes the same two, and answers the first of them differently: `/healthz` lists
+`dagpane worker` answers the same three, and has no other port: *[Probes, and what readiness
+means](#probes-and-what-readiness-means)* says what each is about there.
+
+`dagpane host` takes them too, and answers the first of them differently: `/healthz` lists
 the apps it is **currently** holding, each with the digest of its manifest bytes and what it
 costs, against the byte budget — and beside that, how many viewers each app has and what they
 hold beyond its sources (`sessions`, `session_bytes`), and any app the budget has let go of that
@@ -82,13 +100,14 @@ They are on `--admin-port` (default `9787`) rather than the app's port for three
 all point the same way: the app's port has four endpoints and that is a claim worth keeping, a
 `/healthz` there would collide with the renderer route's namespace, and the app's port is the
 one an ingress publishes. **Leave the admin port out of the Service, the target group or the
-upstream.** It carries no row of anybody's data, but it is not a page to publish. Under
-`dagpane host` keep it out of reach of every browser, not only out of the ingress: the probe
-listener checks no `Host` at all, so the app port's refusal of names it was not given does not
-cover it, and it binds every interface unless `--admin-bind` says otherwise. A page whose DNS
-has been pointed at this machine can read `/healthz` there — the resident apps' names, their
-digests and what they hold, though no pane. `--admin-bind 127.0.0.1` keeps it from browsers on
-other machines, not from one on this machine.
+upstream.** It carries no row of anybody's data, but it has no sign-in whatever `--auth-jwks`
+says, and it names your apps, their sources and how both are doing. Under `dagpane host` keep it
+out of reach of every browser, not only out of the ingress: the probe listener checks no `Host`
+at all, so the app port's refusal of names it was not given does not cover it, and it binds
+every interface unless `--admin-bind` says otherwise. A page whose DNS has been pointed at this
+machine can read `/healthz` and `/metrics` there — the resident apps' names, their digests and
+what they hold, the names of their sources and when each was last read, though no pane.
+`--admin-bind 127.0.0.1` keeps it from browsers on other machines, not from one on this machine.
 
 The digest is the one `dagpane host` already routes and evicts by, so the two modes agree on
 what an app's identity is. Checking that a fleet agrees is one line:
@@ -425,7 +444,7 @@ Stated because the gap is the interesting part, and it is the same list as `SECU
 * **An audit of who read what.** A refusal is logged with the subject. An accepted connection
   is not logged at all.
 * **Revocation before a token expires.** There is no introspection call and no deny list —
-  again because this process makes no outbound request. `--auth-leeway-secs` defaults to 5,
+  because the front door makes no request to your provider. `--auth-leeway-secs` defaults to 5,
   and the practical control is a short token lifetime at your provider.
 * **A connection that outlives its token.** A token is checked when the socket opens, and
   not again. A page open when its token expires keeps what it was sent and can go on moving
@@ -746,7 +765,10 @@ Practical limits to set:
 * **Memory limit:** at least 20× the total size of the CSVs, plus headroom, **plus the two
   per-viewer terms in *Sizing* above** — that 20× is a figure for a process with one viewer and
   it is the smaller number the moment the app is popular. A limit below the load-time peak means
-  the process is killed during start-up, which reads as a crash loop.
+  the process is killed during start-up, which reads as a crash loop. A compressed file counts at
+  the size it decompresses to. A `bucket` source with `select = "all"` also keeps the objects it
+  fetched, so that a later read fetches only what is new: up to its `max_bytes`, 256 MB unless
+  the source says otherwise, beside the rows.
 * **CPU:** more cores buy concurrency across viewers, never speed for one — a pass is sequential
   per connection and always will be. **What this line used to say next was "one core is enough
   below the ceiling", and that is only true of a process with one viewer.** A pass runs inline on
@@ -761,6 +783,11 @@ Practical limits to set:
   container with a 150 ms pass and a dozen busy viewers leaves everyone else waiting nearly two
   seconds. Size CPU against the viewers you expect to be active at once, not against the app's own
   pass alone.
+
+  **A search or a sort of a `browse` table counts as a pass here.** No cell runs, but the server
+  goes through every row the table's cell holds, on the same worker. Over a million rows a sort by
+  a number took 0.05 s, a search 0.7 s and a search sorted by text 2.7 s, where moving a control of
+  the same app took 4.0 s. Offer `browse` on a cell the size you would let a control recompute.
 
   **A core is not free in the other direction**, and it is the one place the two costs on this
   page pull against each other: on one core the transient memory above is **zero** at every
@@ -777,47 +804,56 @@ first. Read it as capacity for small apps rather than a promise for yours — th
 with the app, and the figure is the bundled example's.
 
 `--budget-mb` is the number to think about, and it is written in **source bytes**: the sum of
-what every resident app's loaded sources hold, which excludes the graphs, the sessions and the
-allocator's slack. It is a figure for comparing and summing apps, not an RSS prediction, so
-set the container's memory limit well above it. The sessions are reported beside it rather than
-in it — see the top of this section. An app whose own sources exceed the whole
-budget is **refused** rather than admitted and then evicted — admitting it would evict
-everything else first and still fail, turning one oversized deploy into an outage for every
-app on the node.
+what every resident app's loaded sources hold — their rows, and the objects a `select = "all"`
+bucket source keeps — which excludes the graphs, the sessions and the allocator's slack. It is a
+figure for comparing and summing apps, not an RSS prediction, so set the container's memory
+limit well above it. The sessions are reported beside it rather than in it — see the top of this
+section. An app whose own sources exceed the whole budget is **refused** rather than admitted
+and then evicted — admitting it would evict everything else first and still fail, turning one
+oversized deploy into an outage for every app on the node.
 
 ---
 
 ## Configuration surface
 
-There is deliberately almost none. No config file, no environment variables read by the
-binary, no feature flags at run time.
+There is deliberately almost none: no config file and no feature flags at run time. Every setting
+is an argument or a line of the manifest. The environment holds credentials and how to reach the
+network, and nothing else: *[Credentials and the
+environment](#credentials-and-the-environment)*, below, lists what is read.
 
 ```
-dagpane check   <manifest>                  # exit 0 ok, 1 on any error
+dagpane new     <dir> --from FILE [--title TITLE] [--records PATH]   # writes <dir>/app.toml from a data file
+dagpane check   <manifest> [--embed-lock INPUT ...]                  # exit 0 ok, 1 on any error
 dagpane graph   <manifest> [--format text|mermaid|json]
 dagpane explain <manifest> [--set NAME=VALUE ...] [--change-column CELL.COLUMN | --replace-source CELL=FILE] [--json]
 dagpane refresh <manifest> [--force] [--watch SECONDS] [--json]
 dagpane export  <manifest> [--out dist] [--wasm PATH]   # static files; an installed dagpane needs --wasm
-dagpane run     <manifest> [--port 8787] [--host 127.0.0.1] [--auth-* ...]
-                           [--heartbeat-seconds 25] [--write-timeout-seconds 30]
+dagpane run     <manifest> [--port 8787] [--host 127.0.0.1] [--auth-* ...] [--embed-* ...]
+                           [--watch] [--heartbeat-seconds 25] [--write-timeout-seconds 30]
                            [--ping-timeout-seconds 30]
-dagpane serve   <manifest> [--port 8787] [--bind 0.0.0.0] [--auth-* ...]
+dagpane serve   <manifest> [--port 8787] [--bind 0.0.0.0] [--auth-* ...] [--embed-* ...]
                            [--admin-port 9787] [--admin-bind 0.0.0.0]
                            [--origin URL ...] [--drain-seconds 5]
+                           [--snapshots STORE] [--snapshots-wait-seconds 120]
                            [--heartbeat-seconds 25] [--write-timeout-seconds 30]
                            [--ping-timeout-seconds 30]
 dagpane host    <dir>      [--port 8787] [--bind 127.0.0.1] [--auth-* ...] [--embed-* ...]
-                           [--domain DOMAIN ...]
+                           [--domain DOMAIN ...] [--snapshots STORE]
                            [--budget-mb 512] [--idle-minutes 60]
                            [--admin-port 9787] [--admin-bind 0.0.0.0]
                            [--drain-seconds 5] [--heartbeat-seconds 25]
                            [--write-timeout-seconds 30] [--ping-timeout-seconds 30]
+dagpane worker  <manifest|dir> ... --snapshots STORE       # reads the sources, for serve and host
+                           [--once] [--parallel 4] [--drain-seconds 5]
+                           [--admin-port 9787] [--admin-bind 0.0.0.0]
 ```
 
 **`run` takes `--host` while `serve` and `host` take `--bind`, and all three mean the same
 thing.** That is an inconsistency in the binary rather than a typo here; `dagpane <command>
 --help` is authoritative, and this list was wrong about it on both sides of a merge before
 anybody checked. `serve` follows `host` because the new command is the one that can still pick.
+Each of them, and `--admin-bind`, takes an IP address and not a name; an IPv6 one with or without
+brackets, `::1` or `[::1]`.
 
 **`run` and `serve` are the same app deployed two ways, and every default they disagree about
 is a default one of them would get wrong.** `run` binds loopback, derives its origin allowlist
@@ -826,14 +862,15 @@ container that nothing can reach on loopback. `serve` binds every interface, tak
 you publish it at, answers probes on a port you do not publish, and drains before it stops —
 right for one replica of several, and needlessly ceremonious for a laptop. Neither is a mode
 flag on the other, because a mode flag would mean every one of those defaults has to be read
-twice to know which way it went.
+twice to know which way it went. `run` takes no `--snapshots`: it reads the sources itself, and so
+do `check`, `graph`, `explain`, `refresh` and `export`. Each needs the sources' credentials wherever
+it runs.
 
 `--auth-*` is the flat group in the front door section, shared by `run`, `serve` and `host`
 — a replica takes a front door exactly as the other two do, and a public one should have one.
 `--heartbeat-seconds`, `--write-timeout-seconds` and `--ping-timeout-seconds` are one group
 shared the same way, defaulting to the server's own settings, so the three commands cannot
-disagree about a name or a default. There are
-**no environment variables read by the binary** — every input is an argument or the manifest.
+disagree about a name or a default.
 
 **`--domain` is `host`'s alone, and declaring one trusts every name directly under it.** With
 `--domain example.com`, `sales.toml` answers at `sales.example.com` as well as at
@@ -876,13 +913,122 @@ Treat a manifest like a program, because it is one: whoever can write it decides
 computes and which panes show it. Under `dagpane host` that goes further: a manifest's bytes
 *are* the app's identity, so write access to the directory is deploy access.
 
-**A `sql` source's DSN is in the manifest, and that is a stated limitation rather than a
-recommendation.** A manifest is a file people commit. Until there is somewhere else to put a
-credential, connect as a role that can do nothing but `select`.
-
 `check` exiting non-zero is the gate to put in front of every deployment. It catches malformed
 TOML, a CSV that is not there, a filter naming an input that does not exist, a pane naming a
-cell that does not exist, duplicate names and cycles — before the process serves anything.
+cell that does not exist, duplicate names and cycles — before the process serves anything. It
+reads the sources to do it, so run it where their credentials are.
+
+### Credentials and the environment
+
+**Keep credentials out of the manifest.** A manifest is a file people commit, so it names the
+environment variable that holds a credential, and not the credential:
+
+```toml
+[[source]]
+name = "orders"
+refresh_secs = 300
+[source.sql]
+dsn_env = "DATABASE_URL"
+query = "select region, amount, updated_at::text from marts.daily_orders"
+watch = "updated_at"
+```
+
+| in the manifest | what the variable holds | read |
+|---|---|---|
+| `sql`: `dsn_env = "NAME"` | the connection string | at each connection |
+| `http`: `bearer_env = "NAME"` | a token, sent as `Authorization: Bearer` | at each request |
+| `http`: `header_env = { name = "X-Api-Key", env = "NAME" }` | the value of that header | at each request |
+| `http`: `oauth = { …, client_secret_env = "NAME" }` | the client's secret, which a token is fetched with | when the token is about to expire |
+| `bucket`: `access_key_env`, `secret_key_env`, `session_token_env` | an S3 key, and its session token if it has one; a Google HMAC key; `secret_key_env` alone, an Azure account's key | at each request |
+| `bucket`: `credentials = "ambient"` | nothing you name: what the machine gives it, as below | when it is about to expire |
+
+A variable that is not set is an error that names it, from `dagpane check` as well. A password, a
+token or a key is never in an error, a log line, a metric or anything a page is sent; a
+connection string is shown as `postgres://host:port/database`. A process keeps the environment it
+started with, so a rotated secret needs a restart. `dsn = "…"` in the manifest still works, for a
+manifest nobody commits.
+
+**With a worker, these belong in the worker's environment and in no other.** A replica started
+with `--snapshots` never looks at them, and starts without them. What both need is a way into the
+store: *[The store](#the-store)*, below.
+
+`credentials = "ambient"` signs with the identity of wherever the process runs. The first of
+these that is set up is used, and if it then fails, the read fails: the next is not tried.
+
+1. `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, with `AWS_SESSION_TOKEN` if there is one.
+2. A role for a service account (EKS): `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`,
+   exchanged at AWS STS in `AWS_REGION`, else `AWS_DEFAULT_REGION`, else the source's `region`.
+   `AWS_ROLE_SESSION_NAME` names the session, which is `dagpane` without it.
+3. A role for the container: `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` (ECS) or
+   `AWS_CONTAINER_CREDENTIALS_FULL_URI` (EKS Pod Identity), with
+   `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` or `AWS_CONTAINER_AUTHORIZATION_TOKEN`.
+4. The instance's role, from the EC2 metadata service. `AWS_EC2_METADATA_DISABLED=true` leaves
+   this one out.
+
+One lookup serves every source in the process, and is renewed five minutes before it expires.
+For a source, `AWS_REGION` chooses the STS endpoint and nothing else: a bucket that is not in
+`us-east-1` still needs its `region` in the manifest. **It is the process's identity, so every
+manifest the process loads can use it** — `SECURITY.md`, *Known weaknesses*.
+
+Those four are for S3. A `gs://` bucket and an Azure container are read with a token, from the first
+of these that is set up, held and renewed in the same way:
+
+* **Google**: the file `GOOGLE_APPLICATION_CREDENTIALS` names (`service_account`, `authorized_user`, or
+  `external_account` with its token in a file); `application_default_credentials.json` in
+  `CLOUDSDK_CONFIG` or `~/.config/gcloud`; the metadata server, at `GCE_METADATA_HOST` if set.
+* **Azure**: `AZURE_FEDERATED_TOKEN_FILE`, else `AZURE_CLIENT_SECRET`, for the application
+  `AZURE_CLIENT_ID` in `AZURE_TENANT_ID`, asked for at `AZURE_AUTHORITY_HOST`; `IDENTITY_ENDPOINT` with
+  `IDENTITY_HEADER`; instance metadata, for the identity `AZURE_CLIENT_ID` names or the only one.
+
+A bucket given to `--snapshots` is signed for in the same order, and since no manifest describes
+it, the rest of an S3 one comes from the environment too: its region from `AWS_REGION`, else
+`AWS_DEFAULT_REGION`, and its address, when it is not Amazon's, from `AWS_ENDPOINT_URL_S3`, else
+`AWS_ENDPOINT_URL`. The two address variables have no effect on a source, which names its
+`endpoint` in the manifest.
+
+`http` and `bucket` sources, and a bucket given to `--snapshots`, go through a proxy when
+`ALL_PROXY`, `HTTPS_PROXY` or `HTTP_PROXY` names one, in that order and in either case, except for
+the hosts in `NO_PROXY`. A request that carries a credential over plain `http`, which is allowed
+only to this machine, never does. `sql` uses no proxy.
+
+### What a `sql` source asks of your database
+
+* **One connection for each read, and one read-only transaction in it.** A query that writes, or
+  calls a function that does, is refused by the database. That is a guard against a mistake and
+  not a boundary. The boundary is the role: give it `select` on what the page shows, and nothing
+  else.
+
+  ```sql
+  create role dagpane login password '…';
+  grant usage on schema marts to dagpane;
+  grant select on marts.daily_orders to dagpane;
+  ```
+
+  ```sql
+  -- MySQL and MariaDB
+  create user dagpane@'%' identified by '…' require ssl;
+  grant select on marts.daily_orders to dagpane@'%';
+  ```
+* **A statement is stopped after 30 seconds**, by the database, with
+  `statement_timeout` in Postgres, `max_execution_time` in MySQL and `max_statement_time` in MariaDB. A
+  source whose query needs longer says so: `timeout_secs = 120`. A connection is given up after
+  10 seconds for each host the connection string names, or after what its `connect_timeout` says.
+  An app that is starting asks twice, for the version and for the rows, so with nothing to talk to
+  it takes 20 seconds to say so, and with a query that is too slow 60. Give whatever waits for it
+  to start more than that.
+* **On a schedule it runs your query to ask whether anything moved**, wrapped in a `count(*)` and
+  the `max` of the `watch` column, and runs it again to read the rows when something did. Each
+  process with a viewer asks for itself: four replicas are four times the queries. Behind a
+  [worker](#pulling-each-source-once-dagpane-worker) it is asked once an interval, however many
+  replicas there are. Point it at a table that is already aggregated, or raise `refresh_secs`.
+* **It is encrypted when the connection string says `sslmode=require`**, and then the certificate
+  and the host name are always checked: `require`, `verify-ca` and `verify-full` are one thing
+  here. For MySQL and MariaDB the word is `ssl-mode=REQUIRED`, and `VERIFY_CA` and `VERIFY_IDENTITY` are
+  the same thing. Without one, or with `prefer` or `disable`, it is plaintext. A managed database
+  is usually signed by its provider's own authority. Download that bundle, put it beside the
+  manifest and name it: `ca_file = "rds-ca.pem"`. It is read at each connection, so a new bundle
+  needs no restart.
+* **`max_rows` refuses a result with more rows than you meant.** There is no limit without it.
 
 ---
 
@@ -950,12 +1096,23 @@ dagpane: refreshed sales — sales reloaded 900 rows (2b117267d30067ab → 77c0a
 dagpane: refresh of sales: sales — csv file sales.csv answered, but: its columns no longer hold the ones this app was checked against, [region: text, amount: float]: column `amount` is missing — held float; the source has 2 columns: region: text, value: float; a refresh may add or reorder columns, but not take away or retype one the app holds — redeploy to change it; keeping the rows it had
 ```
 
+A log that nobody reads does not hold the server up. When what is behind stdout or stderr stops
+reading, 1,024 lines are kept for it and the rest are dropped, and the first line after that says how
+many: *… line(s) before this one were lost: nothing was reading them*.
+
+A panic is said the same way: `dagpane: thread '…' panicked at …` with the file and line, and the
+reason on the line after it. While the server serves, a panic ends the request, the connection or the
+refresh it happened in, and not the process. As it starts, one ends the process, which exits 101. The
+released binary carries no function names, so `RUST_BACKTRACE=1` adds a backtrace that says something
+only in a build of your own.
+
 Things worth knowing before relying on it:
 
 * **It runs while somebody is looking.** Nobody viewing, no polling — under `host` that is the
   difference between polling every source of every resident app and polling the ones on a
   screen. The first viewer after a quiet spell is shown the rows last read and the source is
-  checked at once, so a page that opens stale is corrected within one read.
+  checked at once, so a page that opens stale is corrected within one read. A
+  [worker](#pulling-each-source-once-dagpane-worker) is what reads a source with nobody looking.
 * **It is an interval, not a watcher.** A file that changes is seen within `refresh_secs`, not
   the moment it is written; one second is the floor, and `0` means one second. Set it from how
   often the data genuinely moves — a `sql` source is a query per interval while anybody is
@@ -993,14 +1150,19 @@ a local directory, and `examples/bucket/README.md` documents it. The order is th
 snapshot that will not compile never reaches a viewer, an unchanged bucket costs no restart,
 and rollback is a symlink.
 
-Know the gap the gate leaves, because it is not obvious. `check` compiles the manifest and
-loads the sources; it does not look inside a column. A CSV that still parses but has lost a
-column the app filters on **compiles cleanly and fails at run time** — the failing cell holds
-its error, cells below name it, and the rest of the page keeps working. That is errors-as-values
-behaving correctly (ADR-0004), and it is a good failure, but it is not one the promotion gate
-catches. Assert the schema in the job that writes the data, where the producer is.
-`MIN_ROWS` in `examples/bucket/serve.sh` covers the other case `check` cannot see: a CSV that arrived as a
-header with no rows under it.
+Know the gap the gate leaves, because it is not obvious. `check` compiles the manifest and loads
+the sources, and it refuses a CSV that has lost a column that one of the app's *steps* or a `chart`
+pane names. It does not look at what the other panes name: a column that only a `table`, `metric`,
+`bar` or `line` pane asks for can go, and the app **compiles cleanly and that pane fails at run
+time**, while the rest of the page keeps working. That is errors-as-values behaving correctly
+(ADR-0004), and it is a good failure, but it is not one the promotion gate catches. Assert the
+schema in the job that writes the data, where the producer is. `MIN_ROWS` in
+`examples/bucket/serve.sh` covers the other case `check` may not see: a CSV that arrived as a header
+with no rows under it.
+
+A `chart` pane is the other way round. The gate catches it, and without the gate a restart after an
+upstream rename does not start: the message begins ``pane `revenue`:`` and names the column. A
+running server keeps its rows, as it does for every column the app holds.
 
 **`dagpane refresh` is the gate for that loop**, and it runs in its own process against the
 manifest rather than against a running server. It asks each source the same staleness
@@ -1036,11 +1198,456 @@ were looking at rather than to the manifest defaults.
 
 ---
 
+## Pulling each source once: `dagpane worker`
+
+```console
+$ dagpane worker sales.toml --snapshots s3://acme-dash/prod
+$ dagpane serve  sales.toml --snapshots s3://acme-dash/prod --origin https://sales.example.com
+```
+
+The same manifest and the same store, and as many of either as you like. The worker reads every
+`http`, `sql` and `bucket` source of the manifest on its `refresh_secs`, whether or not anybody is
+viewing, and publishes the rows to the store when they have changed. The replicas show what is in
+the store and never ask the source, so they need none of its credentials. For a directory of apps
+it is `dagpane worker ./apps …` beside `dagpane host ./apps …`. A source that several apps have is
+read once, as often as the most impatient of them asks.
+
+Each opens the admin port, 9787, so two of them on one machine need an `--admin-port` each: the
+second otherwise stops with `0.0.0.0:9787: Address already in use (os error 98)`.
+
+With Docker on one machine, [`deploy/compose`](deploy/compose/README.md) is a page and a worker
+already. In Kubernetes it is `worker.enabled` in the
+[Helm chart](deploy/helm/dagpane/README.md#a-worker).
+
+### When to run one, and when not
+
+Without one, every process reads the sources itself, and only while somebody is viewing. For one
+replica that is all there is to want, and for a few it is fine if the source does not mind being
+asked by each. Run a worker when:
+
+* **the source should be asked once an interval**, however many replicas there are: a warehouse that
+  bills by the query, an API with a rate limit;
+* **the rows should be there before anybody looks**, because reading them takes longer than a person
+  waits;
+* **the processes people reach should hold no credentials** of the systems behind them;
+* **a replica has to start while the source is down.** It starts on the rows published last.
+
+What it does not do:
+
+* **It does not read files.** A `csv` or `file` source is read by whoever serves the app, and a
+  `push` source is filled by the program that embeds it. An app with nothing but these gains nothing
+  from a worker, and the worker says so when it starts.
+* **It is not a scheduler or a pipeline.** It reads sources on their `refresh_secs` and nothing else,
+  and runs none of your cells: those run where the page is served, for each viewer. It writes to its
+  store alone, never to a table or a bucket of yours, and the files in there are for dagpane to read.
+  Rows that others should query belong in your warehouse, put there by what you already use.
+* **It does not check the app.** A cell over a column that is not there is noticed by the replica, or
+  by `dagpane check` in CI, which reads the sources and so needs their credentials there.
+
+### The store
+
+`--snapshots` takes a directory or a bucket.
+
+**A directory** has to exist: a path that is not there is refused at start-up, since it is more often
+a volume that was not mounted. The worker writes it and the replicas only read it, so mount it
+read-only in them. The image runs the worker as user 65532, so `chown 65532:65532` it first. When the
+worker and the replicas are on different machines it has to be a volume they share, such as NFS or
+EFS. The tests of this project cover a directory on one machine, and a bucket, and no such volume.
+
+**A bucket** is `s3://bucket/prefix`, on Amazon S3 or another store that speaks its protocol,
+`gs://bucket/prefix` on Google Cloud Storage, or
+`abfss://container@account.dfs.core.windows.net/prefix` on Azure. It takes no credentials in the
+address. They are those of wherever the process runs, as
+*[Credentials and the environment](#credentials-and-the-environment)* lists them, with an S3 bucket's
+region in `AWS_REGION` and another store's address in `AWS_ENDPOINT_URL_S3`. The worker and the
+replicas ask for different things, so give them different roles. On Google these are *Storage Object
+User* for the worker and *Storage Object Viewer* for the replicas, and on Azure *Storage Blob Data
+Contributor* and *Storage Blob Data Reader*. On S3, the worker's, which also needs whatever its
+sources are read with:
+
+```json
+{ "Version": "2012-10-17", "Statement": [
+  { "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+    "Resource": "arn:aws:s3:::acme-dash/prod/*" },
+  { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::acme-dash" } ] }
+```
+
+The replicas':
+
+```json
+{ "Version": "2012-10-17", "Statement": [
+  { "Effect": "Allow", "Action": "s3:GetObject", "Resource": "arn:aws:s3:::acme-dash/prod/*" },
+  { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "arn:aws:s3:::acme-dash" } ] }
+```
+
+The replicas list nothing and work without the second statement. It is there because S3 answers
+`404` for a missing object only to somebody who may list, and `403` to anybody else, and a snapshot
+that is not published yet should not look like a role that is wrong. **Put no `s3:prefix` condition
+on it, in either policy**: a request for one missing object carries no prefix, and a worker that is
+answered `403` for the first snapshot of a source never publishes one. Without the condition both
+roles may list the names of everything in the bucket, so give the store a bucket of its own if that
+matters. With a KMS key of your own, add `kms:Decrypt` to both and `kms:GenerateDataKey` to the
+worker.
+
+* **One prefix for each environment.** A snapshot is found by what the manifest says of its source —
+  the URL, the query, the *name* of the variable the credential is in — and staging says the same as
+  production. On one prefix each would show the other's rows. A worker that finds rows there which
+  were read from somewhere else says so: *published until now from …, and by this worker from …*.
+* **You can empty it at any time**, with everything running. A worker looks every 75 seconds whether
+  each source it holds is still there, and reads the ones that are not. Its `/readyz` does not say
+  meanwhile that anything is missing. Until a source is back, the pages keep its rows and say that
+  refreshing fails, and a replica that starts has to wait. `dagpane worker … --once` fills the store
+  without the wait.
+* **No rule that deletes by age.** A source that does not change keeps its one snapshot for as long as
+  that is true, and an expiry would take it away, again and again. The worker that holds the source
+  notices within about 75 seconds and reads it again. A replica that starts before that waits for it
+  as it does for a first snapshot, and says which file is gone. In a versioned bucket, expire the
+  *noncurrent* versions, or every snapshot ever replaced is kept.
+* **It cleans up after itself, but not after a manifest.** A snapshot goes ten minutes or more after a
+  newer one took its place. A source you removed, or whose query you changed, leaves its last one
+  behind until you empty the prefix.
+* **A directory needs room for ten minutes of snapshots**, not for one of each source: a source that
+  changes at every check of 30 seconds has some twenty there at a time. When the disk is full the
+  pages say that refreshing fails, and it goes on by itself once old ones have been deleted, which
+  can take 25 minutes.
+* **What it asks of a bucket while nothing changes.** Each worker writes its heartbeat and lists the
+  others' every 15 seconds, which is some 11 500 requests a day. For each source it holds, it reads one
+  small object twice at every check, and once every 75 seconds when that is oftener, and writes it
+  about once a minute, or once an interval when that is longer. About once a minute it also asks
+  whether the rows are still there, with a `HEAD`. A replica reads the same small object every
+  30 seconds, or every `refresh_secs` if that is less, while somebody is viewing. Rows are moved only
+  when they have changed.
+* **It holds your rows as they were read**, in Parquet and in the clear: `SECURITY.md`, *Known
+  weaknesses*, has who should be able to read it and who to write it.
+
+What is in it, for when you go looking: `v1/sources/<key>/` for each source, with a `status.json`
+that says what was read, when, and what went wrong last, and the rows beside it; and `v1/workers/`,
+a small file for each worker. The worker's `/healthz` says which key belongs to which source.
+
+### How many to run
+
+One pulls everything. Two keep the rows moving while one of them is replaced, and more share the
+work. There is no leader and nothing to configure: workers with the same store and the same sources,
+at the same intervals, divide the sources among them, each source to one worker. Workers whose
+sources differ, as for a while in a rollout, share nothing: each reads all of its own.
+
+A worker writes a heartbeat to the store every 15 seconds, and one whose last is 45 seconds old is
+taken to be gone.
+
+| what happens to a worker | its sources |
+|---|---|
+| it is stopped, with `SIGTERM` or `SIGINT` | another has them within 15 seconds |
+| it is killed, or its machine is lost | within about a minute |
+| it is started beside the others | it has its share within 15 seconds |
+| it cannot reach the store for 45 seconds | it lets go of all of them, and starts again when it can |
+
+While they change hands two workers may both read a source once. That costs a read, and no page
+shows a wrong row for it. The first time a worker reads a source it reads all of it, moved or not, so
+a restart costs one full read of each.
+
+A worker looks for what another has published just before it publishes. If there are rows it did not
+know of when its own read began, it drops its own, and reads the source again at its next check, or
+15 seconds later when it has no `refresh_secs`. So the first to publish stands, and until then its
+rows may be the older of the two. In a store that does conditional writes, as S3 does, that look is
+exact. In a directory that several workers share, or in a store that has none, two can still publish
+within the same moment. Then the last of them stands, which may be the older one as well, and its rows,
+whole and that much older, stay until the next check of the source. One with no `refresh_secs` has no
+next check, and keeps them until it is read again, by `--once` or by a worker that starts.
+
+`--parallel`, 4 by default, is how many sources one worker reads at once. It holds the rows of a
+source only while it reads them, so that number and your largest source decide its memory. A
+`bucket` source with `select = "all"` is the exception, and keeps the objects it fetched, up to its
+`max_bytes`.
+
+### What happens when something fails
+
+* **The source does not answer.** Its last snapshot stays and the pages keep those rows, with the age
+  they have and a mark that refreshing them fails. The worker tries again after 30 seconds, or after
+  `refresh_secs` if that is less, and waits twice as long each time, up to five minutes. So after a
+  long outage the rows can be five minutes behind the source, unless you run `--once`. Its log says
+  it once, and once when the source is back:
+
+  ```
+  dagpane: sales: orders — url https://feeds.example.com/orders.csv could not be reached: io: Connection refused (os error 111); its readers keep the rows of 2026-12-22 09:27:18 UTC
+  dagpane: sales: orders — can be read again
+  ```
+* **Every worker is gone.** The pages keep their rows. After three or four minutes, or two to three
+  intervals and a minute of a source read less than once a minute, they say that refreshing fails, and
+  the replica's log says why: *no worker has checked it since …*. A replica that restarts meanwhile
+  opens on the same rows.
+* **The store does not answer.** The worker logs it and keeps trying, and publishes nothing. The
+  replicas keep the rows in memory and say that refreshing fails. One that starts has nothing to
+  start on, and waits; if the bucket or the directory does not exist, it stops with 1 at once.
+* **The store takes no more rows**, because a disk is full or a role may not write. The source is
+  reported as failing with *its rows could not be published* and why, though the origin answers.
+* **There is more to read than time to read it in.** A source whose turn has not come for three
+  intervals and a minute, and four minutes at least, gets no new promise, so its pages say that
+  nobody has checked it. The worker says once *… take longer to read, 4 at once, than they may*, and
+  what helps: a higher `--parallel`, another worker, or a longer `refresh_secs`.
+* **A read never comes back.** After three intervals and a minute, and four minutes at least, it is
+  reported as failing and stops counting against `--parallel`.
+* **A replica starts before the first snapshot is there**, or while the rows of one are gone from the
+  store. `serve` waits up to `--snapshots-wait-seconds`, 120 by default, for every source it cannot
+  start without; then it exits with 1, naming them, and whatever supervises it starts it again. A
+  store that does not answer holds it for five seconds longer at most. A source that declares its
+  columns and has a `refresh_secs` is not waited for: its panes say it has not been loaded, and fill
+  when it is. `host` does not wait. An app that needs a source nobody has published answers `503`
+  with a page that tries again every five seconds, and the log says which source.
+
+`docs/RUNBOOK.md` §23 to §27 start from what you see in each case.
+
+### On a schedule of your own: `--once`
+
+`--once` reads every source now, publishes what changed, and exits: `0` if every source was read and
+its rows are in the store, `1` if one was not or a manifest in the directory is no good. The others
+are published all the same. Where another worker publishes the same source meanwhile, the rows there
+may be that one's, read since the run began.
+
+```
+30 5 * * *  dagpane worker /srv/apps --snapshots /srv/snapshots --once
+```
+
+In Kubernetes, `worker.schedule: "30 5 * * *"` in the chart makes a CronJob of it, and runs it once
+at every install and upgrade that changes the worker as well. Without the chart:
+
+```yaml
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: dagpane-worker }
+spec:
+  schedule: "30 5 * * *"             # in the time zone of the cluster, nearly always UTC
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 3600    # or one read that never returns holds up every run after it
+      backoffLimit: 3
+      template:
+        spec:
+          restartPolicy: Never
+          serviceAccountName: dagpane-worker
+          containers:
+            - name: worker
+              image: mancube/dagpane:0.5.0
+              args: [worker, /etc/dagpane, --snapshots, "s3://acme-dash/prod", --once]
+              env: [{ name: AWS_REGION, value: eu-west-1 }]
+              envFrom: [{ secretRef: { name: warehouse } }]
+              volumeMounts: [{ name: apps, mountPath: /etc/dagpane, readOnly: true }]
+          volumes: [{ name: apps, configMap: { name: dagpane-apps } }]
+```
+
+* **Give every source a `refresh_secs` all the same**, of the schedule's own interval. A replica looks
+  for a newer snapshot only for a source that has one, every 30 seconds or sooner while somebody is
+  viewing. The page then shows the age of the rows, too.
+* **Nothing says the rows are late.** A source that a run could not read is marked on the page. But a
+  run promises nobody that there will be a next one, so when the schedule stops the page goes on
+  without a mark. Alert on the job.
+* It takes no share of the sources and opens no port, so it can also run beside workers that stay up:
+  that is how to have everything read *now*. It clears the time by which the next check was promised,
+  because the workers that promised it may be the ones it replaces, and those that stay promise again
+  at their next check or within 75 seconds, whichever is sooner. Should every one of them be lost for
+  good in that time, no page would say that its rows are late: `DagpaneWorkerAbsent` does.
+
+### Probes, and what readiness means
+
+A worker listens on the admin port alone, `9787`, and like the replicas' that is not a port to
+publish: it names your apps, their sources and the store.
+
+* `GET /healthz` is `200` for as long as the process runs. Its body has every source with its key in
+  the store, the worker that holds it and, for those this one holds, when it was last checked, how
+  many rows it has and whether it is failing. `manifests_refused` has the manifests of a directory
+  that cannot be used, and why.
+* `GET /readyz` is `200` once a heartbeat has reached the store and **every source it was given has
+  rows there**, whoever put them there and however old they are. Until then it is `503`, with what it
+  waits for in `awaiting`. So a rollout stops at a query that has never worked, in any of its apps,
+  with the old worker still running. It is `503` again once the store has not answered for 45
+  seconds. A source that fails later does not make a worker unready, since replacing it would mend
+  nothing.
+* `GET /metrics` is under *[Metrics](#metrics)*.
+
+```console
+$ curl -s localhost:9787/healthz | jq -c '.sources[] | {app, source, key, held, rows, failing}'
+{"app":"sales","source":"orders","key":"063f19173011419016ade99601b40ac2","held":true,"rows":3,"failing":null}
+```
+
+On `SIGTERM` it goes unready, starts no new read, gives the ones under way `--drain-seconds`, 5 by
+default, and hands its sources over. Keep the supervisor's grace period above that. A read that is
+cut off costs only itself: a snapshot is published whole or not at all.
+
+### Alerts
+
+Three things are worth being woken for, and [`monitoring/`](monitoring/README.md) has the rules:
+nobody is pulling (`DagpaneWorkerAbsent`, or `DagpaneWorkerJobFailing` for a CronJob), a source is
+failing (`DagpaneSourceFailing`), and the store refuses the workers (`DagpaneStoreErrors`).
+`worker.yml` names your scrape job, and `worker-cronjob.yml` your CronJob, each with its namespace, so
+edit them first, and load a copy of the file for each deployment that has a worker.
+A replica's log repeats the worker's error for a source that fails. Watch the replicas as well as the
+workers: rows that have lost or retyped a column the app holds are published all the same, with a
+warning in the worker's log, and it is the replicas that refuse them. `dagpane_source_failing` is
+then 1 on the replicas and 0 on the worker.
+
+### Rolling out a change
+
+A manifest named on the command line is read once, so a worker is restarted to see an edit. A
+directory is read again every 15 seconds: a new manifest is pulled for, one taken away is dropped,
+and one that no longer parses goes on as it last was, with a line in the log.
+
+**A changed source is another source.** Its key is worked out from everything the manifest says of it
+but its `name` and its `refresh_secs`: a new query, URL, `order_by` or declared column has no rows
+until a worker has read it, and old and new replicas never mix the two. A change to the cells or the
+panes needs nothing read. In this order nobody waits:
+
+1. start a worker with the new manifest beside the old one, and wait for its `/readyz`;
+2. roll the replicas;
+3. stop the old worker.
+
+The chart rolls both at once, and each by itself: an old pod goes when a new one of its own kind is
+ready. The new replicas wait for the new worker, so nobody waits here either, but the old worker goes
+at step 1 and not at step 3. From then on nobody reads a changed source as the old replicas know it.
+Their pages keep its rows, and say that refreshing it fails after three or four minutes, or two to
+three intervals and a minute of a source read less than once a minute. A rollout that goes through is
+usually over before that. One whose new replicas do not start stays so: a cell that does not compile
+stops them, and not the worker, which reads the sources and looks at nothing else. `helm rollback`
+puts back a worker with the old manifest, and `dagpane check` before the upgrade finds such a cell.
+
+Under `host`, with one directory for both, an app whose source changed answers `503` from the moment
+the file is saved until the worker has read the new source: up to 15 seconds, and the time the read
+takes.
+
+A new version of dagpane is the same rollout, and nothing has to be done to the store.
+
+### Clocks
+
+Workers compare the store's own times with each other, so their clocks do not matter to who reads
+what. A replica compares its clock with the time by which the worker said it would be back. Keep
+the machines within two minutes of each other, which any machine running NTP is, or a replica says
+that rows are late when they are not.
+
+---
+
 ## Observability
 
-Be realistic about what you get. There is no metrics endpoint, no structured log, no request
-log and no trace exporter — `dagpane serve`'s two probe endpoints are health and identity, not
-telemetry. What the process emits is:
+Be realistic about what you get. There are metrics, under `serve`, `host` and `worker`. There is no
+structured log, no request log and no trace exporter.
+
+### Metrics
+
+`GET /metrics` on the admin port answers in the text format Prometheus scrapes:
+
+```yaml
+scrape_configs:
+  - job_name: dagpane
+    static_configs:
+      - targets: ["10.0.3.17:9787", "10.0.4.22:9787"]   # every replica, and every worker
+```
+
+[`monitoring/`](monitoring/README.md) has the alert rules and a Grafana dashboard for what
+follows, and says when each alert fires. The [Helm chart](deploy/helm/dagpane/README.md) installs
+both, with a `ServiceMonitor`, when you ask it to. `dagpane run` has no admin port, and so no
+metrics, and neither has `dagpane worker --once`.
+
+A scrape reads counters in memory: it asks no source for anything, and it is answered `200`
+through a drain. Counters begin at 0 when the process starts. A series with fixed labels is there
+from the first scrape, at 0, so a `rate()` sees its first event.
+
+**Who is connected, and what it costs them.** Under `serve` and `host`.
+
+| metric | type | labels | what it is |
+|---|---|---|---|
+| `dagpane_connections` | gauge | | pages connected now, one per open tab |
+| `dagpane_connections_opened_total` | counter | | connections opened |
+| `dagpane_connections_closed_total` | counter | `reason` | connections closed: `client_closed`, `connection_lost` (it ended and nobody said goodbye), `write_timeout` and `ping_timeout` (*A connection that stops reading*), `token_expired`, `lock_refused` (an embed whose lock the app would not honour), `going_away` (this process was stopping), `aborted` (a pass panicked) |
+| `dagpane_requests_refused_total` | counter | `reason` | requests for a page or a socket turned away: `origin`, `unauthenticated`, `forbidden`, `embed`, and under `host` `unknown_app`, `outside_domains`, `compile_failed`, `digest_mismatch`, `over_budget`, and with `--snapshots` `unpublished` |
+| `dagpane_passes_total` | counter | `kind` | passes run: `open` for a first render, `input` for a control moved, `refresh` for new rows, whether or not they moved a pane |
+| `dagpane_pass_duration_seconds` | histogram | `kind` | how long a pass took, by the same `kind`: `open`, `input`, `refresh`. Not the network, and not the browser |
+| `dagpane_cells_total` | counter | `outcome` | cells, by what a pass did with each: `evaluated`, `reused`, `set`, `failed`, `untouched`. The five add up to every cell of the app, once per pass |
+| `dagpane_inputs_rejected_total` | counter | | messages from a page answered with a refusal: a value its control could not have produced, or a message that could not be read |
+| `dagpane_sent_frames_total` | counter | | messages sent to pages |
+| `dagpane_sent_bytes_total` | counter | | bytes in them, before WebSocket framing and TLS |
+
+**How each source is doing.** `app` is the manifest's file name without `.toml`, and `source` is
+the source's `name`. Under `host` an app has gauges while it is in memory. Its counters, and
+when each of its sources was last checked, appear with the first request for it and stay.
+
+| metric | type | labels | what it is |
+|---|---|---|---|
+| `dagpane_source_checks_total` | counter | `app`, `source`, `outcome` | times the source was asked: `unchanged`, `reloaded`, `failed`. The read an app starts with is one of them |
+| `dagpane_source_failures_total` | counter | `app`, `source`, `reason` | checks that failed: `unreachable`, `unreadable`, `misconfigured`, `refused` (its rows no longer fit the app), `over_budget`, `internal` |
+| `dagpane_source_failing` | gauge | `app`, `source` | 1 while the last check failed. The page goes on showing the rows it had |
+| `dagpane_source_scheduled` | gauge | `app`, `source` | 1 while the source is being re-read on its schedule, which is while somebody is viewing it |
+| `dagpane_source_rows` | gauge | `app`, `source` | rows in the frame being shown |
+| `dagpane_source_data_timestamp_seconds` | gauge | `app`, `source` | when those rows were read, as Unix time |
+| `dagpane_source_last_check_timestamp_seconds` | gauge | `app`, `source` | when the source last answered, moved or not |
+| `dagpane_source_refresh_interval_seconds` | gauge | `app`, `source` | its `refresh_secs`; absent for a source that has none |
+
+With a store of snapshots the same names mean this. On a **replica**, `data_timestamp` and
+`last_check` are the worker's: when it read the rows and when it last asked the source, as written in
+the store about once a minute. `failing` is 1 when the worker cannot read the source, when no worker
+has checked it for too long, and when the store cannot be read. `checks` and `failures` count this
+process's own looks at the store. On a **worker**, the gauges are there for the sources it holds, and
+`scheduled` is 1 for each that has a `refresh_secs`, with viewers or without.
+
+**What `host` holds**, and only under `host`.
+
+| metric | type | labels | what it is |
+|---|---|---|---|
+| `dagpane_apps_resident` | gauge | | apps compiled and in memory |
+| `dagpane_resident_bytes` | gauge | | what their sources hold: the figure `--budget-mb` is spent on |
+| `dagpane_budget_bytes` | gauge | | `--budget-mb`, in bytes |
+| `dagpane_apps_compiled_total` | counter | `outcome` | compiles, `ok` or `failed`. One that would not fit the budget is `failed`. With `--snapshots`, `unpublished` is one that had to wait for a worker |
+| `dagpane_apps_evicted_total` | counter | `reason` | apps let go: `redeployed`, `over_budget`, `idle` |
+
+**What a `worker` does**, and only under `worker`.
+
+| metric | type | labels | what it is |
+|---|---|---|---|
+| `dagpane_worker_sources` | gauge | `state` | sources it was given: `held` by this worker, or `elsewhere`, which is by another or by nobody. One that several apps have counts once |
+| `dagpane_worker_peers` | gauge | | workers with the same sources that are there now, this one included. 0 while it cannot reach the store |
+| `dagpane_worker_pull_duration_seconds` | histogram | | how long a pull took: asking, reading if it moved, and publishing |
+| `dagpane_worker_published_total` | counter | `app`, `source` | snapshots written |
+| `dagpane_worker_published_bytes_total` | counter | `app`, `source` | bytes in them |
+| `dagpane_worker_store_errors_total` | counter | `op` | requests the store refused or did not answer: `read`, `write`, `list`. A delete is a `write` |
+
+**The process.**
+
+| metric | type | labels | what it is |
+|---|---|---|---|
+| `dagpane_build_info` | gauge | `version`, `role` | always 1; `role` is `serve`, `host` or `worker` |
+| `dagpane_ready` | gauge | | what `/readyz` says: 1, and 0 before a replica or a worker is ready and from the moment a drain begins |
+| `process_start_time_seconds`, `process_resident_memory_bytes`, `process_open_fds` | gauge | | as every Prometheus client names them. On Linux only |
+| `process_cpu_seconds_total` | counter | | the same |
+| `dagpane_metrics_labels_dropped_total` | counter | | see below |
+
+**What is not a label, on purpose.** Not the viewer, the `Host` asked for, a URL, a path, a
+query, a manifest's digest, a control's value or the text of an error. Each would let requests,
+or deploys, make series without end, or put on a port with no sign-in what belongs in the log. A
+process keeps at most 500 pairs of app and source; checks of any further one are counted under
+`app="other", source="other"`, and in `dagpane_metrics_labels_dropped_total`.
+
+Four questions, as queries:
+
+```promql
+# How old are the rows people are looking at?
+time() - dagpane_source_data_timestamp_seconds
+
+# How long does moving a control take, at the 95th percentile?
+histogram_quantile(0.95, sum by (le) (rate(dagpane_pass_duration_seconds_bucket{kind="input"}[5m])))
+
+# What share of the cells does an interaction run?
+sum(rate(dagpane_cells_total{outcome=~"evaluated|failed"}[5m])) / sum(rate(dagpane_cells_total[5m]))
+
+# Which source is failing, on a page somebody has open?
+dagpane_source_failing == 1 and dagpane_source_scheduled == 1
+```
+
+The second half of the last one matters. A replica asks a source only while somebody is viewing, so
+what it last said stands after they have gone, and an alert on `dagpane_source_failing` alone
+would go on for a page nobody has open. A worker asks with viewers or without, so there the same
+query finds every failing source that has a `refresh_secs`. The shipped rules ask both. None of them fires on the age of the rows,
+because only you know how old is too old for yours.
+
+### What it prints
+
+On start-up:
 
 ```
 dagpane: Weekly business review — 14 cells, 9 panes
@@ -1050,7 +1657,7 @@ dagpane: answers   30s per ping beyond what a 128 kbit/s link needs — a client
 dagpane: http://127.0.0.1:8787
 ```
 
-…on start-up from `dagpane run`, plus the no-auth warning on a non-loopback bind. The three
+…from `dagpane run`, plus the no-auth warning on a non-loopback bind. The three
 lines in the middle are the liveness settings, which `serve` and `host` print as well, and each
 says so when it is off. **The URL comes last, once its port is bound**, so only a process that
 is listening prints one; `serve` and `host` print their addresses last for the same reason, and
@@ -1119,6 +1726,32 @@ in that line may be an attacker's.
 An **accepted** connection is not logged, which is the audit gap `SECURITY.md` names. If you
 need to know who opened what, that has to come from the layer in front.
 
+`serve`, `host` and `worker` name the admin port as they start:
+
+```
+dagpane: probes    http://0.0.0.0:9787/healthz, /readyz, /metrics — do not publish this port
+```
+
+With `--snapshots`, `serve` says which sources it reads from the store, and what it waits for if one
+is not there yet:
+
+```
+dagpane: snapshots bucket s3://acme-dash/prod — orders read from it, never from the origin
+dagpane: waiting   up to 120 s for a worker to publish orders
+dagpane:   orders — published
+```
+
+And a worker says who it is, what it holds, and each source once, when it first has it:
+
+```
+dagpane: worker    dagpane-worker-0-3f9c21d07ab4e865 — 3 source(s) of 2 app(s), at most 4 read at once
+dagpane: holding 2 of 3 source(s); 1 other worker has the rest
+dagpane: sales: orders — read in 4.1 s: 90210 row(s), published
+```
+
+After that it is quiet while all is well. A source that fails is one line when it starts and one when
+it ends, and so is a store that does not answer, so the last line about a source is how it stands.
+
 Two gaps that were in the source before 0.2.0 and are closed in it, stated because the sizing
 advice that went with them was wrong. No release had either: `dagpane host` first ships in
 0.2.0.
@@ -1144,7 +1777,7 @@ advice that went with them was wrong. No release had either: `dagpane host` firs
   resident until the budget forces a choice."* That is no longer the assumption to size against,
   and it was the honest one only because the sweep was not running.
 
-What you can actually monitor:
+### What to watch
 
 * **Liveness and readiness, under `dagpane serve`:** `GET /healthz` and `GET /readyz` on the
   admin port. These are the real ones — `/readyz` goes `503` the moment a drain begins, which
@@ -1166,16 +1799,20 @@ What you can actually monitor:
 * **Whether an interaction is still cheap** is `dagpane explain --json` in CI, asserting on
   counts. That is the signal that catches a change making the page expensive, and it catches it
   before deployment rather than after. `examples/tools/verify.py` is a worked version.
-* **Process-level** RSS, CPU and restart count from whatever already watches your processes.
-  Given the memory profile, RSS is the number most worth alerting on.
-* **A viewer count under `dagpane host`, and nowhere else.** Its `/healthz` counts each app's
-  sessions — one per viewer, from the upgrade until the server notices the socket has gone — and
-  says what they hold. Under `run` and `serve` nothing counts open sockets, so there "how many
-  people are looking at this" is still a question for the layer in front. The heartbeat keeps
-  connections alive; it does not tally them.
+* **Memory.** Given the profile in *Sizing*, RSS is the number most worth alerting on:
+  `process_resident_memory_bytes`, or whatever already watches your processes.
+* **Whether the data is moving**: `dagpane_source_failing`, `dagpane_source_scheduled` and the
+  age of the rows, as above. A failing source leaves the old numbers on the page, so nobody
+  reports it.
+* **That there is a worker**, if you run one: `dagpane_build_info{role="worker"}` is there, and
+  `dagpane_worker_store_errors_total` stands still. With none, the pages keep their last rows.
+* **How many people are looking** is `dagpane_connections`, under `serve` and `host` both. For
+  how many of them are on each app, `host`'s `/healthz` counts its sessions — one per viewer,
+  from the upgrade until the server notices the socket has gone — and says what they hold. Under
+  `run` nothing counts them.
 
-If you need per-interaction visibility in production, the `PassStats` the server already sends
-every client is the data you want — it is on the wire, not in a log.
+If you need to see one interaction rather than their distribution, the `PassStats` the server
+already sends every client is the data you want — it is on the wire, not in a log.
 
 ---
 
@@ -1187,6 +1824,10 @@ every client is the data you want — it is on the wire, not in a log.
 Every interface, probes on `9787`, and a drain before it stops. Replicas share nothing and
 stick to nothing, so the count is yours to pick — what they must share is the same manifest
 bytes and the same snapshot of the data, and `/healthz` is where you check the first of those.
+
+**Several replicas, and one reader.** The same with `--snapshots <store>` on each, and
+`dagpane worker app.toml --snapshots <store>` beside them, once or twice:
+*[Pulling each source once](#pulling-each-source-once-dagpane-worker)*.
 
 **A team, one host.** Run it as a systemd unit bound to loopback, and reach it over an SSH
 tunnel or through an authenticating proxy that rewrites `Origin`. The bucket refresh loop can be
@@ -1204,14 +1845,12 @@ deploy: the next request for it compiles the new bytes and evicts the graph it r
 the other apps untouched. Put `dagpane check` in front of that edit, not after it.
 
 **Containers.** The image is `scratch` plus one static musl binary — no shell, no package
-manager, no libc, and `linux/amd64` only. There is nothing in it to run a sync with, so mount
-the app directory rather than baking it in. Use `mancube/dagpane:0.2.0` or later;
-`mancube/dagpane:0.1.1` predates `serve` and can serve only as `run --host 0.0.0.0`, the
-dead-controls trap above:
+manager, no libc — for `linux/amd64` and `linux/arm64` under one tag. There is nothing in it to
+run a sync with, so mount the app directory rather than baking it in:
 
 ```sh
 docker run --rm -p 8787:8787 -v "$PWD/app:/app:ro" \
-  mancube/dagpane:0.2.0 serve /app/app.toml --origin http://localhost:8787
+  mancube/dagpane:0.5.0 serve /app/app.toml --origin http://localhost:8787
 ```
 
 `serve` binds every interface already, which is what a container needs. The `--origin` is not
@@ -1223,24 +1862,61 @@ then does nothing. The start-up warning says so, and the upgrade probe from `doc
 The no-auth warning still applies to any non-loopback bind without `--auth-jwks`. Pass it, or
 put the authenticating layer in front, before the port is.
 
-**Kubernetes.** An init container syncs the bucket into an `emptyDir` and runs `dagpane check`
-as its last step — a non-zero exit stops the rollout and the previously running pods carry on
-serving. The dagpane container mounts that volume read-only and runs `dagpane serve`. A new
-snapshot is a rollout: a `CronJob` that syncs and then restarts the Deployment. New rows in a
-source the app already reads need neither — name `refresh_secs` on it and each pod re-reads it
-itself, as *Refreshing the data* describes. Set `runAsNonRoot` and any UID; the binary is
-static and needs nothing from the filesystem beyond the mounted app directory.
+**It runs as user 65532, not root**, so it can read only what that user can. A manifest or a data
+file that is not readable stops it at start-up with `Permission denied (os error 13)`: run the
+container as whoever owns them, with `--user "$(id -u):$(id -g)"`, or give them to its user with
+`sudo chown -R 65532:65532 app`. Both keep them private. `chmod -R a+rX app` works too, and lets every
+user of the machine read what is in there: do that only when the rows are no secret and no manifest
+has a password in its `dsn`. It writes nothing, so `--read-only` and `--cap-drop ALL` cost it
+nothing. A worker with a directory for its store writes there, so mount that one writable, and give
+it to user 65532 first, or to the one you named in `--user`. A named volume mounted at
+`/var/lib/dagpane/snapshots` belongs to 65532 already.
+
+**It can reach the network**, because the `http`, `sql` and `bucket` sources are compiled in. For
+an image with no client in it, where policy asks for one, build it:
+`docker build --build-arg FEATURES= -t dagpane:offline .` in this repository. It refuses a
+manifest that names such a source.
+
+**One machine, with monitoring.** [`deploy/compose`](deploy/compose/README.md) is a compose file
+with a page and a worker, a demo to replace by your own app, and a Prometheus and a Grafana behind
+`--profile monitoring`.
+
+**Kubernetes.** [`deploy/helm/dagpane`](deploy/helm/dagpane/README.md) is a Helm chart: give it
+the address people type and the manifests, and it writes the replicas, the probes, the two
+Services, the Ingress, and a worker, the alerts and the dashboard if you want them.
+
+```console
+$ helm install sales deploy/helm/dagpane \
+    --set 'origins={https://sales.example.com}' --set-file 'manifests.sales\.toml=sales.toml'
+```
+
+Without the chart, the shape depends on where the data is. An app whose sources are `http`, `sql`
+or `bucket` needs its manifest in a ConfigMap and its credentials in the pod's environment, and
+reads the rest itself. One that reads files needs them delivered: an init container syncs the
+bucket into an `emptyDir` and runs `dagpane check` as its last step — a non-zero exit stops the
+rollout and the previously running pods carry on serving — and the dagpane container mounts that
+volume read-only. A new snapshot is then a rollout: a `CronJob` that syncs and then restarts the
+Deployment. New rows in a source the app already reads need neither — name `refresh_secs` on it
+and each pod re-reads it itself, as *Refreshing the data* describes, or a worker does for all of
+them: a second Deployment of the same image with `args: ["worker", …]`, the same probes and no
+Service. The credentials are then its alone. Set `runAsNonRoot`. The
+image's user is 65532 and any other does as well; the binary is static and needs nothing from the
+filesystem beyond the mounted app directory.
 
 The image has no shell, so `exec` probes are not available — use HTTP probes against the admin
 port, and **wire the two probes to the two different endpoints**:
 
 ```yaml
-image: mancube/dagpane:0.2.0
+image: mancube/dagpane:0.5.0
 args: ["serve", "/app/app.toml", "--origin", "https://panels.example.com",
        "--drain-seconds", "10"]
 ports:
   - { name: http,  containerPort: 8787 }
   - { name: admin, containerPort: 9787 }   # NOT in the Service
+startupProbe:                              # without --snapshots, the sources are read first
+  httpGet: { path: /healthz, port: admin }
+  periodSeconds: 2
+  failureThreshold: 150
 livenessProbe:
   httpGet: { path: /healthz, port: admin }
 readinessProbe:
@@ -1254,8 +1930,14 @@ the kubelet may take to see the `503`. Pointing **both** probes at `/readyz` is 
 worth naming: the drain would then fail the liveness probe too, the kubelet would conclude the
 process had hung, and it would `SIGKILL` the pod in the middle of the drain it asked for.
 
-Leave the admin port out of the `Service` and out of any `Ingress`. The kubelet reaches a
-container port directly and does not need one.
+With `--snapshots` the admin port opens at once, and while the replica waits for its first rows
+`/healthz` is `200` and `/readyz` `503`, so these probes are right for it as they are.
+
+Leave the admin port out of the `Service` people reach and out of any `Ingress`. The kubelet
+reaches a container port directly and does not need one. Prometheus can scrape the pods directly
+too, or through a `ClusterIP` Service with nothing but that port, which is what the chart does. That
+keeps it from the outside. Every pod in the cluster can still read it until a NetworkPolicy says who
+may, and the chart writes one when `networkPolicy.enabled` is set.
 
 ---
 
@@ -1265,8 +1947,9 @@ The binary and the app are independent artefacts, and the app is the one that ch
 
 * **Rolling back the data** is `ln -sfn` at a previous snapshot plus a restart —
   `examples/bucket/serve.sh` keeps the last `KEEP` snapshots by content digest for this.
-* **Rolling back the binary** is a tag change. There is no on-disk state and no schema, so
-  moving between patch versions in either direction is just a restart. Rolling back across a
+* **Rolling back the binary** is a tag change. There is no on-disk state and no schema — a worker's
+  store can be emptied at any time, and is filled again — so moving between patch versions in
+  either direction is just a restart. Rolling back across a
   minor version also needs a command line and a manifest the older binary accepts: 0.1.1 has
   only `check`, `graph`, `explain` and `run`, its `run` takes only `--port` and `--host`, and it
   refuses anything else — `serve`, `host`, `--origin`, `--auth-*` and the liveness flags
@@ -1277,10 +1960,112 @@ The binary and the app are independent artefacts, and the app is the one that ch
   interaction costs is exactly what those counts exist to catch — the project gates its own
   published counts the same way, in `.github/workflows/ci.yml`.
 
+### Upgrading to 0.5.0
+
+Every manifest key, command and flag of 0.4.1 is still there, and `dagpane worker` and
+`--snapshots` are new and yours to leave alone: without them, every process reads its sources as
+before. These behave differently.
+
+**If you run the image**
+
+* **It runs as user 65532, and 0.4.1 ran as root.** A manifest or a data file only root can read
+  now stops the start: `dagpane: /app/app.toml: Permission denied (os error 13)`. `host` stops on a
+  directory it cannot list, `cannot list /app: …`. It starts with a manifest it cannot read, warns
+  of it in the log, and answers `404` for that app. Run the container as the files' owner with
+  `--user "$(id -u):$(id -g)"`, or give them to its user: `sudo chown -R 65532:65532`. Where the
+  files are no secret, `chmod -R a+rX` does as well: it lets every user of the machine read them.
+* **It can reach the network.** 0.4.1's image refused a manifest with an `http`, `sql` or
+  `bucket` source; this one reads it. Nothing is asked until a manifest names one. If that
+  refusal was part of your policy, build the image with `--build-arg FEATURES=`.
+* It is published for `linux/arm64` too, so a machine of that kind now pulls a native one.
+
+**If a source is `sql`**, which until now took a build of your own
+
+* **A query is stopped after 30 seconds. 0.4.1 waited for as long as it took.** A source whose
+  query is slower than that fails at start-up, or keeps its old rows on a schedule, with *the
+  database stopped the query after 30 s, the source's `timeout_secs`*. Time your queries first —
+  including the one that asks whether anything moved, which is your query inside a `count(*)` —
+  and give a slow source `timeout_secs = 120`, or whatever it needs. 0.4.1 refuses that key, so
+  the manifest and the binary change together.
+* **It runs in a read-only transaction.** A query that calls a function that writes — `nextval`,
+  one of your own that logs — worked, and is now refused: *the query writes, and a source only
+  reads*.
+* **A connection is given up after 10 seconds**, unless the connection string says otherwise in
+  `connect_timeout`. 0.4.1 waited as long as the system does. An app that is starting tries twice
+  before it stops.
+* **An encrypted connection works, and is always verified.** 0.4.1 spoke only plaintext, so a
+  string with `sslmode=require` could not connect at all. One with no `sslmode`, or with
+  `prefer`, still connects in plaintext: add `sslmode=require` if the server offers it.
+* **A connection string that cannot be used says why**, and quotes none of itself. A password with
+  an `@` that is not written `%40`, and an option dagpane does not take, `sslrootcert` for one, did
+  not work in 0.4.1 either. The message now says what to write instead.
+
+**If a source is a `bucket`**, likewise
+
+* **Directories that begin with `_` or `.` are no longer read**, whatever `match` says: the
+  `_temporary/` of a write under way was being counted. `_date=2026-12-01/` still is, being a
+  partition. To read a hidden directory, name it in the `uri`.
+* **`select = "all"` over a Delta Lake or Apache Iceberg table is refused.** It was read as loose
+  files, with the rows the table had since deleted or replaced.
+* **`select = "all"` over CSV objects joins their columns.** A column missing from one object is
+  null in its rows, and a type is decided over all of them. 0.4.1 refused objects that differed.
+* **`max_rows` holds for CSV**, one object or all of them. 0.4.1 ignored it there, so a source that
+  is over the number it names is now refused.
+* **`select = "all"` keeps the objects it fetched** and fetches only new ones, up to eight at a
+  time. They are held beside the rows, up to the source's `max_bytes`. Give the process that much
+  more memory, and see `--budget-mb` below.
+
+**If a source is a file or a URL**
+
+* **An `http` answer that is JSON needs `format = "json"`.** 0.4.1 read it as CSV, mostly as a table
+  with no rows in it. It now stops the start, compressed or not, with the line to add.
+* **`timeout_secs = 0` on an `http` source is refused.** It made every request time out.
+* A CSV that begins with a byte-order mark loses it. If a manifest names its first column with
+  the mark in front, to get around that, take it out.
+* A file that is gzip or zstd is decompressed, whatever it is called. It was an error.
+* Two failures changed their name on the page: a CSV that is not UTF-8 is now *unreadable* and
+  not *unreachable*, and a response cut off half-way is the other way round.
+
+**Under `host`**
+
+* **The budget counts the objects a bucket source keeps** as well as its rows, so an app over
+  many objects may be evicted, or refused, where it was not. Raise `--budget-mb`, or lower that
+  source's `max_bytes`.
+* Every eviction is a line on stdout, where 0.4.1 printed only the idle ones.
+
+**On the admin port**
+
+* **`/metrics` is new, on a port you may already have open.** It has no sign-in and names your
+  apps and their sources. Check who can reach 9787 before you upgrade.
+* The start-up line that names the port says `/healthz, /readyz, /metrics`, if anything reads it.
+
+**If you give an app its first `chart` pane**
+
+* **A page that was opened on 0.4.1 has to be reloaded once.** It comes back by itself after the
+  upgrade, as it always did, but what draws a chart is in the page, and it has the old one. Until
+  then it says *this client cannot draw a chart pane* where the chart goes, and the rest of it works.
+  Remember the screens nobody sits at.
+
+**In the log and in CI.** A TOML mistake inside a `[[source]]` is reported by its line's number
+and not its text, because that line may hold a credential.
+
+**Going back to 0.4.1** needs a manifest 0.4.1 accepts, and it refuses a key it does not know.
+Those new in 0.5.0 are `timeout_secs`, `dsn_env`, `ca_file` and `max_rows` on `sql`, `header_env`,
+`pages`, `oauth` and `body` on `http`, `credentials`, `last` and `partitions` on `bucket`, `select`,
+`match` and `last` on `file`, `records`, `separator`, `decimal`, `changes`, the `json` formats, a `filter` in
+quotes, `having` in a SQL cell, the aggregate `list`, a table's `browse` and `columns`, a pane's `chart` and a
+theme's `palette`. It also refuses `max_rows` on a CSV read by `file` or `http`, and `max_bytes` on
+one read by `file`. Keep the old manifest until you are sure. Nothing on disk has to be undone. If
+you have started a worker, 0.4.1 has none: its replicas refuse `--snapshots`, and need the sources'
+credentials again.
+
 ## See also
 
 * `docs/RUNBOOK.md` — symptom first, when something is already wrong.
 * `SECURITY.md` — the threat model and the full list of known weaknesses.
+* `deploy/helm/dagpane/README.md` and `deploy/compose/README.md` — running it in Kubernetes, and
+  on one machine.
+* `monitoring/README.md` — the alerts and the dashboard.
 * `BENCHMARKS.md` — where the sizing numbers came from, and how to reproduce them.
 * `ARCHITECTURE.md` — why a source is one allocation however many viewers, §2 on what CI greps
   for, and §6 on the frame

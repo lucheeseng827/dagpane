@@ -41,6 +41,7 @@ import csv
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 
@@ -77,8 +78,8 @@ def find_dagpane():
 
     raise DagpaneError(
         "no `dagpane` binary found. Either:\n"
-        "  cargo install --path crates/cli        # onto PATH\n"
-        "  cargo build --release -p dagpane-cli   # into ./target/release\n"
+        "  cargo install --locked --path crates/cli  # onto PATH\n"
+        "  cargo build --release -p dagpane-cli      # into ./target/release\n"
         "  os.environ['DAGPANE'] = '/path/to/dagpane'"
     )
 
@@ -141,14 +142,19 @@ def _toml_value(v):
     if isinstance(v, (list, tuple)):
         return "[" + ", ".join(_toml_value(x) for x in v) + "]"
     if isinstance(v, dict):
-        return "{ " + ", ".join(f"{k} = {_toml_value(x)}" for k, x in v.items()) + " }"
+        return _inline(v)
     s = str(v).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     return f'"{s}"'
 
 
 def _inline(d):
     """A dict as a TOML inline table — the `{ key = value, ... }` every spec here uses."""
-    return "{ " + ", ".join(f"{k} = {_toml_value(v)}" for k, v in d.items()) + " }"
+    return "{ " + ", ".join(f"{_key(k)} = {_toml_value(v)}" for k, v in d.items()) + " }"
+
+
+def _key(k):
+    """A TOML key: as it is where that is allowed, and in quotes where it is not (`"< 0"`)."""
+    return k if re.fullmatch(r"[A-Za-z0-9_-]+", k) else _toml_value(k)
 
 
 # ── the builder ─────────────────────────────────────────────────────────────────────────
@@ -190,6 +196,14 @@ class _Cell:
         if skip_when is not None:
             spec["skip_when"] = skip_when
         self.steps.append(("filter", spec))
+        return self
+
+    def where(self, condition):
+        """One `filter` step over a condition: `where("region == 'eu' or amount >= $floor")`.
+
+        `$name` is an input or an earlier cell, and is the edge.
+        """
+        self.steps.append(("filter", str(condition)))
         return self
 
     def select(self, columns):
@@ -245,7 +259,7 @@ class _Cell:
                 aggs = ",\n  ".join(_inline(a) for a in spec["agg"])
                 by = f"by = {_toml_value(spec['by'])}, " if spec["by"] else ""
                 out.append(f"[[cell.step]]\ngroup_by = {{ {by}agg = [\n  {aggs},\n] }}")
-            elif kind in ("select", "limit", "count"):
+            elif kind in ("select", "limit", "count") or isinstance(spec, str):
                 out.append(f"[[cell.step]]\n{kind} = {_toml_value(spec)}")
             else:
                 out.append(f"[[cell.step]]\n{kind} = {_inline(spec)}")
@@ -347,9 +361,18 @@ class Panel:
         self._panes.append((cell, id, None, "metric", spec))
         return self
 
-    def table(self, cell, title=None, max_rows=50, id=None):
-        """A table of the cell's rows, truncated to `max_rows`."""
-        self._panes.append((cell, id, title, "table", {"max_rows": int(max_rows)}))
+    def table(self, cell, title=None, max_rows=50, id=None, browse=False, columns=None):
+        """A table of the cell's rows, truncated to `max_rows`.
+
+        `browse=True` lets a viewer sort, search and page through every row of the cell. `columns`
+        says what a column looks like: `{"margin": {"bar": True, "color": {"< 0": "bad"}}}`.
+        """
+        spec = {"max_rows": int(max_rows)}
+        if browse:
+            spec["browse"] = True
+        if columns:
+            spec["columns"] = columns
+        self._panes.append((cell, id, title, "table", spec))
         return self
 
     def bar(self, cell, label_column, value_column, title=None, id=None):

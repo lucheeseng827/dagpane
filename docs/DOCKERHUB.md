@@ -13,10 +13,11 @@ container and nothing for it to fetch at run time.
 
 ## Where it fits
 
-dagpane sits between your data files and the people who look at them. Your pipeline keeps
-writing files, dagpane keeps the page current, and each viewer explores the same rows their own way.
+dagpane sits between your data and the people who look at it. Your pipeline keeps writing files,
+tables or a bucket, dagpane keeps the page current, and each viewer explores the same rows their
+own way.
 
-![Browsers, and your own product's pages through signed embeds, open dagpane over HTTP and a WebSocket, usually through a TLS proxy. dagpane reads app manifests and CSV or Parquet files that your pipeline rewrites, recomputes only the cells a change reaches, and sends back only the panes that differ. An identity provider's public keys, your orchestrator's health probes and a CI check sit alongside. APIs, databases and buckets are read by a build with those features on.](https://mancube.net/assets/dockerhub/dagpane.svg)
+![Browsers, and your own product's pages through signed embeds, open dagpane over HTTP and a WebSocket, usually through a TLS proxy. dagpane reads app manifests and the files, APIs, databases and buckets they name, recomputes only the cells a change reaches, and sends back only the panes that differ. An identity provider's public keys, your orchestrator's health probes and a CI check sit alongside.](https://mancube.net/assets/dockerhub/dagpane.svg)
 
 - **Who looks:** people in a browser, on a desktop or a phone, and your own product, which can
   frame a dashboard in its pages. Under `dagpane host`, a short-lived token your service signs fixes
@@ -24,12 +25,19 @@ writing files, dagpane keeps the page current, and each viewer explores the same
 - **dagpane:** one process, `serve` for one app or `host` for a folder of them. It holds an app's rows
   once however many people look, gives each viewer their own session, and answers a change with
   only the panes that differ.
-- **What it reads:** the manifest, and the CSV or Parquet files beside it, re-read on the schedule
-  you set. This image reads files; APIs, SQL databases and S3-compatible buckets come with a build
-  that turns those features on (`cargo build --features http,sql,bucket`).
+- **A second role, if you want it:** `worker` reads each URL, query and bucket once for all the
+  replicas and hands them the rows through a directory or a bucket, so the containers people reach
+  need no credentials for the data.
+- **What it reads:** the manifest, and what the manifest names, re-read on the schedule you set:
+  CSV, JSON, NDJSON and Parquet files beside it or at a URL, a Postgres query, and a
+  bucket on S3, Google Cloud Storage or Azure Blob. It connects to what a manifest names and to
+  nothing else, except to sign in to a bucket: for one read with `credentials = "ambient"`, or
+  one that holds the snapshots, it asks the cloud it
+  runs in for an identity, at the metadata address (`169.254.169.254`) or the token service of AWS,
+  Google or Azure.
 - **Alongside:** your identity provider's public keys as a mounted file for sign-in, your
-  orchestrator on `/healthz` and `/readyz` (port `9787`), and `dagpane check` in CI before a manifest
-  ships.
+  orchestrator on `/healthz` and `/readyz` and Prometheus on `/metrics` (port `9787`, which you
+  do not publish), and `dagpane check` in CI before a manifest ships.
 
 ## Read this before you expose it
 
@@ -45,30 +53,29 @@ value it computes.
 
 1. **Put something that authenticates in front of it.** Unchanged, still supported, and the
    right answer where a proxy already does this.
-2. **Use the built-in front door** (0.2.0 and later): mount a JWKS file and pass
-   `--auth-jwks` with `--auth-issuer`, `--auth-audience` and either `--auth-apps-claim` or
-   `--auth-any-app`. The process verifies OIDC id tokens against that file and makes **no
-   outbound request**, so there is no discovery call to fail at start-up and an air-gapped
-   host works. Access is per app, never per pane, and a token cannot be revoked before it
-   expires.
+2. **Use the built-in front door** (0.2.0 and later): mount a JWKS file and pass `--auth-jwks`
+   with `--auth-issuer`, `--auth-audience` and either `--auth-apps-claim` or `--auth-any-app`.
+   The process verifies OIDC id tokens against that file and makes **no request to the
+   provider**, so there is no discovery call to fail at start-up and an air-gapped host works.
+   Access is per app, never per pane, and a token cannot be revoked before it expires.
 
 ## Run it
 
 Run these from the directory holding your app manifest and its data.
 
 ```sh
-docker pull mancube/dagpane:0.4.1
+docker pull mancube/dagpane:0.5.0
 
 # what version is in here
-docker run --rm mancube/dagpane:0.4.1 --version
+docker run --rm mancube/dagpane:0.5.0 --version
 
 # check an app without running it, and print the graph it would build
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.4.1 check /app/your-app.toml
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.4.1 graph /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.5.0 check /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.5.0 graph /app/your-app.toml
 
 # serve it to a browser on this machine
 docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
-  mancube/dagpane:0.4.1 serve /app/your-app.toml --origin http://localhost:8787
+  mancube/dagpane:0.5.0 serve /app/your-app.toml --origin http://localhost:8787
 ```
 
 `serve` binds every interface, which is what a container needs, and the socket behind the
@@ -88,7 +95,42 @@ page loads with `200`, the socket is refused with `403`, and nothing in the log 
 
 The app is mounted rather than baked in. There is no shell in the image and no example inside
 it, so a bind mount is both the only way and the way you would really run this. Read-only is
-enough: `dagpane` reads the manifest and its data sources and writes nothing back.
+enough: `dagpane` reads the manifest and its data sources and writes nothing back. Only `dagpane
+worker` writes, and only to the store of its own that you give it.
+
+**It runs as user 65532, not root** (from 0.5.0). If it stops with
+`Permission denied (os error 13)`, that user cannot read what you mounted: add
+`--user "$(id -u):$(id -g)"` to run as yourself, which keeps the files private. `chmod -R a+rX .`
+works too, and lets every user of the machine read them, so it is only for files that are no secret.
+A worker with a directory for its store writes there as well, and a named volume belongs to 65532:
+with `--user`, give the directory to that user.
+
+A credential goes in by an environment variable that the manifest names, and not in the
+manifest:
+
+```sh
+# in the manifest:  sql = { dsn_env = "DATABASE_URL", query = "select region, amount from daily_orders" }
+docker run --rm -p 8787:8787 -v "$PWD:/app:ro" -e DATABASE_URL \
+  mancube/dagpane:0.5.0 serve /app/your-app.toml --origin http://localhost:8787
+```
+
+With several replicas, or a source that should not be asked by each of them, let one container read
+and the others show what it read:
+
+```sh
+docker volume create snapshots
+docker run -d -v "$PWD:/app:ro" -v snapshots:/var/lib/dagpane/snapshots -e DATABASE_URL \
+  mancube/dagpane:0.5.0 worker /app/your-app.toml --snapshots /var/lib/dagpane/snapshots
+docker run -d -p 8787:8787 -v "$PWD:/app:ro" -v snapshots:/var/lib/dagpane/snapshots:ro \
+  mancube/dagpane:0.5.0 serve /app/your-app.toml --origin http://localhost:8787 \
+  --snapshots /var/lib/dagpane/snapshots
+```
+
+On more than one machine the store is a bucket: `--snapshots s3://bucket/prefix`. *Pulling each source
+once*, in `OPERATIONS.md`, has the rest.
+
+For Kubernetes there is a Helm chart, and for one machine a compose file with a worker, Prometheus
+and Grafana, both under `deploy/` in the source repository.
 
 To try the bundled example, clone the source repository and mount its `examples` directory as
 `/app`; `sales.toml` is in there.
@@ -141,20 +183,20 @@ interaction, never aggregated into a headline.
 
 | Tag | What it is |
 | --- | --- |
-| `0.4.1` | The current release. Immutable once published. |
-| `0.4.0` | The previous release: the same features, without 0.4.1's dependency security updates. Immutable. |
+| `0.5.0` | The current release. Immutable once published. Coming from 0.4.1, read *Upgrading to 0.5.0* in `OPERATIONS.md` first: it no longer runs as root. |
+| `0.4.1` | The previous release: reads files only, runs as root, `linux/amd64` only, and has no `/metrics` and no `worker`. Immutable. |
+| `0.4.0` | An older release: the same features as 0.4.1, without its dependency security updates. Immutable. |
 | `0.3.0` | An older release: `order_by`, column projection on refresh and the `refused` freshness code, without 0.4.0's sections, views, themes, metric targets, `dagpane new` or `run --watch`. Immutable. |
 | `0.2.0` | An older release: `serve`, the built-in front door and graceful `SIGTERM`, without 0.3.0's `order_by`, column projection on refresh or `refused` freshness code. Immutable. |
 | `0.1.1` | An older release: no `serve`, no authentication, and it stops gracefully on `SIGINT` only, so `docker stop` waits for `SIGKILL` unless the container was started with `--stop-signal SIGINT`. Immutable. |
-| `latest` | The most recent non-prerelease. Moves. Pin the version for anything that matters. |
+| `latest` | The highest version that is not a pre-release. Moves. Pin the version for anything that matters. |
 
 There is no `0.1.0` image. That release's build failed on a static-linking assertion that
 could not work on Alpine, and 0.1.1 is the fix; the source tag `v0.1.0` exists and is fine.
 
-**`linux/amd64` only.** The build pins the `x86_64-unknown-linux-musl` target, and publishing
-an `arm64` manifest whose binary is `x86_64` would advertise a container that cannot start.
-One honest architecture beats two where one is a lie. On Apple Silicon this runs under
-emulation.
+**`linux/amd64` and `linux/arm64`**, under one tag, from 0.5.0. Each is compiled and run on a
+machine of its own kind before it is published. Earlier tags are `linux/amd64` only, and run
+under emulation on Apple Silicon.
 
 The binary is verified static inside the builder, so a dynamic-linking regression is a build
 failure rather than a surprise on your machine.
@@ -165,9 +207,19 @@ failure rather than a surprise on your machine.
 /dagpane     the binary, the entrypoint
 /LICENSE     Apache-2.0
 /NOTICE      the prior art this engine owes, which is most of it
+/var/lib/dagpane/snapshots   an empty directory that belongs to the image's user, so that a volume
+                             mounted there is one `dagpane worker` can write
 ```
 
-`EXPOSE 8787`. The default command is `--help`.
+`EXPOSE 8787`. The user is `65532:65532`, and the default command is `--help`.
+
+The `http`, `sql` and `bucket` sources are compiled in. For an image with no network client in
+it at all, build one from the source repository, and it will refuse a manifest that names such a
+source:
+
+```sh
+docker build --build-arg FEATURES= -t dagpane:offline .
+```
 
 ## Where it is built
 
@@ -179,7 +231,7 @@ read.
 
 https://github.com/lucheeseng827/dagpane
 
-`ARCHITECTURE.md` explains the engine, the twelve architecture decision records in `docs/adr`
+`ARCHITECTURE.md` explains the engine, the thirteen architecture decision records in `docs/adr`
 cover the choices that constrain it, and `SECURITY.md` covers authentication in full: the
 optional front door, and what it does not cover.
 

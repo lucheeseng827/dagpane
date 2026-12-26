@@ -1,0 +1,28 @@
+# The alert that there is no dagpane worker, for a deployment that should have one.
+#
+# Load it beside alerts.yml, with the `job` of your own scrape configuration in place of
+# `dagpane`. Where your targets have a `namespace` label, as the Prometheus Operator gives them,
+# put the deployment's between the quotes: empty is for targets that have none. The Helm chart
+# does all of it when `worker.enabled` and `metrics.prometheusRule.enabled` are set.
+#
+# One rule is about one deployment, so give each that has a worker a copy of this file. absent()
+# over two of them is quiet for as long as either has a worker.
+#
+# DagpaneDown in alerts.yml sees a worker go. It cannot see one that never came up, and after a
+# day it forgets the one that went.
+
+groups:
+  - name: dagpane-worker
+    rules:
+      - alert: DagpaneWorkerAbsent
+        expr: absent(dagpane_build_info{namespace="", job="dagpane", role="worker"})
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No dagpane worker of {{ $labels.job }} is answering'
+          description: >-
+            There should be a worker, and Prometheus has reached none for five minutes. The pages
+            stay up and keep the last rows it published, and nothing pulls new ones. A replica
+            that starts meanwhile shows the same rows. Look at why the worker does not start: a
+            manifest that cannot be read and a store it may not write are both in its log.

@@ -35,12 +35,13 @@
 //! than none: it invites a backend author to "fix" a digest there and believe it took
 //! effect. Found by mutating it and watching the differential test below stay green.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
 use crate::digest::{Digest, Hasher};
-use crate::value::{Column, ColumnType, Table, Value};
+use crate::value::{Column, ColumnData, ColumnType, Table, Value};
 
 /// A rectangular, columnar table, however it is stored underneath.
 ///
@@ -146,6 +147,20 @@ pub trait Frame: fmt::Debug + Send + Sync {
         matches!(self.value_at(row, col), Value::Null)
     }
 
+    /// One text cell, borrowed from the frame where the backend can lend it. `None` for a null
+    /// and for a cell of any other type.
+    ///
+    /// On the trait because the default allocates: [`Frame::value_at`] builds a `String` for a
+    /// text cell, and a reader that looks at every cell of a large frame once — hashing a key,
+    /// copying a column into a [`FrameBuilder`] — would build and drop one per cell. A backend
+    /// that holds its text contiguously can lend it, and both in-tree backends do.
+    fn text_at(&self, row: usize, col: usize) -> Option<Cow<'_, str>> {
+        match self.value_at(row, col) {
+            Value::Text { v } => Some(Cow::Owned(v)),
+            _ => None,
+        }
+    }
+
     /// Order two rows within one column. Nulls are not considered here — `sort` handles
     /// their placement — so an implementation may assume both are present.
     ///
@@ -226,6 +241,14 @@ pub trait Frame: fmt::Debug + Send + Sync {
     }
 }
 
+/// One cell of a text column, lent; `None` for a null and for a column of any other type.
+fn lent_text(data: &ColumnData, row: usize) -> Option<Cow<'_, str>> {
+    match data {
+        ColumnData::Text(v) => v[row].as_deref().map(Cow::Borrowed),
+        _ => None,
+    }
+}
+
 /// Order two values of the same column, nulls aside. Total within a column type; across
 /// types it falls back to equal, which only a malformed frame could reach.
 fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
@@ -235,9 +258,7 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Null, _) => Ordering::Less,
         (_, Value::Null) => Ordering::Greater,
         (Value::Int { v: x }, Value::Int { v: y }) => x.cmp(y),
-        (Value::Float { v: x }, Value::Float { v: y }) => {
-            x.partial_cmp(y).unwrap_or(Ordering::Equal)
-        }
+        (Value::Float { v: x }, Value::Float { v: y }) => crate::transform::order_floats(*x, *y),
         (Value::Text { v: x }, Value::Text { v: y }) => x.cmp(y),
         (Value::Bool { v: x }, Value::Bool { v: y }) => x.cmp(y),
         _ => Ordering::Equal,
@@ -363,10 +384,15 @@ pub fn shape_digest(frame: &(impl Frame + ?Sized)) -> Digest {
 ///
 /// **Composed from the column digests rather than taken in one stream.** The bytes this
 /// absorbs are therefore not the bytes the pre-sub-node scheme absorbed, and that is fine
-/// in a way worth stating: a digest is only ever compared against another taken by the same
-/// process, never against one written down earlier. What must not change is the *rule* —
-/// equal content, equal digest — and composing a parent from its children's digests is the
-/// standard way to keep that while making the children separately comparable.
+/// in a way worth stating: the engine only ever compares a digest against another taken by the
+/// same process. What must not change is the *rule* — equal content, equal digest — and
+/// composing a parent from its children's digests is the standard way to keep that while making
+/// the children separately comparable.
+///
+/// One digest is written down and compared later: a published snapshot's, in its status
+/// (`dagpane_connect::snapshot`). Absorbing other bytes than these would make every one of them
+/// unequal once, and cost one more publish of the same rows per source: a wasted write after an
+/// upgrade, and never wrong rows.
 pub fn digest_frame(frame: &(impl Frame + ?Sized), h: &mut Hasher) {
     let columns = column_digests(frame);
     digest_frame_from_columns(frame.rows(), &columns, h);
@@ -449,6 +475,10 @@ impl Frame for Table {
         crate::transform::column_is_null(&self.columns()[col].data, row)
     }
 
+    fn text_at(&self, row: usize, col: usize) -> Option<Cow<'_, str>> {
+        lent_text(&self.columns()[col].data, row)
+    }
+
     fn compare_in_column(&self, col: usize, a: usize, b: usize) -> std::cmp::Ordering {
         crate::transform::order_within_column(&self.columns()[col].data, a, b)
     }
@@ -503,6 +533,22 @@ mod tests {
             "a null is a null, never a zero"
         );
         assert_eq!(f.value_at(1, 1), Value::text("south"));
+    }
+
+    #[test]
+    fn a_text_cell_is_lent_and_a_null_or_another_type_is_none() {
+        let derived = with_column(
+            Arc::new(sample()),
+            Column::text("band", vec![None, Some("big".into()), Some(String::new())]),
+        );
+        for f in [&sample() as &dyn Frame, &*derived] {
+            assert_eq!(f.text_at(1, 1), Some(Cow::Borrowed("south")));
+            assert!(matches!(f.text_at(1, 1), Some(Cow::Borrowed(_))));
+            assert_eq!(f.text_at(0, 0), None, "an int is not text");
+        }
+        assert_eq!(derived.text_at(0, 3), None);
+        assert_eq!(derived.text_at(1, 3), Some(Cow::Borrowed("big")));
+        assert_eq!(derived.text_at(2, 3), Some(Cow::Borrowed("")));
     }
 
     #[test]
@@ -994,6 +1040,14 @@ impl Frame for WithColumn {
             crate::transform::column_is_null(&self.extra.data, row)
         } else {
             self.base.is_null(row, col)
+        }
+    }
+
+    fn text_at(&self, row: usize, col: usize) -> Option<Cow<'_, str>> {
+        if col == self.base_width {
+            lent_text(&self.extra.data, row)
+        } else {
+            self.base.text_at(row, col)
         }
     }
 

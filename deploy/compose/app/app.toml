@@ -1,0 +1,97 @@
+# The demo: orders that the `feed` container keeps writing. Replace this file with your own
+# manifest and the page is yours.
+#
+# The rows come over HTTP and not from a file beside this one, because that is what the worker is
+# for: it pulls the http, sql and bucket sources, and the page reads what it published. A csv or
+# a file source is local to each process, and no worker touches it.
+
+[app]
+title = "Orders, live"
+subtitle = "A demo feed, read every five seconds by the worker"
+
+[[source]]
+name = "orders"
+refresh_secs = 5
+
+[source.http]
+url = "http://feed:8080/orders.csv"
+
+# Declared, so that the page starts although nobody has read the feed yet.
+[[source.column]]
+name = "order_id"
+type = "int"
+[[source.column]]
+name = "at"
+type = "text"
+[[source.column]]
+name = "region"
+type = "text"
+[[source.column]]
+name = "amount"
+type = "float"
+
+[[input]]
+name = "region"
+label = "Region"
+select = { options = ["all", "north", "south", "east", "west"], default = "all" }
+
+[[input]]
+name = "min_amount"
+label = "Orders over"
+slider = { min = 0.0, max = 500.0, step = 25.0, default = 0.0 }
+
+[[cell]]
+name = "chosen"
+from = "orders"
+[[cell.step]]
+filter = { column = "region", op = "eq", param = "region", skip_when = "all" }
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "min_amount" }
+
+[[cell]]
+name = "order_count"
+from = "chosen"
+[[cell.step]]
+count = true
+
+[[cell]]
+name = "revenue"
+from = "chosen"
+[[cell.step]]
+group_by = { agg = [{ column = "amount", agg = "sum", as = "total" }] }
+[[cell.step]]
+scalar = { column = "total" }
+
+[[cell]]
+name = "by_region"
+from = "chosen"
+[[cell.step]]
+group_by = { by = ["region"], agg = [{ column = "amount", agg = "sum", as = "revenue" }] }
+[[cell.step]]
+sort = { column = "region" }
+
+[[cell]]
+name = "newest"
+from = "chosen"
+[[cell.step]]
+sort = { column = "order_id", descending = true }
+[[cell.step]]
+limit = 10
+
+[[pane]]
+cell = "revenue"
+metric = { label = "Revenue", decimals = 2, prefix = "$" }
+
+[[pane]]
+cell = "order_count"
+metric = { label = "Orders" }
+
+[[pane]]
+cell = "by_region"
+title = "Revenue by region"
+bar = { label_column = "region", value_column = "revenue" }
+
+[[pane]]
+cell = "newest"
+title = "Newest orders"
+table = { max_rows = 10 }

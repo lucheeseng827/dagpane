@@ -1,0 +1,13 @@
+{{- if not .Values.existingConfigMap }}
+# The manifests and the small files beside them: one directory in the pod, /etc/dagpane.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "dagpane.fullname" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+data:
+  {{- range $name, $text := merge (dict) .Values.manifests .Values.files }}
+  {{ $name | quote }}: {{ $text | toJson }}
+  {{- end }}
+{{- end }}

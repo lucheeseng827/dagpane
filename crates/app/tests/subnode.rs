@@ -574,7 +574,7 @@ fn a_cell_with_no_steps_is_still_compared_whole() {
 // So this does not assert a single count. It builds an app whose cells filter, rank and
 // aggregate in every combination that matters, then walks every column of the frame through
 // four kinds of edit and, after each one, compares every cell against a session that computed
-// it from scratch. 200 columns × 4 edits × 11 cells is 8,800 comparisons per run.
+// it from scratch. 200 columns × 4 edits × 13 cells is 10,400 comparisons per run.
 
 /// Deterministic pseudo-randomness, written here for the same reason `core`'s oracle writes
 /// its own: a failing seed has to be reproducible from the number in the message.
@@ -737,6 +737,30 @@ limit = 3
 group_by = { agg = [{ column = "c021", agg = "sum", as = "t" }] }
 [[cell.step]]
 scalar = { column = "t" }
+# A condition over two columns, which is never a constraint: both are read in full.
+[[cell]]
+name = "either"
+from = "wide"
+[[cell.step]]
+filter = "c020 >= 50 or c021 == 7"
+[[cell.step]]
+group_by = { agg = [{ column = "c022", agg = "sum", as = "t" }] }
+[[cell.step]]
+scalar = { column = "t" }
+
+# And one before a comparison, whose rows are then no longer the input's.
+[[cell]]
+name = "either_then_filter"
+from = "wide"
+[[cell.step]]
+filter = "c023 >= 20 or c024 >= 90"
+[[cell.step]]
+filter = { column = "c025", op = "ge", value = 50 }
+[[cell.step]]
+group_by = { agg = [{ column = "c026", agg = "sum", as = "t" }] }
+[[cell.step]]
+scalar = { column = "t" }
+
 "#;
     Arc::new(compile(&manifest::parse(src).unwrap(), dir).unwrap())
 }
@@ -757,6 +781,8 @@ fn row_constraints_agree_with_a_full_recompute_under_every_edit() {
         "top_n",
         "ranked_shown",
         "filter_then_sort",
+        "either",
+        "either_then_filter",
     ];
 
     let (mut live, loaded) = settled(&app);

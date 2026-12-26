@@ -11,7 +11,7 @@ crate here, and why the two below it have no `tokio` in their dependency trees.
 
 ```mermaid
 flowchart LR
-    browser["a browser<br/>src/client.html, compiled into the binary"]
+    browser["a browser<br/>one page, compiled into the binary"]
     axum["axum<br/>GET / · GET /ws · GET /{*path}"]
     conn["one task per connection<br/>reads, runs a pass, replies, then reads again"]
     session["AppSession<br/>this viewer's values"]
@@ -89,9 +89,9 @@ is one line of `apply` and has never been designed.
                   ┌── app listener ────────────────────────────────┐
                   │  GET /   GET /auth   GET /ws   GET /<renderer>  │  ← the ingress
                   └────────────────────────────────────────────────┘
-                  ┌── admin listener ─────────────┐
-                  │  GET /healthz   GET /readyz   │  ← the supervisor, and nothing else
-                  └───────────────────────────────┘
+                  ┌── admin listener ────────────────────────────┐
+                  │  GET /healthz   GET /readyz   GET /metrics   │  ← the supervisor and Prometheus
+                  └──────────────────────────────────────────────┘
 ```
 
 **Stopping is a sequence, and the order is the whole thing.** A replica that closes its
@@ -121,6 +121,21 @@ values: one is a finished rollout, two is two apps under one name.
 
 ADR-0009 is the argument in full, `crates/serve/src/lifecycle.rs` is the code, and
 `tests/replica.rs` drives all of it against real listeners.
+
+**A replica of `--snapshots` has its probes before it has an app.** `serve_replica_when` opens the
+admin listener at once and binds the app's port once the app is compiled, which waits for
+`until_published` (`src/published.rs`): every source the app cannot start without, looked for once a
+second. Meanwhile `/healthz` is `200` with the state `starting`, and `/readyz` is `503` with the
+sources it waits for. A store that will never have this process is an error at once.
+
+**`/metrics` is the process as numbers**, in the text Prometheus scrapes, written by
+`src/metrics.rs` with no client library. What happens is counted where it happens: a pass or a
+frame is an atomic add, and a check of a source a short lock. How things stand — which source is
+failing, how many rows it holds — is asked at the scrape of whoever knows. No source and no
+store is touched. **No label is made from what a request carries**: labels are the names a
+manifest gives an app and its sources, held to 500 pairs, and words from sets closed in that
+file, so a stranger cannot add a series and an error cannot put a URL on the page.
+`OPERATIONS.md`, *Metrics*, has every name.
 
 ## A connection that survives being ignored, and a page that comes back
 
@@ -179,6 +194,10 @@ controls working — the assertion that matters, because `inFlight` is cleared o
 so a socket that dies mid-pass leaves it set and `flush` refuses to send forever. That page
 renders perfectly and answers nothing, which is worse than the banner it replaced.
 
+It also runs the charts. `tests/charts_unit.mjs` holds the arithmetic under them in Node alone, and
+`tests/charts.mjs` opens them in the browser: drawn, read from the keyboard, refreshed, printed, and
+broken on purpose. Each file in `tests/charts/` is one family of charts and is found by being there.
+
 ## Data that moves while somebody is watching
 
 A source that names `refresh_secs` is re-read by this crate, which owns the only clock in the
@@ -206,6 +225,32 @@ viewer is not billed for the refreshed table. `tests/refresh.rs` holds all of it
 sockets: two viewers at two filters repainted, a viewer whose panes did not move sent nothing,
 identical rows sending nothing to anyone, a change of columns refused, and a second app on the
 same port left alone.
+
+A source read from a store of snapshots goes through the same schedule, and differs in two things.
+It is looked at every 30 seconds at least, and once more before the first viewer back is shown
+anything, since a look is one small request. And its age and its failures are the worker's words for
+the origin (`Source::upstream`), not this process's for the store.
+
+## The process that reads for the others
+
+`src/worker.rs`, behind the feature `snapshots`, is `dagpane worker`: no app, no session and no page,
+only the sources of some manifests, read on their `refresh_secs` whether or not anybody is viewing,
+and published to a store. `OPERATIONS.md`, *Pulling each source once*, is how to run it.
+
+* **`rules` decides and does nothing**: whose a source is, when it is due, when a status is worth
+  writing, what may be deleted. No store, no clock and no thread, so every one of those is a test of a
+  function. `engine` keeps the state and asks `rules`; `jobs` is the blocking work, a source read and
+  a store written; `roster` re-reads the manifests; `counts` is the metrics.
+* **There is no leader and no lock.** Each worker writes a heartbeat, lists the others', and takes the
+  sources that hash highest with it. Two that think they hold one source cost a read and nothing else,
+  since each publishes files of its own and a status is written only over the one it was compared
+  with.
+* **It holds no rows between reads**, and compiles no app: a cell that does not work is for
+  `dagpane check` to find.
+* **Everything in the store can be deleted.** What is missing is read again.
+
+`tests/published.rs` drives replicas and hosts over a store, and the worker's own tests are beside it,
+in `src/worker/`, on a clock they move themselves.
 
 ## Event flow
 
@@ -243,11 +288,27 @@ page describe the same epoch.
 
 ## The client
 
-`src/client.html` is the whole front end: one file, inline CSS and JavaScript, no package
-manager, no bundler, and **no third-party resource at run time** — a test asserts that the
-only external URL in it is the SVG namespace. Two things follow. The first five minutes of
-using this project do not involve `npm install`, and an app served on an air-gapped host
-renders.
+The whole front end is one page: inline CSS and JavaScript, no package manager, no bundler, and
+**no third-party resource at run time** — a test asserts that the only external URL in it is the
+SVG namespace. It is written as several files and joined when the crate is compiled, which is also when
+its comments come out (`src/page.rs`). Nobody's browser needs them:
+
+| | |
+|---|---|
+| `src/client.html` | the markup, the styles, and the script but for its last lines |
+| `src/table.js` | tables: a column's colours, bars, trend lines and links, and sorting, searching and paging |
+| `src/charts/frame.js` | what every chart shares: numbers, dates, colours, legend, tooltip, keyboard, table |
+| `src/charts/*.js`, the others | the drawings, a file for each family of kinds, and `motion.js` |
+| `src/boot.html` | the last lines, which open the page and connect |
+
+Connecting comes last so that no frame arrives before there is something to draw it. A chart's
+drawing makes shapes from the numbers it is handed and knows nothing of the legend, the keyboard or
+the table; one that throws takes out its own card. The seven files are half of the page, every viewer of
+every app is sent them, and a test holds them to 120 KiB. ADR-0017,
+[docs/CHARTS.md](../../docs/CHARTS.md).
+
+Two things follow from its being one page. The first five minutes of using this project do not
+involve `npm install`, and an app served on an air-gapped host renders.
 
 The rule used to be the stronger *"fetches nothing"*, and it is worth saying exactly how it
 was weakened rather than quietly restating it. The page is allowed four requests, all
@@ -288,6 +349,7 @@ dagpane run examples/sales.toml       # http://127.0.0.1:8787
 
 cargo test -p dagpane-serve                 # the client's self-containment
 cargo test -p dagpane-serve --test socket   # the real wire, over a real socket
+cargo test -p dagpane-serve --features snapshots   # and the worker, and replicas of a store
 ```
 
 ## Security posture

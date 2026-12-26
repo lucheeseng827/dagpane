@@ -1,7 +1,7 @@
 # Explicit fields, no `workspace = true` inheritance — same reason as the other crates.
 [package]
 name = "dagpane-cli"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
@@ -17,27 +17,35 @@ path = "src/main.rs"
 # Passed straight through to `dagpane-app`, so `--no-default-features` on this crate
 # actually reaches the source representation rather than stopping here.
 [features]
-default = ["arrow-sources", "parquet"]
+default = ["arrow-sources", "parquet", "compressed", "snapshots"]
 arrow-sources = ["dagpane-app/arrow-sources", "dagpane-serve/arrow-sources", "dagpane-host/arrow-sources"]
-# Both OFF by default, and passed straight through: a released `dagpane` binary links an
-# HTTP client or a database driver only when somebody built it asking for one.
+# All OFF by default, and passed straight through: a `dagpane` binary links an HTTP client or a
+# database driver only when somebody built it asking for one. The container image asks for all
+# three (`FEATURES` in the Dockerfile); `cargo install` and a plain build do not.
 http = ["dagpane-app/http"]
 sql = ["dagpane-app/sql"]
 bucket = ["dagpane-app/bucket"]
 # Parquet `file` and `http` sources. ON in a released binary (decision D2): a file reader, no
 # network reach. `--no-default-features` drops it with the Arrow backend it needs.
 parquet = ["dagpane-app/parquet", "arrow-sources"]
+# CSV and JSON sources whose text is gzip or zstd. ON in a released binary: two codecs, no network
+# reach.
+compressed = ["dagpane-app/compressed"]
+# `--snapshots`: a store one process publishes rows to and others read. ON in a released binary,
+# because a shared directory needs no network client; a store on S3 needs `bucket`, and a binary
+# without it refuses an `s3://` store by name.
+snapshots = ["dagpane-app/snapshots", "dagpane-host/snapshots", "dagpane-serve/snapshots", "parquet"]
 
 [dependencies]
-dagpane-core = { path = "../core", version = "0.4.1" }
-dagpane-app = { path = "../app", version = "0.4.1", default-features = false }
-dagpane-host = { path = "../host", version = "0.4.1", default-features = false }
-dagpane-auth = { path = "../auth", version = "0.4.1" }
-dagpane-serve = { path = "../serve", version = "0.4.1", default-features = false }
+dagpane-core = { path = "../core", version = "0.5.0" }
+dagpane-app = { path = "../app", version = "0.5.0", default-features = false }
+dagpane-host = { path = "../host", version = "0.5.0", default-features = false }
+dagpane-auth = { path = "../auth", version = "0.5.0" }
+dagpane-serve = { path = "../serve", version = "0.5.0", default-features = false }
 # `export` writes the JavaScript that drives the wasm module, which that crate carries. It
 # does NOT bring the module itself: see `export.rs` on why the `.wasm` is a path and not an
 # `include_bytes!`.
-dagpane-wasm = { path = "../wasm", version = "0.4.1" }
+dagpane-wasm = { path = "../wasm", version = "0.5.0" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,3 +62,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 tempfile = "3"
 tokio-tungstenite = "0.28"
 futures-util = "0.3"
+# To write the Parquet file `tests/formats.rs` starts a dashboard from.
+arrow-array = "58"
+parquet = { version = "58", default-features = false, features = ["arrow", "snap"] }

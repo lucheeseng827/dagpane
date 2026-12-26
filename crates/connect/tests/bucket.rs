@@ -12,6 +12,7 @@ mod fake_s3;
 use std::sync::Arc;
 
 use dagpane_connect::bucket::{BucketSource, Select};
+use dagpane_connect::file::FileFormat;
 use dagpane_connect::{Source, SourceError};
 use dagpane_core::frame::{Frame, FrameBuilder, TableBuilder};
 use dagpane_core::ColumnType;
@@ -119,12 +120,110 @@ fn a_ready_marker_older_than_the_newest_object_yields_no_version() {
     );
 }
 
+/// Text objects say nothing of their types, so one that holds only whole numbers, or no value at
+/// all, is not a different shape: `all` decides each column over every object's rows.
 #[test]
-fn all_over_objects_of_different_shapes_is_refused_naming_the_object_and_the_column() {
+fn all_over_text_objects_is_one_table_typed_by_every_row_of_it() {
+    use ColumnType::{Float, Int, Text};
     let s3 = FakeS3::start();
-    s3.put("m/part-0.csv", "region,revenue\nnorth,10.5\n");
-    s3.put("m/part-1.csv", "region,revenue\nsouth,12.0\n");
-    s3.put("m/part-2.csv", "region,revenue\neast,n/a\n");
+    let src = source(&s3, "m/").with_select(Select::All).unwrap();
+    let read = |src: &BucketSource| {
+        let frame = src.load(builder()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(src.schema().unwrap(), frame.schema());
+        frame
+    };
+    let schema = |of: &[(&str, ColumnType)]| -> Vec<(String, ColumnType)> {
+        of.iter().map(|(n, t)| (n.to_string(), *t)).collect()
+    };
+
+    s3.put("m/part-0.csv", "region,revenue\nnorth,10\n");
+    s3.put("m/part-1.csv", "region,revenue\nsouth,\n");
+    s3.put("m/part-2.csv", "region,revenue\neast,12.5\n");
+    let f = read(&src);
+    assert_eq!(f.schema(), schema(&[("region", Text), ("revenue", Float)]));
+    assert_eq!(f.value_at(0, 1).as_float(), Some(10.0));
+    assert!(f.is_null(1, 1));
+
+    // A value that is no number makes it text, everywhere, as it would in one file.
+    s3.put("m/part-1.csv", "region,revenue\nsouth,n/a\n");
+    assert_eq!(texts(&read(&src), 1), ["10", "n/a", "12.5"]);
+
+    // A column of its own, and one it lacks; the order is the order they are first met in.
+    s3.put("m/part-1.csv", "units,region\n7,south\n");
+    let f = read(&src);
+    assert_eq!(
+        f.schema(),
+        schema(&[("region", Text), ("revenue", Float), ("units", Int)])
+    );
+    assert_eq!(texts(&f, 0), ["north", "south", "east"]);
+    assert!(f.is_null(1, 1) && f.is_null(0, 2) && f.is_null(2, 2));
+    assert_eq!(f.value_at(1, 2).as_int(), Some(7));
+
+    // The same of JSON, whichever way each object writes its rows, and of keys inside objects.
+    let s3 = FakeS3::start();
+    let src = source(&s3, "e/").with_select(Select::All).unwrap();
+    s3.put("e/0.json", r#"[{"id":1,"user":null},{"id":2}]"#);
+    s3.put("e/1.ndjson", "{\"id\":2.5,\"user\":{\"plan\":\"pro\"}}\n");
+    s3.put("e/2.json", r#"{"id":4,"at":"x"}{"id":5}"#);
+    // Nothing happened, which is no rows and not an error among others.
+    s3.put("e/3.json", "[]");
+    let f = read(&src);
+    assert_eq!(
+        f.schema(),
+        schema(&[("id", Float), ("user.plan", Text), ("at", Text)])
+    );
+    assert_eq!(f.rows(), 5);
+    assert_eq!(texts(&f, 1), ["", "", "pro", "", ""]);
+
+    // What cannot be one table names the object it is in, and counts that object's rows.
+    s3.put("e/4.json", r#"{"id":6}{"id":7,"user":"ann"}"#);
+    let err = src.load(builder()).map(drop).unwrap_err();
+    assert!(matches!(err, SourceError::Unreadable { .. }), "{err:?}");
+    let why = err.to_string();
+    assert!(
+        why.contains("`e/4.json`")
+            && why.contains("`user` is a string in row 2 and an object in an object read before"),
+        "{why}"
+    );
+    // An object with no bytes is an upload that failed, not an empty table.
+    s3.put("e/4.json", "");
+    let why = src.schema().unwrap_err().to_string();
+    assert!(why.contains("`e/4.json`: it is empty"), "{why}");
+}
+
+/// The refusal is of a table that is one document with its rows further in, and an object that
+/// holds only a null is no document, wherever it is among the others.
+#[test]
+fn an_object_of_nothing_but_null_does_not_hide_that_the_rest_is_one_document() {
+    let document = r#"{"page":1,"items":[{"id":1},{"id":2}]}"#;
+    for objects in [
+        &[document][..],
+        &["null", document],
+        &[document, "null"],
+        &["null", document, "null\nnull"],
+    ] {
+        let s3 = FakeS3::start();
+        for (i, body) in objects.iter().enumerate() {
+            s3.put(&format!("e/{i}.json"), *body);
+        }
+        let src = source(&s3, "e/").with_select(Select::All).unwrap();
+        for refused in [
+            src.schema().map(drop).unwrap_err(),
+            src.load(builder()).map(drop).unwrap_err(),
+        ] {
+            let why = refused.to_string();
+            assert!(why.contains("`records = \"items\"`"), "{objects:?}: {why}");
+        }
+        let told = src.with_records("items").unwrap();
+        assert_eq!(told.load(builder()).unwrap().rows(), 2, "{objects:?}");
+    }
+}
+
+#[test]
+fn a_prefix_of_several_formats_is_refused_naming_one_of_each() {
+    let s3 = FakeS3::start();
+    s3.put("m/0.csv", "n\n1\n");
+    s3.put("m/1.json", "{\"n\":2}");
     let src = source(&s3, "m/").with_select(Select::All).unwrap();
     for err in [
         src.load(builder()).map(drop).unwrap_err(),
@@ -133,15 +232,89 @@ fn all_over_objects_of_different_shapes_is_refused_naming_the_object_and_the_col
         let why = err.to_string();
         assert!(!err.is_retryable(), "{why}");
         assert!(
-            why.contains("`m/part-2.csv`") && why.contains("`revenue`"),
+            why.contains("`m/0.csv`") && why.contains("`m/1.json`"),
             "{why}"
         );
     }
-    // A missing column, named.
-    s3.put("m/part-2.csv", "region\neast\n");
+    assert_eq!(s3.sent(), 0, "told from the names, before a GET");
+    // Told apart by `match`, or said to be one thing.
+    let json = src.clone().with_match("*.json").load(builder()).unwrap();
+    assert_eq!(json.value_at(0, 0).as_int(), Some(2));
+    // An object whose name says nothing asks for the format, and is read with it.
+    s3.put("n/2026-12-22-delivery", "{\"n\":3}{\"n\":4}");
+    let src = source(&s3, "n/");
     let why = src.load(builder()).map(drop).unwrap_err().to_string();
     assert!(
-        why.contains("`m/part-2.csv`") && why.contains("no column `revenue`"),
+        why.contains("`n/2026-12-22-delivery`") && why.contains("`format`"),
+        "{why}"
+    );
+    let src = src.with_format(FileFormat::Json);
+    assert_eq!(src.load(builder()).unwrap().rows(), 2);
+}
+
+#[test]
+fn records_and_limits_are_kept_over_every_object() {
+    let s3 = FakeS3::start();
+    for part in 0..3 {
+        s3.put(
+            &format!("m/{part}.json"),
+            format!("{{\"at\":1,\"rows\":[{{\"n\":{part}}},{{\"n\":9}}]}}"),
+        );
+    }
+    let src = source(&s3, "m/")
+        .with_select(Select::All)
+        .unwrap()
+        .with_records("rows")
+        .unwrap();
+    let f = src.load(builder()).unwrap();
+    assert_eq!((f.rows(), f.width()), (6, 1));
+    let why = |src: BucketSource| src.load(builder()).map(drop).unwrap_err().to_string();
+    let said = why(src.clone().with_max_rows(5));
+    assert!(said.contains("more than 5 rows"), "{said}");
+    // The objects are 33 bytes each, and the limit is on them together.
+    let said = why(src.clone().with_max_bytes(98));
+    assert!(said.contains("98 bytes"), "{said}");
+    assert_eq!(src.with_max_bytes(99).load(builder()).unwrap().rows(), 6);
+    // A path into CSV objects would be ignored.
+    s3.put("c/0.csv", "n\n1\n");
+    let src = source(&s3, "c/").with_records("rows").unwrap();
+    let err = src.load(builder()).map(drop).unwrap_err();
+    assert!(matches!(err, SourceError::Misconfigured { .. }), "{err:?}");
+    assert!(err.to_string().contains("this is csv"), "{err}");
+}
+
+/// What Firehose delivers: gzip objects, their rows back to back, under names that say neither.
+#[cfg(feature = "compressed")]
+#[test]
+fn compressed_objects_are_read_and_bounded_by_what_they_become() {
+    use std::io::Write;
+    let gzip = |text: &str| {
+        let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        out.write_all(text.as_bytes()).unwrap();
+        out.finish().unwrap()
+    };
+    let s3 = FakeS3::start();
+    s3.put("d/2026/12/22/a-1", gzip("{\"n\":1}{\"n\":2}"));
+    s3.put("d/2026/12/22/a-2", "{\"n\":3.5}");
+    let src = source(&s3, "d/")
+        .with_select(Select::All)
+        .unwrap()
+        .with_format(FileFormat::Json);
+    let f = src.load(builder()).unwrap();
+    assert_eq!(f.schema(), vec![("n".to_string(), ColumnType::Float)]);
+    assert_eq!(f.rows(), 3);
+    s3.put("c/a.csv.gz", gzip(&format!("n\n{}", "1\n".repeat(20_000))));
+    s3.put("c/b.csv", "n\n2\n");
+    let src = source(&s3, "c/").with_select(Select::All).unwrap();
+    assert_eq!(src.load(builder()).unwrap().rows(), 20_001);
+    let why = src
+        .with_max_bytes(30_000)
+        .load(builder())
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        why.contains("`c/a.csv.gz`: its gzip decompresses to more than") && why.contains("30000"),
         "{why}"
     );
 }
@@ -435,6 +608,41 @@ mod parquet_objects {
         w.write(&batch).unwrap();
         w.close().unwrap();
         out
+    }
+
+    /// A Parquet file says what its columns are, so two that say different things are two shapes.
+    #[test]
+    fn all_over_objects_of_different_shapes_is_refused_naming_the_object_and_the_column() {
+        let s3 = FakeS3::start();
+        let ints = Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef;
+        let words = Arc::new(StringArray::from(vec!["a", "b"])) as ArrayRef;
+        let shape = |columns: Vec<(&str, ArrayRef)>| {
+            written(columns, WriterProperties::builder().build()).0
+        };
+        let both = shape(vec![("region", words.clone()), ("revenue", ints.clone())]);
+        s3.put("m/part-0.parquet", both.clone());
+        s3.put("m/part-1.parquet", both);
+        let text = shape(vec![("region", words.clone()), ("revenue", words.clone())]);
+        s3.put("m/part-2.parquet", text);
+        let src = source(&s3, "m/").with_select(Select::All).unwrap();
+        for err in [
+            src.load(builder()).map(drop).unwrap_err(),
+            src.schema().map(drop).unwrap_err(),
+        ] {
+            let why = err.to_string();
+            assert!(!err.is_retryable(), "{why}");
+            assert!(
+                why.contains("`m/part-2.parquet`") && why.contains("`revenue`"),
+                "{why}"
+            );
+        }
+        // A missing column, named.
+        s3.put("m/part-2.parquet", shape(vec![("region", words)]));
+        let why = src.load(builder()).map(drop).unwrap_err().to_string();
+        assert!(
+            why.contains("`m/part-2.parquet`") && why.contains("no column `revenue`"),
+            "{why}"
+        );
     }
 
     #[test]
@@ -849,5 +1057,71 @@ mod parquet_objects {
             why.contains("`m/part-2.parquet`") && why.contains("`n`"),
             "{why}"
         );
+    }
+}
+
+#[test]
+fn objects_written_with_another_separator_are_read_as_they_say_or_as_the_source_does() {
+    use dagpane_connect::csv::CsvDialect;
+    let s3 = FakeS3::start();
+    s3.put("d/1.tsv", "day\tn\na,b\t1\n");
+    s3.put("d/2.csv", "day,n\nc,2\n");
+    let all = |prefix| source(&s3, prefix).with_select(Select::All).unwrap();
+    let frame = all("d/").load(builder()).unwrap();
+    assert_eq!(texts(&frame, 0), ["a,b", "c"]);
+
+    s3.put("e/1.csv", "day;v\na,b;1,5\n");
+    let dialect = CsvDialect::named(Some(";"), Some(",")).unwrap();
+    let frame = all("e/").with_dialect(dialect).unwrap().load(builder());
+    let frame = frame.unwrap();
+    assert_eq!(texts(&frame, 0), ["a,b"]);
+    assert_eq!(frame.value_at(0, 1), dagpane_core::Value::float(1.5));
+
+    let why = all("e/")
+        .with_format(FileFormat::Json)
+        .with_dialect(dialect);
+    let why = why.unwrap_err().to_string();
+    assert!(why.contains("this is json"), "{why}");
+}
+
+/// The same prefix on each cloud's store is the same rows, page after page of listing, with the
+/// marker and the newest told by dates that each writes in its own way.
+#[test]
+fn a_prefix_reads_the_same_on_every_clouds_store() {
+    for (dialect, uri) in [
+        (fake_s3::Dialect::S3, "s3://lake/marts/"),
+        (fake_s3::Dialect::Google, "gs://lake/marts/"),
+        (
+            fake_s3::Dialect::Azure,
+            "https://acmelake.blob.core.windows.net/lake/marts/",
+        ),
+    ] {
+        let store = FakeS3::speaking(dialect);
+        for day in 1..=5 {
+            store.put(
+                &format!("marts/dt=2026-12-0{day}/a & b.csv"),
+                format!("region,amount\neu,{day}\n"),
+            );
+        }
+        store.put("marts/_SUCCESS", "");
+        let source = |select| {
+            BucketSource::new(uri)
+                .and_then(|s| s.with_endpoint(store.endpoint()))
+                .and_then(|s| s.with_select(select))
+                .unwrap()
+                .with_ready("_SUCCESS")
+        };
+        let all = source(Select::All);
+        let before = all.version().unwrap();
+        assert_eq!(all.load(builder()).unwrap().rows(), 5, "{dialect:?}");
+        assert_eq!(source(Select::Newest).load(builder()).unwrap().rows(), 1);
+        assert_eq!(all.version().unwrap(), before, "{dialect:?}");
+        store.put(
+            "marts/dt=2026-12-01/a & b.csv",
+            "region,amount\neu,9\neu,8\n",
+        );
+        store.put("marts/_SUCCESS", "");
+        assert_ne!(all.version().unwrap(), before, "{dialect:?}");
+        assert_eq!(all.load(builder()).unwrap().rows(), 6, "{dialect:?}");
     }
 }

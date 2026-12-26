@@ -21,7 +21,7 @@ guess.* Two decisions follow from taking that seriously, and they are the whole 
 ### 1. A closed grammar, hand-written
 
 The parser accepts exactly the statements that lower, and nothing else. `with`, `union`,
-`having`, `distinct`, window functions, subqueries, `right` and `full` joins, `cast`, `like`
+`distinct`, window functions, subqueries, `right` and `full` joins, `cast`, `like`
 and a comma-separated `from` are refused **by name**, with what to write instead where there is
 something.
 
@@ -43,7 +43,7 @@ errors name them.
 ### 2. It lowers to the nine verbs, and there is no second evaluator
 
 A statement compiles to the same `Step` values a `[[cell.step]]` compiles to. `where` becomes
-`filter`, `group by` becomes `group_by`, `join` becomes `join`, an expression in the select
+`filter`, `group by` becomes `group_by`, `having` becomes a `filter` after it, `join` becomes `join`, an expression in the select
 list becomes `derive`, and the select list becomes `select`. By the time anything runs there is
 no SQL left.
 
@@ -52,7 +52,7 @@ on a join, the digest short-circuit — every one of those belongs to a verb tha
 is already tested, and is already documented. A SQL cell **cannot** behave differently from the
 pipeline it compiles to, because it is that pipeline.
 
-`crates/app/tests/sql.rs` holds the differential test that keeps it true: eight questions,
+`crates/app/tests/sql.rs` holds the differential test that keeps it true: eleven questions,
 each written once as SQL and once as steps, asserted to render identically.
 
 ### 3. Tables are resolved names; parameters are `:name`
@@ -94,3 +94,12 @@ right price: a dialect that grows by accident is a dialect whose refusals cannot
 short-circuit, the patch protocol and the compile-time column checks all work on a SQL cell
 without knowing it is one. Nothing in this repository has a "is it SQL?" branch below
 `crates/app/src/manifest.rs`'s `plan`.
+
+## Since
+
+- **0.5.0: `having`**, which was refused, is a `filter` on the grouped table. An aggregate only the
+  `having` names is computed beside the select list's and projected away.
+- **0.5.0: a condition that is not one comparison** (`or`, `not`, two columns) lowers to `filter =
+  "…"`, a step a manifest can also write, instead of to a derived boolean and a `filter` on it. The
+  rows it keeps differ where a value is missing: `region = 'eu' or amount > 5` now keeps a row of 6
+  with no region, as SQL does. The derived boolean was null there, and the row went without a trace.

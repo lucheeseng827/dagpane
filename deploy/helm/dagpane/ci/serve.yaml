@@ -1,0 +1,25 @@
+# One app on two replicas: the smallest values that render, and what a first install looks like.
+origins: [https://sales.example.com]
+manifests:
+  sales.toml: |
+    [app]
+    title = "Sales"
+    [[source]]
+    name = "orders"
+    csv = "orders.csv"
+    [[input]]
+    name = "min_amount"
+    slider = { min = 0.0, max = 100.0, step = 5.0, default = 0.0 }
+    [[cell]]
+    name = "chosen"
+    from = "orders"
+    [[cell.step]]
+    filter = { column = "amount", op = "ge", param = "min_amount" }
+    [[pane]]
+    cell = "chosen"
+    table = { max_rows = 10 }
+files:
+  orders.csv: |
+    order_id,region,amount
+    1,north,40.5
+    2,south,12.0

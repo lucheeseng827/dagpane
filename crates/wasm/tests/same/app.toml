@@ -1,0 +1,100 @@
+# One app whose answers are written down, in init.json and patch.json beside it, for `cargo test`
+# on each architecture and smoke.mjs in wasm32 to give: see ../same.rs.
+#
+# Nothing in it is a dashboard anybody would want. Every line is something that two machines
+# could answer differently: the last bit of a product and a sum, which of two zeros is the larger,
+# the sign of a computed NaN, a number of rows past 32 bits, and how each float is written.
+
+[app]
+title = "The same everywhere"
+
+[[source]]
+name = "rows"
+csv = "rows.csv"
+
+[[input]]
+name = "rate"
+slider = { min = 0.0, max = 5.0, step = 0.1, default = 1.1 }
+
+[[cell]]
+name = "computed"
+from = "rows"
+[[cell.step]]
+derive = { name = "line", expr = "x * $rate + 0.3" }
+[[cell.step]]
+derive = { name = "third", expr = "x / 3" }
+[[cell.step]]
+derive = { name = "rest", expr = "x % 0.7" }
+[[cell.step]]
+derive = { name = "whole", expr = "round(x)" }
+[[cell.step]]
+derive = { name = "upper", expr = "upper(name)" }
+[[cell.step]]
+limit = 5000000000
+
+[[cell]]
+name = "by_name"
+sql = """
+  select name, sum(line) as total, avg(line) as mean, min(x) as least, max(x) as most, count(*) as n
+  from computed group by name order by total desc limit 5000000000
+"""
+
+[[cell]]
+name = "total"
+from = "computed"
+[[cell.step]]
+group_by = { agg = [{ column = "line", agg = "sum", as = "t" }] }
+[[cell.step]]
+scalar = { column = "t" }
+
+[[cell]]
+name = "mean"
+from = "computed"
+[[cell.step]]
+filter = { column = "x", op = "lt", value = 1000000.0 }
+[[cell.step]]
+group_by = { agg = [{ column = "line", agg = "mean", as = "m" }] }
+[[cell.step]]
+scalar = { column = "m" }
+
+[[cell]]
+name = "not_a_number"
+from = "computed"
+[[cell.step]]
+derive = { name = "nan", expr = "x * 1e308 * 1e308 - x * 1e308 * 1e308" }
+[[cell.step]]
+scalar = { column = "nan", row = 1 }
+
+[[cell]]
+name = "beyond"
+from = "computed"
+[[cell.step]]
+scalar = { column = "x", row = 5000000000 }
+
+[[pane]]
+cell = "computed"
+table = {}
+
+[[pane]]
+cell = "by_name"
+table = {}
+
+[[pane]]
+cell = "total"
+metric = { label = "Compact", format = "compact" }
+
+[[pane]]
+cell = "mean"
+metric = { label = "In full", target = 7.7 }
+
+[[pane]]
+cell = "not_a_number"
+metric = { label = "NaN" }
+
+[[pane]]
+cell = "beyond"
+metric = { label = "A row past the end" }
+
+[[pane]]
+cell = "rows"
+line = { x_column = "at", y_column = "x" }

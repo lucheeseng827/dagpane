@@ -67,6 +67,8 @@ pub mod source;
 
 pub use budget::{Budget, Footprint, SessionFootprint, SharedBaseline};
 pub use error::HostError;
-pub use host::{AppSlot, EvictReason, Eviction, Host, LiveSession, Reload, SessionLease};
+pub use host::{
+    AppSlot, Compiles, EvictReason, Eviction, Host, LiveSession, Opened, Reload, SessionLease,
+};
 pub use key::{manifest_digest, AppId, AppKey, Domain, InvalidAppId, InvalidDomain};
 pub use source::{normalise_host, AppSource, DirAppSource, ManifestBytes, MemAppSource};

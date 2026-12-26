@@ -52,6 +52,9 @@
 //! can hold in their head, which a three-valued truth table is not. [`Func::Coalesce`] is
 //! how you opt out, and it is the only function here that sees a null and keeps going.
 //!
+//! **A condition that filters is the exception**, and is SQL's: see [`Program::passes`]. The rows
+//! it drops cannot show that something was missing.
+//!
 //! An arithmetic result that does not exist is null too, not an error and not an infinity:
 //! division and remainder by zero, an `i64` that overflows, a comparison against a NaN.
 //! A page that prints `inf` is a bug report; a page that prints `—` is a missing value, which
@@ -1215,6 +1218,42 @@ impl Program {
     /// column, not a broken pane.
     pub fn eval(&self, row: &dyn Row) -> Value {
         eval(&self.code, row)
+    }
+
+    /// Whether this row passes, for an expression that is a condition: whether it is **true**, a
+    /// null being neither.
+    ///
+    /// Here `and`, `or` and `not` are SQL's, and not what [`Program::eval`] makes of them. A null
+    /// in a computed column is a gap a reader sees; a row that a filter dropped is not there to be
+    /// seen, so `region == 'eu' or amount > 5` has to keep a row of 6 whose region is missing.
+    /// Inside a comparison or a function a null is a null, as everywhere.
+    pub fn passes(&self, row: &dyn Row) -> bool {
+        truth(&self.code, row) == Some(true)
+    }
+}
+
+/// `code` as SQL's three-valued logic has it, `None` for its unknown.
+fn truth(code: &Code, row: &dyn Row) -> Option<bool> {
+    match code {
+        Code::Unary(UnOp::Not, a) => truth(a, row).map(|a| !a),
+        Code::Binary(BinOp::And, a, b) => match truth(a, row) {
+            Some(false) => Some(false),
+            a => match truth(b, row) {
+                Some(false) => Some(false),
+                b => a.and(b),
+            },
+        },
+        Code::Binary(BinOp::Or, a, b) => match truth(a, row) {
+            Some(true) => Some(true),
+            a => match truth(b, row) {
+                Some(true) => Some(true),
+                b => a.and(b),
+            },
+        },
+        other => match eval(other, row) {
+            Value::Bool { v } => Some(v),
+            _ => None,
+        },
     }
 }
 

@@ -2,7 +2,8 @@
 
 # dagpane
 
-**Turn a CSV into a live dashboard with one command. Every click updates only what it affects.**
+**A live dashboard over the data you already have: files, buckets, Postgres, MySQL, HTTP and change
+feeds. Every click updates only what it affects.**
 
 [![A dagpane dashboard of 600 sales: headline numbers, revenue by region as bars, a trend over time and the largest rows, beside a region dropdown, a minimum amount slider and a saved view.](docs/images/dashboard.png)](docs/images/dashboard.png)
 
@@ -14,7 +15,7 @@
 [![Images](https://img.shields.io/github/actions/workflow/status/lucheeseng827/dagpane/docker.yml?label=images)](https://github.com/lucheeseng827/dagpane/actions/workflows/docker.yml)
 [![Docker pulls](https://img.shields.io/docker/pulls/mancube/dagpane)](https://hub.docker.com/r/mancube/dagpane)
 [![Image size](https://img.shields.io/docker/image-size/mancube/dagpane?sort=semver&label=image)](https://hub.docker.com/r/mancube/dagpane)
-[![Platforms](https://img.shields.io/badge/platform-linux%2Famd64-informational)](https://hub.docker.com/r/mancube/dagpane)
+[![Platforms](https://img.shields.io/badge/platform-linux%2Famd64%20%7C%20linux%2Farm64-informational)](https://hub.docker.com/r/mancube/dagpane)
 
 [Documentation](https://dagpane.mancube.net/docs/) · [Live demo](https://dagpane.mancube.net/#pass) · [Example apps](examples/README.md) · [Changelog](CHANGELOG.md)
 
@@ -22,26 +23,34 @@
 
 ```sh
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/app" -w /app \
-  mancube/dagpane:0.4.1 new dash --from sales.csv
+  mancube/dagpane:0.5.0 new dash --from sales.csv
 docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
-  mancube/dagpane:0.4.1 serve /app/dash/app.toml --origin http://localhost:8787
+  mancube/dagpane:0.5.0 serve /app/dash/app.toml --origin http://localhost:8787
 ```
 
-Open http://localhost:8787. The current release is **0.4.1**, for `linux/amd64`
+Open http://localhost:8787. The current release is **0.5.0**
 ([more on the image](#in-a-container)).
 
 ## What you can do with it
 
-* **Start from your data.** `dagpane new` reads a CSV and picks the controls, headline numbers,
-  breakdown and trend. `dagpane run --watch` shows each save in the open page.
+* **Start from your data.** `dagpane new` reads a CSV, JSON or Parquet file and picks the
+  controls, headline numbers, breakdown and trend. `dagpane run --watch` shows each save in the
+  open page.
 * **Describe the page in one TOML file**, with simple steps or SQL for the calculations, and
   JavaScript for any chart you want to draw yourself.
+* **Draw it in one line.** `chart = { kind = "line", x = "day", y = "revenue", by = "region" }` is a line
+  for each region, with axes, a legend, a tooltip and a table behind it. Another `kind` is another of
+  [twenty charts](#twenty-charts), and one more word changes how it looks.
+* **Filter by clicking.** `on_click = "regions"` on a pane, and clicking a bar, a slice or a point picks
+  it for the whole page. Pick several values or a range of days, with the choices read from the data,
+  and save what a pane shows as CSV.
 * **Open on the numbers that matter.** Named views, progress to a target, and what moved since
   each viewer last looked.
 * **Let viewers make it theirs.** Theme, layout, sections or tabs, saved views, a phone layout,
   shareable links and print to PDF.
-* **Keep it current.** Scheduled refresh from CSV and Parquet, and from HTTP, Postgres and
-  S3-compatible buckets when built with those features. Every pane shows its data's age.
+* **Keep it current.** Any source can be checked on a schedule, and only the panes whose numbers
+  moved are sent. Every pane shows its data's age. With several replicas, one worker does the
+  reading for all of them.
 * **Know what a click costs.** `dagpane explain` prints which cells run and which panes are sent,
   before you deploy.
 * **Publish it your way.** One dashboard or a folder of them from one process, sign-in with your
@@ -50,6 +59,113 @@ Open http://localhost:8787. The current release is **0.4.1**, for `linux/amd64`
 | Rearrange, resize and recolour | On a phone |
 |---|---|
 | [![The Customize drawer beside a dashboard filtered to one region: theme, density, accent, sections and each pane's width, height and order.](docs/images/dashboard-customize.png)](docs/images/dashboard-customize.png) | [<img src="docs/images/dashboard-phone.png" width="240" alt="The same dashboard on a phone: one column, headline numbers first, filters folded into one line.">](docs/images/dashboard-phone.png) |
+
+### Twenty charts
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/charts-dark.png">
+  <img src="docs/images/charts.png" alt="Twenty small charts: line, area, stacked area, column, stacked column, combo, calendar, bar, radar, histogram, scatter, heatmap, pie, donut, radial, gauge, treemap, waterfall, funnel and sankey.">
+</picture>
+
+Each is a cell that makes a small table and one line that draws it, and `dagpane check` refuses a line
+that cannot be drawn and says what to write. They are one app to copy from,
+[`examples/apps/24-chart-gallery.toml`](examples/apps/24-chart-gallery.toml), and
+[Charts](docs/CHARTS.md) is the guide: which one to use, what each misleads about, and every word that
+changes one.
+
+## What it reads
+
+A dashboard names its sources in the same TOML file:
+
+| Your data is in | You write | What it reads |
+|---|---|---|
+| a file | `file = { path = "events.ndjson.gz" }` | CSV, JSON, NDJSON or Parquet; CSV and JSON may be gzip or zstd |
+| a bucket | `bucket = { uri = "s3://acme-lake/orders/", match = "*.parquet", credentials = "ambient" }` | the same formats from S3 and what speaks its protocol, Google Cloud Storage (`gs://`) or Azure Blob: the newest object, or all of them as one table |
+| Postgres, MySQL or MariaDB | `sql = { dsn_env = "DATABASE_URL", query = "select …" }` | one query, read-only, over TLS when the connection string asks for it |
+| an HTTP API | `http = { url = "https://api.example.com/orders", format = "json", records = "data.items" }` | CSV, JSON or Parquet, with a token or a key header from the environment; `pages` reads an API that answers a page at a time to its end |
+| a change feed | `changes = { preset = "debezium-postgres", key = ["id"] }`, beside any of these | what Debezium or AWS DMS wrote, as the table it describes |
+
+Add `refresh_secs = 60` and it is checked every minute while somebody is looking, or at all hours
+by [a worker](#one-worker-reads-for-every-replica). Files work in every build; the other three are
+in the container image, and in a binary built with
+`cargo build --release -p dagpane-cli --features http,sql,bucket`, which takes Rust 1.88 where a
+plain build takes 1.85.
+
+dagpane only reads. It writes to nobody's table, captures no changes of its own, and holds each
+source whole in memory, so point it at a mart or a query and not at a raw event log.
+[docs/DATA-SOURCES.md](docs/DATA-SOURCES.md) has a recipe for each place data usually is, with the
+keys and the limits.
+
+## Running it in a cluster
+
+Every replica is the same and none knows of the others, so a page that loses one reconnects to
+another and keeps its filters. With the Helm chart, from a checkout of this repository:
+
+```sh
+helm install sales deploy/helm/dagpane \
+  --set 'origins={https://sales.example.com}' \
+  --set-file 'manifests.sales\.toml=sales.toml'
+```
+
+`origins` is the address people will type. If the manifest reads a small file, `csv = "sales.csv"`,
+send that too: `--set-file 'files.sales\.csv=sales.csv'` puts it beside the manifest. Anything near a
+megabyte belongs in a bucket or a database. One release can also serve a directory of dashboards,
+each at its own name. [deploy/](deploy) has the chart, with what else it takes, and a compose file
+for one machine. [OPERATIONS.md](OPERATIONS.md) is how to run it anywhere else.
+
+### One worker reads for every replica
+
+On its own, each replica reads every source for itself, and only while somebody is looking. Put a
+store between them, and a worker reads each source once an interval for all of them, day and night:
+
+```sh
+dagpane worker sales.toml --snapshots s3://acme-dash/prod
+dagpane serve  sales.toml --snapshots s3://acme-dash/prod --origin https://sales.example.com
+```
+
+Run any number of each. On one machine, give the worker an `--admin-port` of its own, since both would
+open 9787. The store is a prefix of an S3 bucket, with its region in `AWS_REGION` and the credentials
+of wherever each process runs, or an existing directory that they all mount. In the chart it is
+`worker.enabled=true` and `snapshots.store=s3://acme-dash/prod`. An open page shows newer rows within
+30 seconds of a worker publishing them, or within `refresh_secs` where that is less.
+
+* **The replicas need no way to your database**, and none of its credentials. The worker has them,
+  and the replicas read the store.
+* **When a source fails**, its last rows stay on the page, which says since when and why. A replica
+  that starts meanwhile shows them too.
+* **When a worker goes**, another takes its sources over: within about 15 seconds if it was told to
+  stop, within a minute or so if it was killed. Two is enough to have one standing by.
+* **When the store fails**, the replicas keep the rows they hold, and their pages say that the
+  refresh is failing. One that starts meanwhile has nothing to show until the store is back.
+* **Give each environment a prefix of its own.** A manifest that says `dsn_env = "DATABASE_URL"` is
+  the same source in staging and in production, and on one prefix each would show the other's rows.
+
+What it does not do:
+
+* It pulls `http`, `sql` and `bucket` sources. A file is read by whoever serves the page.
+* Every replica still holds its app's rows in memory. The reads are shared, and the memory is not.
+* It is not a general scheduler. It runs no transformations, and writes to its own store and never
+  to a table of yours. `dagpane worker --once` reads everything once and exits, for a scheduler you
+  already have. Give each source a `refresh_secs` even then: a replica looks for newer rows only of
+  a source that has one.
+
+[ADR-0014](docs/adr/0014-one-worker-reads-and-every-replica-reads-what-it-published.md) has how the
+workers share the sources out, and [the chart's README](deploy/helm/dagpane/README.md#a-worker) the
+permissions each side needs.
+
+### Metrics
+
+They are on the probe port, not on the port people open:
+
+```console
+$ curl -s localhost:9787/metrics | grep -E '^dagpane_source_(failing|rows)'
+dagpane_source_failing{app="sales",source="sales"} 0
+dagpane_source_rows{app="sales",source="sales"} 600
+```
+
+Connections, passes and their duration, refusals, and for each source whether it is failing and how
+old its rows are. [monitoring/](monitoring) has Prometheus alerts and a Grafana dashboard that read
+them. That port has no sign-in and names your apps, so do not publish it.
 
 ## How it works
 
@@ -126,12 +242,12 @@ One static binary. No Python, no Node, no package manager, no build step for the
 ## Start here
 
 **Building one of your own** is two commands: `dagpane new dash --from your.csv` writes a
-working dashboard chosen from the CSV's columns, and `dagpane run dash/app.toml --watch` serves
+working dashboard chosen from the file's columns, and `dagpane run dash/app.toml --watch` serves
 it and shows every save in the open page, keeping the viewer's filters and layout. A save
 that does not compile keeps the last good version up. `docs/CUSTOMISING.md` has both.
 
 ```console
-$ cargo install --path crates/cli          # or run it out of the workspace
+$ cargo install --locked --path crates/cli # or run it out of the workspace
 $ dagpane check examples/sales.toml
 dagpane: Sales explorer — 11 cells (2 inputs, 8 computed), 7 panes
   1 data source(s) loaded at start-up and shared by every session
@@ -189,16 +305,18 @@ from anywhere else needs `--wasm` and the path to one.
 ## In a container
 
 ```sh
-docker pull mancube/dagpane:0.4.1
+docker pull mancube/dagpane:0.5.0
 
 # run these from the directory holding your app manifest and its data
-docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.4.1 check /app/your-app.toml
+docker run --rm -v "$PWD:/app:ro" mancube/dagpane:0.5.0 check /app/your-app.toml
 docker run --rm -p 8787:8787 -v "$PWD:/app:ro" \
-  mancube/dagpane:0.4.1 serve /app/your-app.toml --origin http://localhost:8787
+  mancube/dagpane:0.5.0 serve /app/your-app.toml --origin http://localhost:8787
 ```
 
 `scratch` plus one static musl binary: no shell, no package manager, no libc. The app is
-mounted rather than baked in, because there is nothing in the image to bake it into. `serve`
+mounted rather than baked in, because there is nothing in the image to bake it into. It runs as
+user 65532 and not as root, so what you mount has to be readable by that user; for files only you
+can read, add `--user "$(id -u):$(id -g)"`. `serve`
 binds every interface, which is what a container needs, and `--origin` names the origin the
 browser sends — the address you type, here `http://localhost:8787` — in place of the bound
 address, which no browser sends. Behind a proxy, pass the name your users type instead,
@@ -212,11 +330,17 @@ this in full.
 they arrived in 0.2.0 — so it serves only as `run --host 0.0.0.0`, which allows only the
 origin `http(s)://0.0.0.0:8787`. A browser at `http://localhost:8787` gets the page and a
 refused socket: dead controls, and nothing in the log, unless a proxy in front allowlists
-`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.4.1 and replace
+`Origin` and rewrites it to that address (`OPERATIONS.md`). Pull 0.5.0 and replace
 `run --host 0.0.0.0` with the `serve … --origin` line above.
 
-`linux/amd64` only. The build pins the `x86_64-unknown-linux-musl` target, and an `arm64`
-manifest carrying an `x86_64` binary would advertise a container that cannot start.
+**What is in it.** The `http`, `sql` and `bucket` sources are compiled in, which a plain
+`cargo build` leaves out. Compiled in is not switched on: a request goes out only for a source
+your manifest names. For an image that holds no network client at all, build your own:
+`docker build --build-arg FEATURES= -t dagpane:offline .`
+([ADR-0016](docs/adr/0016-metrics-are-asked-for-and-never-sent.md)).
+
+It is built for `linux/amd64` and `linux/arm64`, each on its own architecture. Any other platform
+fails the build, because an image that carries another machine's binary is one that cannot start.
 
 `docs/DOCKERHUB.md` is the image overview, and the same text is the description on Docker
 Hub. The image is built and pushed from this repository on the release tag, so it is made
@@ -480,20 +604,20 @@ Three things are worth knowing before you rely on any of it:
   leaderboards `group_by` first, which puts the sort on a derived column of an already-reduced
   frame — none of the twenty bundled apps met the conditions until one was written to.
 
-Closed means small. `with`, `union`, `having`, `distinct`, window functions, subqueries,
+Closed means small. `with`, `union`, `distinct`, window functions, subqueries,
 `right` and `full` joins, `cast` and `like` are refused **by name**, with what to write
 instead where there is something:
 
 ```console
 $ dagpane check app.toml
-dagpane: app.toml: cell `out`: `having` is not supported; filter the grouped cell in a
-  second cell instead
-  line 4: group by region having n > 1
-                          ^
+dagpane: app.toml: cell `out`: `distinct` is not supported; `group by` the columns you want
+  distinct and select them
+  line 1: select distinct region from sales
+                 ^
 ```
 
 An author who knows SQL will hit those edges. The dialect is `select`, `from`, one `join`,
-`where`, `group by`, `order by` and `limit`, with `case`, `between`, `in`, `is null` and `||`
+`where`, `group by`, `having`, `order by` and `limit`, with `case`, `between`, `in`, `is null` and `||`
 desugared into the expression language — and `examples/apps/18-team-load.toml` is a whole app
 written in it.
 
@@ -529,10 +653,10 @@ runtime and no `unsafe`, and it can be embedded without any of the rest of this.
 
 ## Worked examples
 
-`examples/README.md` is nineteen running apps grouped by who asks the question — analyst, data
-engineer, devops, manager — with the real `explain` output for each and an honest list of when
-*not* to reach for this. Each one teaches a distinct mechanic rather than holding a different
-dataset.
+`examples/README.md` is twenty-three running apps grouped by who asks the question — analyst, data
+engineer, devops, manager, support — with the real `explain` output for each and an honest list
+of when *not* to reach for this. Each one teaches a distinct mechanic rather than holding a
+different dataset.
 
 ```console
 $ dagpane explain examples/apps/06-data-quality.toml --set sla_only=true
@@ -551,10 +675,11 @@ Two more paths live there, and both are about where the data comes from:
   `refresh_secs` is re-read by the running server, but a bucket snapshot carries the manifest
   beside the data, and a new app is a deploy: following a bucket means `sync → compile → swap →
   restart`; `serve.sh` is that loop, with `check` in front of the swap so a snapshot that will
-  not compile never reaches a viewer.
+  not compile never reaches a viewer. When only the data is in the bucket, a `bucket` source
+  reads it and none of this is needed.
 
-`python3 examples/tools/verify.py` compiles all twenty-one manifests in `examples/` and asserts
-each one both skips work and repaints something. It runs in CI, and it earned its place
+`python3 examples/tools/verify.py` compiles the twenty-six apps in `examples/` and asserts each
+one both skips work and repaints something. It runs in CI, and it earned its place
 immediately — three apps had a checkbox written with a literal instead of a `param`, which
 compiles, renders, and never skips.
 
@@ -591,9 +716,9 @@ in production, so they are stated here too:
 * **`dagpane run` is a laptop; `dagpane serve` is a replica.** Same app, and every default
   they disagree about is one the other would get wrong. `serve` binds every interface, takes
   the origins you publish at with `--origin` (which is what makes the paragraph above
-  tractable in a container), answers `/healthz` and `/readyz` on a port you do not publish,
-  and **drains before it stops**: unready first, then a wait for the load balancer to notice,
-  then stop accepting. `SIGTERM` and `SIGINT` both stop every mode gracefully. ADR-0009.
+  tractable in a container), answers `/healthz`, `/readyz` and `/metrics` on a port you do not
+  publish, and **drains before it stops**: unready first, then a wait for the load balancer to
+  notice, then stop accepting. `SIGTERM` and `SIGINT` both stop every mode gracefully. ADR-0009.
 * **A dropped socket comes back on its own.** The page retries with a capped, jittered
   backoff and returns to the view it left, because it carries its own control values. The
   server pings every 25 s so that a viewer who is only *reading* is not reaped by a proxy's
@@ -626,13 +751,14 @@ in production, so they are stated here too:
   refuses a lock to it: the call a token issuer must make when it mints, and a runtime again
   when a locked session opens. Nothing in this repository issues tokens yet, so nothing calls
   it yet.
-* **Replicas of one app each hold that app's data.** Nothing is shared across them — N
-  replicas is N × the sources. `dagpane host` is the one that amortises, and it amortises
-  across *apps* in one process. Neither has been measured; ROADMAP §7.
+* **Replicas of one app each hold that app's data**, so in memory N replicas is N × the
+  sources. The reads need not be: with `--snapshots`, a `dagpane worker` reads each source
+  once for all of them, ADR-0014. `dagpane host` is the one that amortises memory, and it does
+  so across *apps* in one process. `BENCHMARKS.md` measures that; ROADMAP §7.
 
 ## How it is checked
 
-878 tests. The one that decides whether any of the above is true is
+1,413 tests. The one that decides whether any of the above is true is
 `crates/core/tests/oracle.rs`.
 
 Every other test asserts a *count*, and a count asserted on a graph the author drew is a
@@ -662,35 +788,40 @@ model, and `BENCHMARKS.md` every measurement with the machine and command behind
 ```
 crates/core    the engine. pure: no I/O, no async, no clock, no unsafe. one dependency.
 crates/frame-arrow  the Arrow backend behind the Frame seam. same digest, less memory.
-crates/connect where a source's rows come from: a file, a URL, or a read-only SQL query.
-               the only crate with a network client, and both are off by default.
+crates/connect where a source's rows come from: a file, a URL, a read-only SQL query or a
+               bucket. also the store of snapshots a worker writes and replicas read. the only
+               crate with a network client, and each is off by default.
 crates/app     widgets, panes, the patch, the manifest compiler. no sockets.
 crates/host    many apps in one process, keyed by (app, manifest digest). no sockets either.
 crates/auth    the front door: an OIDC token against a JWKS file. no outbound request.
-crates/serve   axum, one session per connection, and the single-file client.
+crates/serve   axum, one session per connection, the single-file client, and the worker.
 crates/wasm    the engine and app model for wasm32, what `dagpane export` ships. five exports,
                no imports, and the tree's only `unsafe`, in `abi.rs`.
 crates/cli     the `dagpane` binary.
-examples/      nineteen worked apps by role, their data, and the gate that keeps them honest.
+examples/      twenty-three worked apps by role, their data, and the gate that keeps them honest.
                Also the Jupyter and object-storage paths. Start at examples/README.md.
+deploy/        a Helm chart for Kubernetes, and a compose file for one machine.
+monitoring/    Prometheus alerts with their tests, and a Grafana dashboard.
 docs/adr/      the decisions, and what breaks if you change them.
 docs/RUNBOOK.md  symptom first, when it is already broken. OPERATIONS.md is how to run it.
+docs/DATA-SOURCES.md  where your data is, and the source that reads it.
 docs/CUSTOMISING.md  every manifest option.
+docs/CHARTS.md the `chart` pane: every kind, key and colour, and what each chart misleads about.
 docs/PUBLIC-HTTPS.md  serving it on the internet, over TLS, behind an edge proxy.
 ```
 
 The dependency direction is `cli → serve → host → app → core`, and CI greps for it: `core`
 never depends on an async runtime, neither `app` nor `host` depends on a server, and nothing
-in a **default build** depends on an HTTP client or a database driver — `connect`'s two are
+in a **default build** depends on an HTTP client or a database driver — `connect`'s are
 `optional` and off, and CI checks what `cargo tree` resolves rather than what the manifest
-says. `ARCHITECTURE.md` §2 has the whole graph.
+says. The container image is built with them on. `ARCHITECTURE.md` §2 has the whole graph.
 
 ## Build and test
 
 ```sh
 cargo build --release                 # the `dagpane` binary
-cargo test --workspace                # default features: 878 tests
-cargo test -p dagpane-connect --features http,sql,bucket,parquet   # the sources' feature-gated tests too
+cargo test --workspace                # default features: 1,413 tests
+cargo test -p dagpane-connect --features http,sql,bucket,parquet,snapshots  # the feature-gated ones too
 cargo test -p dagpane-core            # the reactive semantics, no browser needed
 cargo test -p dagpane-serve --test socket   # the real wire, over a real socket
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
@@ -698,7 +829,8 @@ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 
 MSRV 1.85 for the workspace, and 1.82 for `dagpane-core` on its own — serde is the engine's
 only direct runtime dependency, and nothing it pulls in needs a newer toolchain. CI checks
-both rather than claiming them.
+both rather than claiming them. The `sql` and `bucket` features need 1.88, because their
+dependencies do; `cargo` refuses an older one and names them.
 
 ## Which tool for which job
 

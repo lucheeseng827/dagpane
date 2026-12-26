@@ -41,6 +41,18 @@ is the one that catches the most common production failure in this version.
 | the log says a connection was dropped | [§13](#13-the-log-says-a-connection-was-dropped) |
 | the log says a ping went unanswered | [§14](#14-the-log-says-a-ping-went-unanswered) |
 | dagpane host answers 404 for every app | [§15](#15-dagpane-host-answers-404-for-every-app) |
+| the database stopped the query | [§16](#16-the-database-stopped-the-query) |
+| a `sql` source does not connect, or is refused | [§17](#17-a-sql-source-does-not-connect) |
+| a variable is not set, or there are no credentials | [§18](#18-the-credentials-are-not-there) |
+| `Permission denied (os error 13)` on a file | [§19](#19-the-container-cannot-read-its-files) |
+| a `bucket` source finds nothing, or refuses the prefix | [§20](#20-a-bucket-source-finds-nothing-or-refuses-the-prefix) |
+| Prometheus has no metrics, or an alert on a source is odd | [§21](#21-prometheus-has-no-metrics) |
+| an app under `host` is too large, or keeps being evicted | [§22](#22-an-app-is-too-large-for-this-server) |
+| with `--snapshots`, a replica stays unready, or exits after two minutes | [§23](#23-a-replica-waits-for-its-first-snapshot) |
+| the log says no worker has checked a source since some time | [§24](#24-no-worker-has-checked-a-source) |
+| an app under `host` answers `503`, *cannot be shown yet* | [§25](#25-an-app-under-host-cannot-be-shown-yet) |
+| the worker says the store failed, or never gets ready | [§26](#26-the-worker-cannot-use-its-store) |
+| a worker runs, and the rows on the page do not change | [§27](#27-the-rows-do-not-change-though-a-worker-runs) |
 
 ---
 
@@ -159,9 +171,9 @@ Common ones:
 
 | message | meaning |
 |---|---|
-| `Address already in use (os error 98)` | something already holds that port |
+| `Address already in use (os error 98)` | something already holds that port. If it is 9787, that is the admin port, which `serve`, `host` and `worker` all open: two of them on one machine need an `--admin-port` each |
 | `Cannot assign requested address (os error 99)` | `--host` or `--bind` names an address this machine does not have |
-| `Permission denied (os error 13)` | a port below 1024 without the capability to bind it |
+| `Permission denied (os error 13)` | after an address: a port below 1024 without the capability to bind it. After a file's name: [§19](#19-the-container-cannot-read-its-files) |
 
 `dagpane` 0.1.1 and earlier print the URL before the bind is attempted, so their logs can show a
 URL and then this error, with nothing listening.
@@ -187,7 +199,7 @@ it exits non-zero on any problem, and it names the cause.
 **Causes and what they look like.**
 
 ```
-dagpane: app.toml: source `c`: gone.csv: gone.csv: No such file or directory (os error 2)
+dagpane: app.toml: source `c`: csv file gone.csv could not be reached: gone.csv: No such file or directory (os error 2)
 dagpane: app.toml: cell `s` reads `typo_here`, which is not an input or a cell
 dagpane: app.toml: pane `nope` shows `nope`, which is not a cell
 dagpane: app.toml: TOML parse error at line 3, column 9
@@ -198,7 +210,11 @@ dagpane: app.toml: TOML parse error at line 3, column 9
 | `source ...: No such file or directory` | a CSV the manifest names was not delivered | fix the sync; the manifest's paths resolve against **its own directory**, not the working directory |
 | `reads X, which is not an input or a cell` | a filter's `param` is misspelt, or names something declared *below* it | check spelling and ordering — an edge must already be declared at that point in the file |
 | `pane X shows Y, which is not a cell` | a pane names a cell that was renamed or removed | rename the pane's `cell` |
-| `TOML parse error at line N` | malformed manifest | the message points at the line |
+| `pane X: no column Y; the table here has …`, or `pane X: column Y is text, and a chart draws numbers` | a `chart` pane's column was dropped, renamed or emptied upstream. A chart's columns are checked before the app starts, and other panes' are not ([§4](#4-one-pane-shows-an-error-and-the-rest-of-the-page-is-fine)) | restore the column, or name the new one in the pane's `chart`. For one with no values in it yet, declare the source's columns |
+| `TOML parse error at line N` | malformed manifest | the message points at the line. Inside a `[[source]]` it gives the number and not the text, which may hold a credential |
+| `Permission denied (os error 13)` | the process may not read the manifest or a file it names | [§19](#19-the-container-cannot-read-its-files) |
+| a source that is a database, a bucket or a URL | it was read, and that failed | [§16](#16-the-database-stopped-the-query) to [§20](#20-a-bucket-source-finds-nothing-or-refuses-the-prefix) |
+| `--snapshots: … cannot be used`, `snapshots in … cannot work as configured`, `not every source of this app was published` | the store, or nobody filling it | [§26](#26-the-worker-cannot-use-its-store), [§23](#23-a-replica-waits-for-its-first-snapshot) |
 | `two panes are named X` | two panes resolved to the same id | a pane's id defaults to its cell name — give the second an explicit `id` |
 | a cycle, naming the loop | the graph is not a DAG | break the loop the message names |
 
@@ -214,22 +230,25 @@ cells below it hold one naming the cell that actually failed, and the pass finis
 column takes out the panes that depend on it — not the page, and not the control that will let
 you look at something else.
 
-**Confirm and find the cause** with `explain`, which names the column and lists the ones that
-are actually there:
+**Confirm and find the cause** by reading the pane, which names what is missing:
 
-```console
-$ dagpane explain app.toml --set ch=search
-    failed   scoped       no column `spend`; the table has `day`, `channel`, `campaign`,
-                          `impressions`, `clicks`, `signups`
-    failed   by_channel   upstream cell `scoped` failed: no column `spend`; the table has ...
+```
+no column `spend` to plot
 ```
 
-Read the **first** `failed` line. Everything below it is collateral, and says so.
+If it fails at one setting of a control and not at another, `dagpane explain app.toml --set
+NAME=VALUE` runs that interaction and marks the cells that failed. Read the **first** `failed`
+line. Everything below it is collateral, and says so.
 
 **Cause.** The data changed shape without the manifest changing: an upstream job dropped or
-renamed a column, or changed a type. Note that `dagpane check` **passes** in this state — it
-compiles the manifest and loads the sources, but it does not look inside a column. This is the
-gap in the promotion gate, and it is deliberate rather than an oversight.
+renamed a column that only a `table`, `metric`, `bar` or `line` pane asks for. Note that `dagpane
+check` **passes** in this state. It refuses a source that has lost a column one of the app's *steps*
+or a `chart` pane names, and does not look at what the other panes name. This is the gap in the
+promotion gate.
+
+A `chart` pane says the same kind of thing for what only the rows can show: two rows for one place, or
+one date that is not a date. The message names the row or the place, and for two rows the
+`group_by` that is missing.
 
 **Fix.** Restore the column upstream, or update the manifest to the new name and restart.
 
@@ -305,7 +324,9 @@ skipping work.
 ## 7. Killed during start-up, or looping on restart
 
 **Confirm.** Exit code 137, `OOMKilled` in a container status, or the kernel OOM killer in
-`dmesg`. Compare the container's memory limit against the total size of the CSVs.
+`dmesg`. Compare the container's memory limit against the total size of the CSVs, decompressed if
+they are gzip or zstd, and of what a `bucket` source with `select = "all"` keeps: up to its
+`max_bytes`, 256 MB unless it says otherwise.
 
 **Cause.** **Memory amplifies about seventeen times** over the CSV on disk — a 37.8 MB file
 becomes roughly 637 MB resident. Sources load whole, at start-up, so the peak is during
@@ -313,7 +334,8 @@ start-up, which is why this reads as a crash loop rather than a slow leak.
 
 **Fix.** Raise the limit to at least 20× the total CSV size, plus headroom. If that is not
 available, reduce the data — aggregate upstream, or split one app into several over smaller
-sources.
+sources. A `dagpane worker` that is killed like this holds up to `--parallel` sources at once, 4 by
+default: lower that first.
 
 **Prevent.** Size against RSS rather than file size, and alert on RSS. The `frame-arrow`
 backend cuts this by roughly 40%; `BENCHMARKS.md` has the per-representation figures and
@@ -334,6 +356,10 @@ If the file is newer than the process, the process is serving the older data —
 source is scheduled, which `dagpane check app.toml` says in one line per source
 (`sales: re-read every 300 s …`).
 
+If the process was started with `--snapshots`, a worker reads its `http`, `sql` and `bucket` sources
+for it: for one of those go to [§27](#27-the-rows-do-not-change-though-a-worker-runs). A `csv` or
+`file` source it still reads itself, and what follows holds.
+
 **Cause.** One of two, and the console says which.
 
 * **The source names no `refresh_secs`.** Not a bug: it was read when the app compiled and
@@ -344,6 +370,10 @@ source is scheduled, which `dagpane check app.toml` says in one line per source
   and the line names the column and the columns the app holds. (A column *added* upstream is
   not a refusal: the refresh drops it and says so.) A schedule also only runs while somebody is viewing the app; the first viewer
   after a quiet spell checks at once.
+
+Under `serve` and `host`, `/metrics` on the admin port says the same without the log:
+`dagpane_source_failing` is 1 for a source whose last check failed, and
+`time() - dagpane_source_data_timestamp_seconds` is the age of the rows on the page.
 
 **Fix.** For new rows in place, name `refresh_secs` on the source. For a refused change of
 columns, redeploy — the app was checked against the old shape. Otherwise restart the process;
@@ -612,8 +642,9 @@ dagpane: names     <app>.localhost — e.g. sales.localhost; any other name, a b
 ```
 
 A body that stops at `no app is served at sales.example.com`, with nothing after it, is a
-different problem: the name is one it answers, and there is no `sales.toml` — or the file's
-name is not a DNS label, which start-up reported as skipped. And do not wait for the stderr
+different problem: the name is one it answers, and there is no `sales.toml` — or this process may
+not read it ([§19](#19-the-container-cannot-read-its-files)), or the file's name is not a DNS
+label, which start-up reported as skipped. And do not wait for the stderr
 line: it is written once per domain, and at most 32 times per process for domains, addresses
 and bare names together, so on a process that has been up a while, or been probed, it may
 already have been spent. The body is the confirmation that does not run out.
@@ -659,6 +690,394 @@ process answers to — and gate the deploy on the upgrade probe at the hostname 
 
 ---
 
+## 16. The database stopped the query
+
+**Confirm.** At start-up the app does not come up. On a schedule the page keeps its old
+numbers, and stderr repeats, once an interval:
+
+```
+dagpane: refresh of live: orders — query on postgres://db.internal:5432/shop could not be reached: the database stopped the query after 30 s, the source's `timeout_secs`; make the query cheaper, or raise `timeout_secs`; keeping the rows it had
+```
+
+With a worker, that line is in the worker's log, once and not at every interval, and the database is
+asked by the worker alone: `dagpane: live: orders — query on …; its readers keep the rows of …`.
+
+**Cause.** A `sql` source's statement has 30 seconds, unless its `timeout_secs` says otherwise.
+dagpane 0.4.1 had no limit, so a query that has always been slow shows up on the day of the
+upgrade. An app that is starting asks twice, for the version and for the rows, so it takes up
+to twice the limit to give up.
+
+**Fix.** Time the query as the role dagpane uses, both as it is and inside a count, which is
+how a schedule asks whether anything moved:
+
+```sql
+\timing on
+select count(*) from (<your query>) as q;
+```
+
+If it is meant to take that long, set `timeout_secs = 120` on the source. If it is not,
+aggregate it into a table on a schedule of the database's own, and point the source at that.
+
+**Prevent.** `dagpane check` runs the query with the same limit, so run it against the real
+database before the deploy.
+
+---
+
+## 17. A `sql` source does not connect
+
+**Confirm.** `dagpane check app.toml`, from where the process runs and with its environment: the
+worker's, if there is one. The end of the line says which of these it is:
+
+| message | cause | fix |
+|---|---|---|
+| `error connecting to server: Connection refused (os error 111)` | nothing listens at that host and port | check both; they are in the message, and the password is not |
+| `error connecting to server: connection timed out`, `no connection within 10 s` | a firewall or a security group drops it, or something accepts it and never answers | open the path. `connect_timeout=` in the connection string changes the 10 seconds |
+| `this connection was not encrypted, and a managed Postgres takes no other` | the server refuses plaintext | add `sslmode=require` to the connection string |
+| `the server's certificate is not signed by a public authority` | it is signed by the provider's own, as RDS's and Cloud SQL's are | download that bundle and name it: `ca_file = "rds-ca.pem"` |
+| `the server's certificate is for another host` | the name you connect by is not one it was issued for: an address, a tunnel, a CNAME | connect by a name the message lists |
+| `` `ca_file` names who an encrypted connection trusts, and the connection string … asks for a plaintext one `` | `ca_file` without `sslmode=require` | add it |
+| `password authentication failed for user "…"` | the wrong password, or a user that is not there | try the same string with `psql` |
+| `its password or user holds an @, which ends the password` | an `@` in the password | write it `%40` |
+| `` `sslrootcert` in the connection string is not read `` | the authority goes in the manifest, not in the string | `ca_file = "…"`, beside `dsn_env` |
+| ``the option `…` is not one dagpane takes`` | an option of `psql`'s that means nothing here, `gssencmode` for one | take it out |
+| `the query writes, and a source only reads` | the query calls something that writes, `nextval` for one | take it out. Every query runs in a read-only transaction |
+
+There is no way to connect without checking the certificate, and `sslmode=require` checks it
+here where `psql` would not. So a string that works in `psql` can be refused by dagpane, and
+the message says what is missing.
+
+---
+
+## 18. The credentials are not there
+
+**Confirm.** One of two shapes. A variable the manifest names is not set:
+
+```
+dagpane: app.toml: source `orders`: query on the postgres database `DATABASE_URL` names cannot work as configured: `dsn_env` names the environment variable `DATABASE_URL`, and it is not set (or is empty) in this process
+```
+
+or a `bucket` source with `credentials = "ambient"` looked everywhere and found nothing:
+
+```
+… cannot work as configured: no credentials from where this runs: the environment: `AWS_ACCESS_KEY_ID` is not set; web identity: `AWS_WEB_IDENTITY_TOKEN_FILE` is not set; the container: neither `AWS_CONTAINER_CREDENTIALS_FULL_URI` nor `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI` is set; instance metadata: turned off by `AWS_EC2_METADATA_DISABLED`
+```
+
+**Cause.** *In this process* is the part to read. The variable is set in your shell and not in
+the unit, the container or the pod. For the second, each clause is one place that was tried. With a
+worker it is the worker that needs what the sources ask for, and a replica never looks at it. What a
+replica needs is a way into the store: [§26](#26-the-worker-cannot-use-its-store).
+
+**Fix.** For a variable: `docker run -e DATABASE_URL` passes yours through, `EnvironmentFile=`
+does it for systemd, `envFrom` for a pod. A process keeps the environment it started with, so
+restart it. For a role, find the clause that should have worked:
+
+* **On EKS** it is *web identity*. Not set means the pod's service account has no role
+  annotation, or the pod is older than the annotation: delete the pod.
+* **On ECS** it is *the container*. Not set means the task has no task role. The *execution*
+  role is another one, and does not count.
+* **On EC2** it is *instance metadata*. The instance has no role, or this is a container and
+  the instance's metadata hop limit is 1: set it to 2.
+
+If a place is set up and fails, that is the error you get, and the next is not tried.
+
+---
+
+## 19. The container cannot read its files
+
+**Confirm.** The container stops at once, naming a file that is there:
+
+```
+dagpane: /app/sales.toml: Permission denied (os error 13)
+```
+
+It can be a data file instead. Under `host` it can be a directory it may not list:
+
+```
+dagpane: cannot list /app: Permission denied (os error 13)
+```
+
+Or `host` starts, lists the app, and answers `404` with `no app is served at sales.localhost` when
+somebody opens it. That is a manifest it may list and not read, and it says so as it starts:
+
+```
+dagpane: warning — cannot read /app/sales.toml: Permission denied (os error 13)
+```
+
+If the line is about *the store*, the process is a worker that may not write to its directory:
+[§26](#26-the-worker-cannot-use-its-store).
+
+**Cause.** The image runs as user 65532. Up to 0.4.1 it ran as root, which reads anything.
+`ls -ln` on what you mount shows an owner that is not 65532 and no `r` for everybody else, or a
+directory with no `x`.
+
+**Fix.** Either of these, which keep the files as private as they are:
+
+```sh
+docker run --user "$(id -u):$(id -g)" …      # run as who owns them
+sudo chown -R 65532:65532 ./app              # or give them to the user it runs as
+```
+
+`chmod -R a+rX ./app` works too, and lets every user of the machine read them. Keep it for files that
+are no secret: rows often are one, and a manifest with a password in its `dsn` always is.
+
+In Kubernetes a Secret or a ConfigMap is readable as it comes. For a volume that is not, set
+`fsGroup` in the pod's `securityContext`.
+
+**Prevent.** Run `check` in the image, with the mount and the user you deploy, and not only on
+your machine:
+`docker run --rm -v "$PWD/app:/app:ro" mancube/dagpane:0.5.0 check /app/sales.toml`.
+
+---
+
+## 20. A bucket source finds nothing, or refuses the prefix
+
+**Confirm.** `dagpane check app.toml`. The message names the bucket, the prefix and one of
+these:
+
+| message | cause | fix |
+|---|---|---|
+| ``no object under the prefix matches `*.csv` `` | nothing there has that name, or it is all in a directory that begins with `_` or `.`, which is never read | list the prefix with the same credentials. To read a hidden directory, name it in the `uri` |
+| ``not ready: no `_SUCCESS` under the prefix`` | the source has `ready = "_SUCCESS"`, and the job has not written it | nothing, if the job is still running: the next refresh looks again. Otherwise ask why it did not finish |
+| ``is a Delta Lake table, and `select = "all"` would read the files in it as they lie`` | the prefix is a table, or holds one. Apache Iceberg is refused the same way | publish what the page needs as plain files, or read it with `sql` through an engine that knows the table |
+| ``is json where `mixed/a.csv` is csv; `select = "all"` reads objects of one format`` | two kinds of file under one prefix | narrow it with `match = "*.csv"` |
+| `over this source's limit of … bytes` | the objects selected are more than `max_bytes` | raise it, and the memory with it; or read fewer, with `last` or a narrower prefix |
+
+---
+
+## 21. Prometheus has no metrics
+
+**Confirm.** Ask the admin port, from where Prometheus runs:
+
+```console
+$ curl -s http://HOST:9787/metrics | head -3
+```
+
+| what you see | cause | fix |
+|---|---|---|
+| `404`, `not found` | that is the app's port. Metrics are on the admin port only | scrape 9787, or what `--admin-port` says |
+| nothing is listening | the process is `dagpane run` or `dagpane worker --once`, which have no admin port; or `--admin-bind` is `127.0.0.1` | use `serve`; bind it where Prometheus can reach it and nobody else can. For a CronJob, `monitoring/prometheus/worker-cronjob.yml` asks Kubernetes instead |
+| it answers here and not from Prometheus | a NetworkPolicy or a security group | let Prometheus in: `networkPolicy.adminFrom` in the Helm chart |
+| `dagpane_source_*` is there and does not move | nobody has the page open. A replica checks a source only while somebody does, and `dagpane_source_scheduled` is 0 | nothing. In an alert on a source, add `and dagpane_source_scheduled == 1`, as the shipped ones do |
+| a worker has no `dagpane_source_*` for a source | another worker holds it. `dagpane_worker_sources{state="elsewhere"}` counts those | scrape every worker |
+| no `dagpane_source_rows` for an app, under `host` | the app is not in memory: nobody has opened it yet, or it was evicted. After an eviction its counters stay, and so does `dagpane_source_last_check_timestamp_seconds` | nothing |
+| `app="other"` | more than 500 pairs of app and source in one process | split the apps over more processes |
+
+---
+
+## 22. An app is too large for this server
+
+**Confirm.** Under `dagpane host` the page is a `503`:
+
+```
+the app at big.example.com is too large for this server
+```
+
+and stderr has the two figures:
+
+```
+dagpane: big@3ff986327e3a837f holds 1441164 bytes and the budget is 1048576
+```
+
+An app that fits but not beside the others is let go instead, and compiled again when somebody
+next asks, which is slow for that viewer:
+
+```
+dagpane: evicted big@3ff986327e3a837f — OverBudget after 0 s idle, 1441164 byte(s) freed
+```
+
+**Cause.** The app's sources hold more than `--budget-mb` allows. If it fitted under 0.4.1,
+look for a `bucket` source with `select = "all"`: from 0.5.0 it keeps the objects it fetched
+beside the rows, up to its `max_bytes`, and the budget counts them. With `--snapshots` those objects
+are in the worker's memory instead, and only the rows count here.
+
+**Fix.** Raise `--budget-mb`, and the container's memory limit with it, or lower that source's
+`max_bytes`. `dagpane_resident_bytes` against `dagpane_budget_bytes` is how near it is, and
+`rate(dagpane_apps_evicted_total{reason="over_budget"}[1h])` above 0 for long says it is too
+small.
+
+---
+
+## 23. A replica waits for its first snapshot
+
+**Confirm.** `dagpane serve … --snapshots` is up, not ready, and says what it waits for:
+
+```console
+$ curl -s http://HOST:9787/readyz
+{"ready":false,"state":"starting","waiting_for":["orders"]}
+```
+
+After `--snapshots-wait-seconds`, 120 by default, it exits with 1 and its supervisor starts it
+again, so it can also look like a restart loop:
+
+```
+dagpane: app.toml: not every source of this app was published within 120 s: orders — no worker has published `orders` as this manifest describes it yet (key 063f19173011419016ade99601b40ac2, in bucket s3://acme-dash/prod); start `dagpane worker` with this manifest and the same `--snapshots`
+```
+
+**Cause.** The reason after the source's name says which:
+
+| message | cause | fix |
+|---|---|---|
+| `no worker has published … as this manifest describes it yet` | no worker runs; or it has another store, another prefix, or an older manifest; or it began the first read a few seconds ago | the check below |
+| `a worker is reading … for the first time` | nothing is wrong yet: the query takes that long | wait, or raise `--snapshots-wait-seconds` above what the query takes |
+| `no worker has read … yet`, and an error | the worker cannot read the source. The error is the worker's own | [§16](#16-the-database-stopped-the-query) to [§20](#20-a-bucket-source-finds-nothing-or-refuses-the-prefix), in the worker's environment |
+| `… is not published yet, or this process may not read it` | the bucket answered `403`, which S3 also does for a missing object when the role may not list | give the replica's role `s3:ListBucket` on the bucket, with no `s3:prefix` condition. If the message stays, `s3:GetObject` on the prefix is what is missing |
+| `its status names …, which is not in the store`, or `… is gone, or this process may not read it` | something other than the worker deleted the rows: a lifecycle rule that expires objects by age, or a person | the worker that holds the source reads it again within about 75 seconds. Take the rule away. If the second message stays, `s3:GetObject` on the prefix is what is missing |
+| anything else, such as `Connection refused` or `the store has not answered` | the store does not answer this process | [§26](#26-the-worker-cannot-use-its-store): the causes are the same for a replica |
+
+For the first, ask the worker which key it has for that source and which store it writes to:
+
+```console
+$ curl -s http://WORKER:9787/healthz | jq -r '.store, (.sources[] | "\(.app) \(.source) \(.key)")'
+bucket s3://acme-dash/prod
+sales orders 063f19173011419016ade99601b40ac2
+```
+
+* **The same of both**, and the worker's `/readyz` has the source in `awaiting`: it is still at its
+  first read, and its log says so when it is done.
+* **The same of both, and `/readyz` does not have it**: somebody has emptied the store, and the worker
+  finds out within 75 seconds. `dagpane worker … --once` fills it now.
+* **Another store**: the two `--snapshots` differ.
+* **Another key, or no such source**: the two manifests say different things of it. A manifest named
+  on the command line is read once, so restart the worker after an edit.
+
+**Prevent.** Start the worker first, and wait for its `/readyz`: it is `200` once every source has
+rows in the store.
+
+---
+
+## 24. No worker has checked a source
+
+**Confirm.** The page keeps its rows and says *refresh failing*, and the replica's log has:
+
+```
+dagpane: refresh of sales: orders — url https://feeds.example.com/orders.csv could not be reached: no worker has checked it since 2026-12-22 09:30:16 UTC; is `dagpane worker` running with this manifest?; keeping the rows it had
+```
+
+The replica did not try the address in that line. It is where the worker reads the source from.
+
+**Cause.** Each time a worker writes about a source, it says by when it will have written again:
+within three intervals and a minute, and four minutes at least. That time has passed. In the order
+to look:
+
+* **No worker is running**, or none has this source any more: a manifest was taken out of its
+  directory, or the worker was restarted with another one.
+* **The worker's manifest gives the source no `refresh_secs`** and the replica's does, as when it was
+  taken out and only the worker has been restarted. The replica is right: nobody will read it again.
+  Restart it with the manifest that the worker has.
+* **It runs and cannot write the store**: [§26](#26-the-worker-cannot-use-its-store).
+* **The clocks differ.** The replica compares the worker's promise with its own clock. If `date -u` on
+  the two machines is more than two minutes apart, that is the fault, and the rows are not late.
+
+**Fix.** Start the worker. Nothing else has to be touched: the pages follow within half a minute of
+its first read, and a replica that is restarted meanwhile opens on the same rows.
+
+**Prevent.** Run two workers, and load `monitoring/prometheus/worker.yml`, which alerts when there is
+none. With `--once` on a schedule no page will ever say this, because a run promises nothing about the
+next: alert on the job, with `worker-cronjob.yml`.
+
+---
+
+## 25. An app under host cannot be shown yet
+
+**Confirm.** The page is a `503` that asks again by itself every five seconds:
+
+```
+the app at sales.example.com cannot be shown yet: a source it reads has not been published. This page tries again by itself; the server log says which source and why
+```
+
+The log of `dagpane host` has the source, once for each reason:
+
+```
+dagpane: sales@e2434fbe2986b23a cannot be served yet: source `orders`: snapshots in bucket s3://acme-dash/prod could not be reached: no worker has published `orders` as this manifest describes it yet (key a7d86805a9380fb23b4df3c32a141dc7, in bucket s3://acme-dash/prod); start `dagpane worker` with this manifest and the same `--snapshots`
+```
+
+**Cause.** Usually somebody has just saved the manifest. A new or a changed source has no rows until
+the worker has read the directory again, within 15 seconds, and then the source. If it lasts longer
+than that, the end of the log line is one of the messages in
+[§23](#23-a-replica-waits-for-its-first-snapshot), and the fixes are the same. The other apps are not
+affected.
+
+**Fix.** Check that the worker was given the same directory, and look for the app in its log and in
+`manifests_refused` of its `/healthz`: a manifest that does not parse is reported there and nothing
+new is pulled for it.
+
+**Prevent.** Give the worker the new manifest before the host has it. `dagpane_requests_refused_total`
+with `reason="unpublished"` counts these pages, and `DagpaneAppUnpublished` is the alert on it.
+
+---
+
+## 26. The worker cannot use its store
+
+**Confirm.** The worker's log says so once, and it goes on trying:
+
+```
+dagpane: the store failed — directory /var/lib/dagpane/snapshots did not allow it: writing `v1/workers/035645910efbbc760260f32cd90df2b4/worker-64702eb1ee0b8dda`: Permission denied (os error 13); what is in it stays as it is, and the worker keeps trying
+```
+
+`dagpane_worker_store_errors_total` climbs, and `/readyz` is `503` with *a heartbeat of this worker*
+in `awaiting`: from the start, or 45 seconds after the store stopped answering. A replica with the
+same trouble keeps the rows it has and says *refresh failing*.
+
+**Cause.** The end of the line says which:
+
+| message | cause | fix |
+|---|---|---|
+| `Permission denied (os error 13)` | the worker runs as user 65532, or as the one you named with `--user`, and may not write there | `chown` the directory to that user: `65532:65532` without `--user`. For a shared volume in Kubernetes the [chart's README](../deploy/helm/dagpane/README.md#on-a-volume) says how, by kind |
+| `No space left on device (os error 28)` | the volume is too small for ten minutes of snapshots, which is how long a replaced one is kept | a larger volume. The worker deletes what it may and goes on by itself, in up to 25 minutes |
+| `there is no such directory`, and it exits | the path is wrong, or the volume is not mounted | mount it. The worker never makes the directory itself |
+| `HTTP 404, NoSuchBucket` | the bucket's name, or the address: without one it is Amazon's | the name, or `AWS_ENDPOINT_URL_S3` for a store that is not Amazon's |
+| `the bucket is in another region` | what it says | `AWS_REGION` |
+| `HTTP 403` after `writing`, `deleting` or `listing` | the role lacks `s3:PutObject`, `s3:DeleteObject`, or `s3:ListBucket` on the bucket itself | the policies in `OPERATIONS.md`, *The store* |
+| `HTTP 403` after a name that ends in `status.json` | the role lacks `s3:GetObject`; or the object is not there yet, and an `s3:prefix` condition on `s3:ListBucket` keeps S3 from saying so. Until that is mended, a source that has no snapshot never gets one | the same policies, with no condition |
+| `no credentials from where this runs` | the pod, task or machine has no role | [§18](#18-the-credentials-are-not-there) |
+
+`https` is required of an address that is not on this machine, and a worker that is given a plain
+`http` one stops and says so.
+
+**Fix.** As above. Nothing is lost and nothing has to be restarted, unless you changed the
+environment: the worker says `answers again`, and goes on.
+
+**Prevent.** Run `dagpane worker … --once` with the role and the mounts you deploy. It exits with 1 if
+a source could not be read or its rows could not be published.
+
+---
+
+## 27. The rows do not change though a worker runs
+
+**Confirm.** Ask the worker what it knows of the source, and compare with the page:
+
+```console
+$ curl -s http://WORKER:9787/healthz | jq '.sources[] | select(.source == "orders")'
+```
+
+With several workers, ask the one whose name is in `worker`: only the one that holds a source knows
+the rest. Then have the source read now, whatever the worker thinks of it. Run it where the worker
+runs, with the worker's environment:
+
+```console
+$ dagpane worker app.toml --snapshots s3://acme-dash/prod --once
+dagpane: once      1 source(s) of 1 app(s), into bucket s3://acme-dash/prod
+dagpane: app: orders — read in 0.4 s: 3 row(s), published already
+dagpane: done      1 source(s) read, and in bucket s3://acme-dash/prod
+```
+
+**Cause.**
+
+| what you see | cause | fix |
+|---|---|---|
+| `failing` is not `null` | the worker cannot read the source, and its log has the error | [§16](#16-the-database-stopped-the-query) to [§20](#20-a-bucket-source-finds-nothing-or-refuses-the-prefix). Once it is mended, the worker's next try may be five minutes off; `--once` does not wait |
+| `every_secs` is `null` | the source has no `refresh_secs`. It is read once, when a worker starts, and a replica never looks again | give it one |
+| `--once` says `published`, and the page follows | the source was not due yet; or it had moved and did not say so. A `sql` source with no `watch` says how many rows there are, and nothing more | name a `watch` column (`docs/DATA-SOURCES.md` §5) |
+| `--once` says `published already` | the source has the rows the page shows | look at whatever writes the source |
+| the replica's log says `its rows were refused` | a column the app holds is gone, or has another type. The worker publishes such rows with a warning, and does not count the source as failing; the replica keeps the old ones | redeploy the app for the new columns, or put the column back |
+| the key, or `.store`, is not the one the replica names | they have different manifests or different stores | [§23](#23-a-replica-waits-for-its-first-snapshot) |
+| the source is not in the list | it is a `csv`, `file` or `push` source, which a worker does not read | [§8](#8-the-numbers-are-stale) |
+
+A page also shows only what its viewer's controls select, and a refresh that moves none of its panes
+repaints nothing: [§12](#12-a-number-did-not-change-and-i-do-not-know-if-that-is-a-bug).
+
+---
+
 ## What to collect before escalating
 
 ```console
@@ -667,6 +1086,8 @@ $ dagpane check   /path/to/app.toml
 $ dagpane graph   /path/to/app.toml
 $ dagpane explain /path/to/app.toml --set <the control you touched>=<value> --json
 $ head -3 /path/to/each-source.csv && wc -l /path/to/each-source.csv
+$ curl -s http://HOST:9787/metrics           # serve, host and worker; names apps and sources, holds no rows
+$ curl -s http://WORKER:9787/healthz         # with a worker: which holds each source, and what failed
 ```
 
 Plus the process's start-up output, the bind address, whatever sits in front of it, and — if a

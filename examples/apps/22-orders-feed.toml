@@ -1,0 +1,99 @@
+# DATA ENGINEER — "which orders are still open, when all I am given is what changed?"
+#
+# The mechanic: a source that is not the table but the changes made to it. `orders_changes.ndjson`
+# has the shape a change-data-capture tool writes: a JSON object a line, one for every insert,
+# update and delete, in the envelope Debezium's Postgres connector puts round it. `changes` folds
+# it, and every cell below reads `orders` as the table those changes leave: one row an order, in
+# the columns the table had, a deleted order gone. No cell knows there was a feed.
+#
+# `refresh_secs` reads the file again every two seconds while somebody has the page open. Append
+# a change to it and watch the figures move; `examples/README.md` has a line to append.
+#
+# A real feed has one thing to check: Debezium writes a `numeric` column as base64 unless the
+# connector says `decimal.handling.mode=double`, and `amount` is summed here. (`string` makes it
+# text, and a `sum` over text is refused.)
+
+[app]
+title = "Open orders"
+subtitle = "An orders table, read from the changes made to it"
+
+[[source]]
+name = "orders"
+refresh_secs = 2
+file = { path = "../data/orders_changes.ndjson" }
+changes = { preset = "debezium-postgres", key = ["id"] }
+
+[[input]]
+name = "region"
+label = "Region"
+select = { options = ["all", "north", "south", "east", "west"], default = "all" }
+
+# The table as it stands, whatever region is chosen: the number to check against the database.
+[[cell]]
+name = "table_rows"
+from = "orders"
+[[cell.step]]
+count = true
+
+[[cell]]
+name = "scoped"
+from = "orders"
+[[cell.step]]
+filter = { column = "region", op = "eq", param = "region", skip_when = "all" }
+
+[[cell]]
+name = "open_orders"
+from = "scoped"
+[[cell.step]]
+filter = { column = "status", op = "ne", value = "delivered" }
+
+[[cell]]
+name = "open_count"
+from = "open_orders"
+[[cell.step]]
+count = true
+
+[[cell]]
+name = "open_value"
+from = "open_orders"
+[[cell.step]]
+group_by = { agg = [{ column = "amount", agg = "sum", as = "total" }] }
+[[cell.step]]
+scalar = { column = "total" }
+
+[[cell]]
+name = "by_status"
+from = "scoped"
+[[cell.step]]
+group_by = { by = ["status"], agg = [{ agg = "count", as = "orders" }] }
+[[cell.step]]
+sort = { column = "status" }
+
+# Newest first, by `id`, so an order that changes keeps its place in the table.
+[[cell]]
+name = "current_rows"
+from = "scoped"
+[[cell.step]]
+sort = { column = "id", descending = true }
+
+[[pane]]
+cell = "open_count"
+metric = { label = "Open orders" }
+
+[[pane]]
+cell = "open_value"
+metric = { label = "Value still open", decimals = 2 }
+
+[[pane]]
+cell = "table_rows"
+metric = { label = "Orders in the table" }
+
+[[pane]]
+cell = "by_status"
+title = "By status"
+bar = { label_column = "status", value_column = "orders" }
+
+[[pane]]
+cell = "current_rows"
+title = "The table, as it stands"
+table = { max_rows = 12 }

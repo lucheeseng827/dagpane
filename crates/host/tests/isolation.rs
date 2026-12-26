@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dagpane_core::Value;
-use dagpane_host::{AppId, AppKey, Budget, EvictReason, Footprint, Host, HostError, MemAppSource};
+use dagpane_host::{
+    AppId, AppKey, Budget, Compiles, EvictReason, Footprint, Host, HostError, MemAppSource, Opened,
+};
 
 /// A manifest with a CSV source, an input, a filtered cell and a metric. Parameterised by
 /// title only, so two parties can deploy byte-identical apps — the case that makes sharing
@@ -526,6 +528,66 @@ fn a_busy_host_never_sweeps_what_it_is_still_serving() {
     assert_eq!(host.resident().len(), 1);
 }
 
+// ── what an operator counts ───────────────────────────────────────────────────────────────
+
+#[test]
+fn compiles_and_evictions_are_counted_by_how_they_went_and_outlast_what_they_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let small = write_csv(dir.path(), "small.csv", 100);
+    let big = write_csv(dir.path(), "big.csv", 5_000);
+    let src = Arc::new(MemAppSource::new());
+    let publish = |name: &str, text: String| {
+        let id = AppId::parse(name).unwrap();
+        src.publish(&format!("{name}.example.com"), &id, text, dir.path());
+    };
+    publish("acme", manifest("one", &small));
+    publish("globex", manifest("one", &small));
+    publish("big", manifest("one", &big));
+    publish("unparsed", "[app]\ntitle = 3\n".to_string());
+    publish("uncompiled", manifest("one", "missing.csv"));
+
+    let probe = Host::new(src.clone(), budget());
+    let one = Footprint::of(&probe.open("acme.example.com").unwrap()).source_bytes;
+    // Room for one of the small ones, and idle at once.
+    let host = Host::new(src.clone(), Budget::new(one + one / 2, Duration::ZERO));
+    let compiles = |ok, failed| assert_eq!(host.compiles(), Compiles { ok, failed });
+    compiles(0, 0);
+
+    let first = host.open_slot("acme.example.com").unwrap();
+    assert!(first.compiled);
+    let again = host.open_slot("acme.example.com").unwrap();
+    assert!(!again.compiled, "it was resident");
+    assert!(Arc::ptr_eq(&first.slot, &again.slot));
+    compiles(1, 0);
+
+    // Three ways to be compiled for nothing, and one of never getting that far.
+    for refused in ["unparsed", "uncompiled", "big"] {
+        assert!(host.open(&format!("{refused}.example.com")).is_err());
+    }
+    compiles(1, 3);
+    assert!(host.open("nobody.example.com").is_err());
+    compiles(1, 3);
+
+    host.open("globex.example.com").unwrap();
+    assert_eq!(host.evicted(EvictReason::OverBudget), 1);
+    publish("globex", manifest("two", &small));
+    host.open("globex.example.com").unwrap();
+    assert_eq!(host.evicted(EvictReason::Redeployed), 1);
+    std::thread::sleep(Duration::from_millis(2));
+    host.sweep_idle();
+    assert_eq!(host.evicted(EvictReason::Idle), 1);
+    // Everything it counted is gone, and the counts are not.
+    assert!(host.resident().is_empty());
+    assert_eq!(host.evicted(EvictReason::OverBudget), 1);
+    compiles(3, 3);
+
+    assert!(
+        host.open_slot("acme.example.com").unwrap().compiled,
+        "admitted again, by a compile of its own"
+    );
+    compiles(4, 3);
+}
+
 // ── concurrency ───────────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -539,15 +601,18 @@ fn a_thundering_herd_of_first_opens_leaves_exactly_one_graph() {
     src.publish("acme.example.com", &a, &text, dir.path());
 
     let host = Arc::new(Host::new(src, budget()));
-    let apps: Vec<_> = std::thread::scope(|s| {
+    let opened: Vec<Opened> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..16)
             .map(|_| {
                 let host = host.clone();
-                s.spawn(move || host.open("acme.example.com").unwrap())
+                s.spawn(move || host.open_slot("acme.example.com").unwrap())
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    // However many of them compiled it, one of them admitted it.
+    assert_eq!(opened.iter().filter(|o| o.compiled).count(), 1);
+    let apps: Vec<_> = opened.into_iter().map(|o| o.slot.app.clone()).collect();
 
     // Several threads may have compiled — the compile is deliberately outside the lock — but
     // only one graph can be resident, and every caller must be holding that one.

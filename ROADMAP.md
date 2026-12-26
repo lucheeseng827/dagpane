@@ -1,6 +1,6 @@
 # dagpane — roadmap
 
-0.2.0 ships an engine that recomputes the cells an interaction reaches and prints which ones,
+What ships is an engine that recomputes the cells an interaction reaches and prints which ones,
 and the ways to put it in front of people: `run`, `serve` and `host` serve it, each with an
 optional front door, and `export` writes it out as static files that run it as WebAssembly.
 Each numbered item below began as something that engine did not do, ordered by what forces
@@ -55,6 +55,35 @@ something that worked on 0.1.1. In outline:
       a stop closes each socket with `1001`. A viewer's control values ride in the page's URL
       fragment, so a reload comes back to the same view with no session store. Item 1.
 - [x] Eight more ADRs, 0005 to 0012.
+
+## Since then — shipped
+
+`CHANGELOG.md` has every entry here too. What moved out of the items below, in outline:
+
+- [x] **A page whose data keeps changing**, the first eight boxes of item 8: every kind of
+      upstream change counted in CI, `explain --replace-source`, each pane's age and why a
+      refresh failed, `order_by`, a new column that is not a new shape, a warning where a version
+      check can be wrong, the workshop, and appends measured and decided (ADR-0013).
+- [x] **A dashboard somebody opens every morning**: `dagpane new` and `run --watch`, sections and
+      tabs, a theme, saved views, targets, what moved since a viewer last looked, a phone layout.
+- [x] **The data people already have.** JSON and compressed text wherever a CSV is read; a managed
+      Postgres, MySQL or MariaDB over TLS, its password outside the manifest; an API read page by page; a bucket read as the role the process
+      runs as, with its `key=value` directories as columns and only its new objects fetched; and
+      the change feeds that Debezium and AWS DMS write, read as the tables they describe
+      (ADR-0015).
+- [x] **The charts people know.** A `chart` pane draws a small table as any of twenty, from a line to a
+      sankey, in one line of the manifest, and what cannot be drawn truthfully is refused with the
+      reason (ADR-0017).
+- [x] **A page to explore.** Several values at once, a range of days, choices read from the data, a chart
+      that sets a control when it is clicked, and a CSV of what a pane shows.
+- [x] **A cluster to run it in.** `/metrics` on the probe port, with alerts and a Grafana
+      dashboard; an image for two architectures that is not root and can reach the data; a Helm
+      chart and a compose file (ADR-0016).
+- [x] **One reader for any number of replicas.** `dagpane worker` reads each `http`, `sql` and
+      `bucket` source once an interval, with somebody looking or nobody, and publishes the rows to
+      a bucket or a directory. `serve` and `host` read them there with `--snapshots`, and need no
+      way to the origin. Several workers share the sources out and stand by for each other
+      (ADR-0014).
 
 ---
 
@@ -453,7 +482,8 @@ This section used to open with four warnings. Three of them survive and one is n
   whole idea. DuckDB-Wasm is 34.25 MB and DataFusion 27 MiB; `dagpane-wasm` is **1.32 MiB raw,
   365 KiB gzipped** as 0.2.0 builds it, with the reactive engine, the nine verbs, the
   expression language, the manifest compiler and the CSV reader in it. `BENCHMARKS.md` has the
-  table and the method, and its 1.10 MiB and 318 KiB for this crate are from 2026-09-18.
+  table and the method, its 1.10 MiB and 318 KiB for this crate from 2026-09-18, and what the
+  crate weighs with the JSON reader and the fold of a change feed in it.
   The claim was only ever available to a client that stays a thin evaluator, and this is one.
 * **wasm32 caps at 4 GB**, and a browser may cap lower. Unchanged, and it is the reason
   `dagpane export` inlines its rows rather than pretending it can stream: an exported app is
@@ -556,7 +586,7 @@ network, at a price that is written down"**.
           because cutting below the data means the data crosses once.
 
         * **A server that serves a split has to hand the browser an engine** — new, and the
-          next thing to decide. `dagpane-serve` compiles `client.html` into the binary and
+          next thing to decide. `dagpane-serve` compiles the page into the binary and
           deliberately does **not** embed the 1.3 MiB wasm module: `crates/cli/src/export.rs`
           argues that embedding would make every `dagpane` a megabyte larger for a command
           most runs never call, and put the build of one crate inside the build of another.
@@ -647,9 +677,9 @@ In rough order of how much each adds against how much it risks the edge invarian
       refuses. `semi` and `anti` return `left.take_rows(…)` and allocate nothing but the hash
       map. `right` is `left` with the cells swapped; `full` is not built, and its one real
       decision is named in `How`'s documentation rather than guessed at.
-- [ ] **Expressions in a filter predicate.** `derive` then `filter` already says everything
-      a predicate expression would, at the cost of a named column. Worth doing only if
-      authors are visibly paying that cost.
+- [x] **Expressions in a filter predicate.** `filter = "region == 'eu' or amount >= $floor"`, and
+      `having` in a SQL cell. `derive` then `filter` said almost the same at the cost of a named
+      column; not quite, because a missing value on one side of an `or` lost the row.
 - [x] **SQL cells.** `sql = "select region, sum(amount) as revenue from sales where amount
       >= :min_amount group by region"` as a whole cell. ADR-0005 is the record; the two
       decisions are below.
@@ -857,7 +887,8 @@ The **cost** half is unchanged by it. Replicas of one app still each hold their 
 app's sources, so N replicas is N × the data; `dagpane host` is the thing that amortises, and it
 amortises across *apps* in one process rather than across replicas. That is now a measured
 statement rather than a structural one — see the ticked boxes above — but `serve` is not what
-measured it.
+measured it. What replicas can share since then is the *reading*: with a `dagpane worker` an origin
+is asked once an interval however many there are (ADR-0014). The memory is N × all the same.
 
 **Trigger: before any *general* performance claim appears in the README.** That is the whole
 rule, and the word `general` is load-bearing since `BENCHMARKS.md` exists. The README says
@@ -889,47 +920,19 @@ CI.
   another order differs in its last bits.
 * **Stopped the page following its data.** A column added upstream was a change of shape, the
   refresh was refused (ADR-0011 §3), the app kept the rows it had — and nothing on the page
-  said why. Since the boxes below, an added column is dropped and named, and a column gone or
+  said why. Since then, an added column is dropped and named, and a column gone or
   retyped is refused with the page saying so.
 * **And in every case that was read**, the whole source was read, parsed and weighed again,
   including the ones where no cell ran.
 
-**Trigger: met**, by the schedule shipping. The first eight boxes are what the next release is
-cut on; the last two are not.
+**Trigger: met**, by the schedule shipping. The eight boxes that measured this, and closed what
+could be closed, are done and are under *Since then — shipped* above. Two are left:
 
-- [x] **The probe, in the tree.** A test asserting each count over a bundled app, so the list
-      above becomes a table with a command beside it and CI fails when a count moves.
-      `crates/app/tests/churn.rs` over `examples/apps/21-orders-churn.toml`.
-- [x] **`dagpane explain --replace-source CELL=FILE`** — what swapping a source's rows costs,
-      in a terminal, through the same path a scheduled refresh takes. The data-side
-      counterpart of `--change-column`: a real file, not a synthetic nudge.
-- [x] **Freshness on the page.** When each source was last read, and — when a refresh was
-      refused or the source could not be reached — that the page is showing older rows, and
-      why. ADR-0011 listed this as not built. A refusal is its own code, `refused`, over the
-      socket (`freshness.rs`) and on the page in Chromium (`reconnect.mjs`).
-- [x] **`order_by` on a source**, so an export whose row order is not stable digests the same
-      from one read to the next. Opt-in: it is a sort per read. A reversed or interleaved
-      rewrite of the 20,000 orders now runs no cell and sends no pane (`churn.rs`), and
-      `dagpane check` warns when the key ties rows.
-- [x] **A new column is not a new shape.** New rows are projected onto the columns the app
-      was checked against; a column added upstream is ignored and reported, a reorder is
-      absorbed, and a column that is gone or retyped is refused as it is now. An added column,
-      or two swapped, now costs no cell and no pane (`churn.rs`); ADR-0011 §3 is amended.
-- [x] **A warning where a version check can be wrong**: a `sql` source on a schedule with no
-      `watch`, and an `http` source whose server sends no validator. `dagpane check` says the
-      first and a server logs the second, once per source.
-- [x] **A workshop under `examples/`**: one app, one script that changes its data the ways an
-      upstream team does, and for each the command, the counts and what the open page did —
-      the append included, as the limit it is. `examples/workshop/`, seven acts; every count
-      in its README is walked by `examples/tools/verify.py` in CI.
-- [x] **Appends, measured and decided.** What a tail costs at 20 thousand, 200 thousand and a
-      million rows, and an ADR choosing among chunked column digests, folding only the tail
-      into mergeable aggregates, and reading only the tail.
-      Measured in `BENCHMARKS.md` (read and pass about half each, weigh 6%); ADR-0013 reads the
-      tail first, folds it only behind the oracle, and declines chunked digests.
-- [ ] **Appends, built** — whatever that ADR chose. Not started, and not before the decision:
-      a cell whose value depends on its previous value is a change to what a pass *is*, and
-      the differential oracle has to be able to check it first.
+- [ ] **Appends, built** — what ADR-0013 chose: read only the tail, then fold it. Not started. The
+      fold waits for the differential oracle to be able to check it, because a cell whose value
+      depends on its previous value is a change to what a pass *is*.
+      Part of the read has gone by another route: a bucket source with `select = "all"` fetches
+      only the objects that are new. It still parses all of them.
 - [ ] **Parquet row groups that did not move are not decoded again.** Not started. Trigger: a
       scheduled source large enough that the read, not the pass, is what a viewer waits for.
 
@@ -945,3 +948,42 @@ cut on; the last two are not.
 * **A hosted cloud.** The two things that made this impossible have both shipped — a front
   door (item 1) and many apps in one process (`crates/host`) — so what is left is running the
   fleet, and that is not a change to this repository.
+
+The rest are things people expect a tool like this to have. Each is declined for a reason, and the
+trigger is what would change it; where nothing would, it says so.
+
+* **Capturing changes from a database**: a replication slot, a Kafka or SQS consumer. A slot whose
+  reader has stopped fills the database's disk, and a dashboard is stopped all the time. Debezium
+  and DMS capture; dagpane reads what they wrote (ADR-0015). **Trigger:** none for a slot. For a
+  queue, a tool people use that can write its changes to a topic and to no file.
+* **Reading an Iceberg or Delta table.** Which of its files are rows, and which rows have been
+  deleted, only its own metadata says, and a reader that is nearly right shows deleted rows as if
+  they were there. `select = "all"` refuses such a prefix instead. Publish a mart from it as plain
+  files, or ask the engine that owns it, over `sql` or `http`. **Trigger:** a reader
+  for the format in Rust that applies its deletes and brings neither an async runtime nor a cloud
+  SDK with it.
+* **A folded feed kept between reads**, so that only new changes are applied. A cell would then
+  depend on its own past, and nothing here could tell when it was wrong. **Trigger:** the oracle in
+  item 8's *Appends, built*; the two are one problem.
+* **A catalogue of connectors.** Snowflake, BigQuery, Salesforce and the rest are each a client, a
+  set of credentials and somebody to notice when the API changes. Most of them can export to a
+  bucket or answer over HTTP, and those are read already. **Trigger:** a database many people name
+  that can do neither, and that a client confined to `crates/connect` can read.
+* **An encrypted database connection that is not verified.** In `libpq`, `sslmode=require` does not
+  check whose certificate it was shown; here it does. **Trigger:** none. `ca_file` is how a private
+  authority is trusted.
+* **A scheduler for anything but a source.** `refresh_secs` reads a manifest's own sources, and
+  `dagpane worker` does the same for replicas that share a store. Neither runs a job, orders two of
+  them, transforms anything or sends a report, and a worker writes to its own store and to no table.
+  **Trigger:** none; cron, Airflow and Dagster do that, and write a file at the end that a source can
+  read. `dagpane worker --once` is there for them to call.
+* **A snapshot store in a table format, or one that holds only what changed.** A snapshot is all of a
+  source's rows in one file, because a source fits in memory and a whole file cannot be missing a
+  piece (ADR-0014). **Trigger:** a source small enough to hold and too large to write again at each
+  change, measured on somebody's own data.
+* **A Kubernetes operator.** At its smallest the chart is a Deployment, two Services, a ConfigMap
+  and a ServiceAccount, and `helm upgrade` is the deploy. A custom resource would need a controller
+  running in the cluster with rights over it, to do what those already do. **Trigger:** something a
+  rollout has to decide that a chart cannot express.
+* **Metrics sent somewhere, rather than asked for.** The process has no address to send them to, on
+  purpose (ADR-0016). **Trigger:** none; a collector can scrape `/metrics` and forward it.

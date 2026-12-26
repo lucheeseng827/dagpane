@@ -256,12 +256,12 @@ async fn a_replica_that_has_stopped_does_not_report_itself_draining_again() {
 
 #[tokio::test]
 async fn the_app_port_serves_four_endpoints_and_the_probes_are_not_among_them() {
-    // The probes are on a listener of their own so that this stays true: the app's port is
-    // what an ingress publishes, and a health surface on it is a fifth endpoint on the public
-    // side and a collision with the renderer route's namespace on ours.
+    // The probes, and the metrics beside them, are on a listener of their own so that this stays
+    // true: the app's port is what an ingress publishes, and a health surface on it is a fifth
+    // endpoint on the public side and a collision with the renderer route's namespace on ours.
     let r = start(Duration::from_millis(50), Vec::new()).await;
 
-    for path in ["/healthz", "/readyz"] {
+    for path in ["/healthz", "/readyz", "/metrics"] {
         let (status, _) = get(r.app, path).await;
         assert_eq!(status, 404, "{path} answered on the app's own port");
     }

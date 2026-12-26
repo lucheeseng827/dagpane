@@ -4,8 +4,9 @@
 #
 # This file is not a workflow of the private monorepo. The sync manifest upstream maps it
 # onto this repository's own `.github/workflows/docker.yml`, and asserts both that it
-# arrived there and that it was not also staged at its monorepo path. The monorepo builds
-# no dagpane image at all — deliberately, and that is the whole point of this file.
+# arrived there and that it was not also staged at its monorepo path. The monorepo publishes
+# no dagpane image — deliberately, and that is the whole point of this file. It builds one to
+# run it on a change, and throws it away.
 #
 # ── Why the build runs here rather than upstream ──────────────────────────────────────
 #
@@ -22,14 +23,27 @@
 #
 # ── Triggers ──────────────────────────────────────────────────────────────────────────
 #
-#   push tag `v*`      -> build, verify, push mancube/dagpane:<version> and :latest, then
-#                         pull <version> back and require the image that was verified
-#   workflow_dispatch  -> build and verify only; set push=true to publish
+#   push tag `v*`      -> build and verify linux/amd64 and linux/arm64, then tag them as
+#                         mancube/dagpane:<version> and :latest, then pull <version> back
+#   workflow_dispatch  -> build and verify only; set push=true, on the tag, to publish again
+#                         GitHub runs the copy of this file that the tag holds, and up to v0.4.1
+#                         that one publishes amd64 alone and moves :latest to it. Do not.
 #
-# Verify means the steps below the build, against the image this run built: `--version`
-# names the version, `check` passes, and the browser-shaped and SIGTERM smoke that .github/workflows/ci.yml
-# runs. Nothing is pushed until all of them pass, so a failed check publishes nothing. Only
-# the push itself and the pull-back after it can fail once something is public.
+# Verify means scripts/image-smoke.sh, on a machine of the image's own architecture: the
+# binary names the version, `check` passes, the http, sql and bucket sources are in it, a
+# browser can open the socket and SIGTERM stops it. .github/workflows/ci.yml runs the same script on every
+# push.
+#
+# ── Nothing has a name until it passed ────────────────────────────────────────────────
+#
+# One architecture could be built into this runner's own Docker, checked there and pushed. Two
+# cannot: an index over both exists only in a registry. So each architecture's image is pushed
+# first WITHOUT A TAG, addressable only by its digest, and what is verified is that digest: the
+# registry's bytes, not a copy of them. The job that writes the tags runs only when both have
+# passed, and does nothing else. A failed check leaves an untagged image nobody can come across
+# and publishes nothing. :latest is written last, once the version's own tag has been read back
+# and is right, so what people get by asking for nothing in particular is never the first to
+# find a mistake.
 #
 # The `v*` tag is created by the monorepo's sync when a `dagpane-oss-v*` tag is pushed
 # there. It uses a personal access token rather than GITHUB_TOKEN, so the tag genuinely
@@ -38,15 +52,12 @@
 # The sync pushes the tree BEFORE it creates the release, so by the time this runs the
 # checkout below is already the version being tagged.
 #
-# ── linux/amd64 only, and that is not an oversight ────────────────────────────────────
+# ── Each architecture on a machine of its own ─────────────────────────────────────────
 #
-# The Dockerfile pins `--target x86_64-unknown-linux-musl`. Building that under QEMU for
-# linux/arm64 would emit an image whose manifest says arm64 and whose binary is x86_64 —
-# a container that cannot start, advertised as one that can. Publishing one honest
-# architecture beats publishing two where one is a lie.
-#
-# arm64 needs the Dockerfile to choose its triple from $TARGETARCH (aarch64-unknown-linux-musl)
-# and re-prove the static-linking assertion on that target. Until it does, this stays amd64.
+# linux/arm64 is built on an arm64 runner and not under QEMU. That is quicker, but the reason
+# is the smoke: an image is only published by a machine that has run it, and an emulator is
+# not one. The Dockerfile picks its target from the platform it is built for and refuses any
+# other, so no image can say one architecture and hold a binary for another.
 #
 # ── Required secrets, on this repository ──────────────────────────────────────────────
 #
@@ -68,7 +79,7 @@ on:
         description: "Version to build (e.g. 0.2.0). Must match Cargo.toml."
         required: true
       push:
-        description: "Push to Docker Hub (false = build only)"
+        description: "Push to Docker Hub (false = build and verify only)"
         type: boolean
         default: false
 
@@ -82,13 +93,15 @@ concurrency:
 
 env:
   IMAGE: mancube/dagpane
-  PLATFORMS: linux/amd64
 
 jobs:
-  image:
-    name: build and push
+  plan:
+    name: what is published
     runs-on: ubuntu-24.04
-    environment: cicd
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.cfg.outputs.version }}
+      push: ${{ steps.cfg.outputs.push }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -109,7 +122,8 @@ jobs:
             PUSH="true"
           fi
           # Shape-checked before it reaches $GITHUB_OUTPUT, and before it can reach a tag.
-          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+          # No build metadata (0.2.0+1): an image tag cannot hold a plus sign.
+          if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::invalid version: '$V'"; exit 1
           fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
@@ -128,31 +142,44 @@ jobs:
           [ "$WS" = "$V" ] || { echo "::error::version '$V' != workspace version '$WS'"; exit 1; }
           echo "Tag and Cargo.toml agree on $V."
 
-      # Every release tag that is not a prerelease moves :latest. Nothing here compares it with
-      # the version :latest holds: releases are cut in order from one line, so the most recent
-      # is the highest. A maintenance branch would break that, and would need the comparison —
-      # a `latest` that silently moves backwards is worse than no `latest`.
-      - name: Decide whether this version may move :latest
-        id: tags
+      # "Run workflow" offers `main` first, whose Cargo.toml goes on naming the last release
+      # until the next one. Published from there, the version people pinned would become
+      # whatever main holds today, with every check below green: it does say that version.
+      - name: Gate — what is published is what was tagged
+        if: steps.cfg.outputs.push == 'true'
         env:
           V: ${{ steps.cfg.outputs.version }}
         run: |
           set -euo pipefail
-          TAGS="${IMAGE}:${V}"
-          # A prerelease (0.2.0-rc1) never takes :latest.
-          case "$V" in
-            *-*) echo "prerelease: not moving :latest" ;;
-            *)   TAGS="${TAGS}"$'\n'"${IMAGE}:latest" ;;
-          esac
-          {
-            echo "list<<EOF"
-            echo "$TAGS"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-          echo "Tagging:"; echo "$TAGS"
+          # The commit, not the tag object, when the tag is an annotated one: `^{}` sorts second.
+          TAGGED="$(git ls-remote --tags origin "refs/tags/v$V" "refs/tags/v$V^{}" | tail -n 1 | cut -f 1)"
+          HERE="$(git rev-parse HEAD)"
+          [ -n "$TAGGED" ] || { echo "::error::nothing is tagged v$V, and only a tag is published"; exit 1; }
+          [ "$TAGGED" = "$HERE" ] || {
+            echo "::error::v$V is $TAGGED, and this is $HERE. Run the workflow on the tag v$V."; exit 1; }
+          echo "v$V is this commit, $HERE."
+
+  image:
+    name: linux/${{ matrix.arch }}, built and verified
+    needs: plan
+    strategy:
+      # One failing is enough to publish nothing, and what the other says is still wanted.
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    # A run holds the only place in the queue, so one that hangs would hold up the next release.
+    timeout-minutes: 45
+    environment: cicd
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Preflight — the Docker Hub credentials are present
-        if: steps.cfg.outputs.push == 'true'
+        if: needs.plan.outputs.push == 'true'
         env:
           U: ${{ secrets.DOCKER_USERNAME }}
           P: ${{ secrets.DOCKER_PASSWORD }}
@@ -168,157 +195,158 @@ jobs:
       - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.1
 
       - name: Log in to Docker Hub
-        if: steps.cfg.outputs.push == 'true'
+        if: needs.plan.outputs.push == 'true'
         uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      # Built into this runner's own Docker and never pushed by this step: everything below
-      # runs against this exact image first, and only an image that passed all of it is
-      # published. Pushing first and checking after left a broken `:X` and `:latest` in the
-      # registry whenever a check failed. One architecture (see the header) is what lets
-      # `load` hold the whole result.
+      # Publishing: into the registry, by digest and with no tag. Otherwise: into this
+      # runner's own Docker. The default features and no others: `FEATURES` is for people who
+      # build their own.
       - name: Build the candidate
         id: build
         uses: docker/build-push-action@48aba3b46d1b1fec4febb7c5d0c644b249a11355 # v6.10.0
         with:
           context: .
           file: ./Dockerfile
-          platforms: ${{ env.PLATFORMS }}
-          push: false
-          load: true
-          tags: ${{ steps.tags.outputs.list }}
+          platforms: linux/${{ matrix.arch }}
+          outputs: ${{ needs.plan.outputs.push == 'true' && format('type=image,name=docker.io/{0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=docker,name=dagpane:candidate' }}
           # A plain manifest; the attestation manifest some runtimes choke on buys nothing
           # for a scratch image that is one static binary.
           provenance: false
 
-      # ci.yml proves the Dockerfile builds on every push. This proves the image about to be
-      # published is the binary it claims to be — a build that succeeds and produces a binary
-      # that cannot run is a real outcome — before any registry has it.
-      - name: The candidate is the binary, and the binary works
+      # ci.yml proves the Dockerfile builds on every push. This proves that the image about to
+      # get a name is the binary it claims to be — a build that succeeds and produces a binary
+      # that cannot run is a real outcome — and that it is the version it is published as: the
+      # gate above reads Cargo.toml's first version line, and the binary reports its own crate's.
+      - name: The candidate works, on its own architecture
         env:
-          V: ${{ steps.cfg.outputs.version }}
+          REF: ${{ needs.plan.outputs.push == 'true' && format('docker.io/{0}@{1}', env.IMAGE, steps.build.outputs.digest) || 'dagpane:candidate' }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          REF="${IMAGE}:${V}"
-          # scratch: no shell and no examples inside, so the app is mounted — which is
-          # also how anybody would really run this.
-          #
-          # And it names the version it is published as. The gate above reads Cargo.toml's
-          # first version line, which no crate inherits; the binary reports its own crate's.
-          said="$(docker run --rm "$REF" --version)"
-          echo "$said"
-          [ "$said" = "dagpane ${V}" ] || { echo "::error::${REF} says '${said}', not 'dagpane ${V}'"; exit 1; }
-          docker run --rm -v "$PWD/examples:/app:ro" "$REF" check /app/sales.toml
+          bash scripts/image-smoke.sh "$REF"
+          got="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$REF")"
+          [ "$got" = "linux/$ARCH" ] || { echo "::error::$REF is for $got, not linux/$ARCH"; exit 1; }
 
-      # The same step runs against the image built for every CI run, in .github/workflows/ci.yml.
-      # Keep the two `run:` bodies identical; only REF differs. Here REF is the candidate
-      # this run built, before any registry has it.
-      - name: The candidate serves a browser, and stops on SIGTERM
+      # The next job reads the digests of the images that passed, and nothing else.
+      - name: Record the digest
+        if: needs.plan.outputs.push == 'true'
         env:
-          REF: ${{ env.IMAGE }}:${{ steps.cfg.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          # A browser-shaped upgrade, which `--version` and `check` never were. The documented
-          # `docker run` served a page whose socket refused every browser (the bound address
-          # was the only origin, and a browser never names 0.0.0.0), and nothing caught it,
-          # because the image was only ever asked those two questions.
-          cleanup() {
-            rc=$?
-            [ "$rc" = 0 ] || docker logs dagpane-smoke || true
-            docker rm -f dagpane-smoke >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
-          docker run -d --name dagpane-smoke -p 8787:8787 -p 9787:9787 \
-            -v "$PWD/examples:/app:ro" "$REF" \
-            serve /app/sales.toml --origin http://localhost:8787 --drain-seconds 1
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::the build reported no digest: '$DIGEST'"; exit 1; }
+          mkdir -p digests
+          echo "$DIGEST" > "digests/$ARCH"
 
-          ready=""
-          for _ in $(seq 100); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 \
-              http://127.0.0.1:9787/readyz || true)
-            if [ "$code" = 200 ]; then ready=1; break; fi
-            sleep 0.2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: needs.plan.outputs.push == 'true'
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+      - name: Summary of a dry run
+        if: needs.plan.outputs.push != 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          V: ${{ needs.plan.outputs.version }}
+        run: |
+          echo "Dry run: built and verified $V for linux/$ARCH. Not pushed." >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: tag what passed
+    needs: [plan, image]
+    if: needs.plan.outputs.push == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: cicd
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+
+      - uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349 # v3.7.1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.3.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # :latest is the highest release there is, which is not always the one being published: an
+      # old version may be published again by hand, or patched after a newer one is out. A
+      # `latest` that silently moves backwards is worse than no `latest`. Asked here and not in
+      # `plan`: "Re-run failed jobs" runs this job again on what `plan` said the first time, and
+      # a newer release may have come out in between.
+      - name: Decide whether this version may move :latest
+        id: tags
+        env:
+          V: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAGS="docker.io/${IMAGE}:${V}"
+          RELEASED="$(git ls-remote --tags --refs "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'refs/tags/v*' |
+            sed -nE 's#^.*refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$#\1#p')"
+          HIGHEST="$(printf '%s\n' "$RELEASED" "$V" | sort -V | tail -n 1)"
+          # A prerelease (0.2.0-rc1) never takes :latest. The version stays first in the list:
+          # it is tagged and read back before the next one is.
+          case "$V" in
+            *-*)        echo "prerelease: not moving :latest" ;;
+            "$HIGHEST") TAGS="$TAGS docker.io/${IMAGE}:latest" ;;
+            *)          echo "$HIGHEST is released, and higher: not moving :latest" ;;
+          esac
+          echo "list=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "Tagging: $TAGS"
+
+      # The version first, and :latest when the step above let it move. Each is written, and then
+      # read back from the registry before the next: an index of exactly the two images that
+      # passed, each for the architecture it was verified on. Then it is pulled by name, as anybody
+      # would.
+      - name: One index over both, under each tag
+        env:
+          V: ${{ needs.plan.outputs.version }}
+          TAGS: ${{ steps.tags.outputs.list }}
+        run: |
+          set -euo pipefail
+          # Named one by one. A digest that is not there must stop this, not make an index of
+          # the one that is.
+          amd64="$(cat digests/amd64)"
+          arm64="$(cat digests/arm64)"
+          for digest in "$amd64" "$arm64"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::'$digest' is not a digest"; exit 1; }
           done
-          [ -n "$ready" ] || { echo "::error::/readyz never answered 200"; exit 1; }
-
-          # --max-time because a successful upgrade holds the socket open: curl may then exit
-          # 28 having already printed 101, so the status is read and the exit code is not.
-          upgrade() {
-            curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
-              -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-              -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-              -H "Origin: $1" http://127.0.0.1:8787/ws || true
-          }
-          expect() {
-            got=$(upgrade "$2")
-            echo "Origin $2 -> $got"
-            [ "$got" = "$1" ] || { echo "::error::Origin $2 got $got, expected $1"; exit 1; }
-          }
-          expect 101 http://localhost:8787   # the origin it was given
-          expect 403 https://evil.example    # any other page
-          expect 403 http://0.0.0.0:8787     # the bind's own: --origin replaces it, not adds
-
-          # And it stops on the signal every supervisor sends. The binary is PID 1 on scratch,
-          # where SIGTERM has no default action: unhandled, `docker stop` waits out its whole
-          # grace period and then SIGKILLs, which shows as exit code 137 rather than 0.
-          # In milliseconds, and under the 5 s default drain, so a binary that ignored
-          # --drain-seconds fails here too rather than passing on a rounded-down second.
-          start=$(date +%s%N)
-          docker stop -t 10 dagpane-smoke >/dev/null
-          took=$(( ($(date +%s%N) - start) / 1000000 ))
-          code=$(docker inspect -f '{{.State.ExitCode}}' dagpane-smoke)
-          echo "docker stop: ${took} ms, exit ${code}"
-          [ "$code" = 0 ] || { echo "::error::exit ${code} after docker stop: SIGTERM went unhandled"; exit 1; }
-          [ "$took" -le 4000 ] || { echo "::error::docker stop took ${took} ms with a 1 s drain"; exit 1; }
-
-      # Only now, and only what passed: every tag the candidate carries — the version, and
-      # :latest when the step above let it move — goes up from the image that was checked.
-      - name: Publish the candidate
-        if: steps.cfg.outputs.push == 'true'
-        env:
-          TAGS: ${{ steps.tags.outputs.list }}
-        run: |
-          set -euo pipefail
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            docker push "$tag"
-          done <<< "$TAGS"
-
-      # And the registry serves what was checked. The local copy is untagged first — every
-      # tag, or the one left behind keeps the image here and the pull downloads nothing — so
-      # what is compared and then run is the registry's bytes, not the runner's.
-      - name: The registry serves the image that was checked
-        if: steps.cfg.outputs.push == 'true'
-        env:
-          V: ${{ steps.cfg.outputs.version }}
-          TAGS: ${{ steps.tags.outputs.list }}
-        run: |
-          set -euo pipefail
-          REF="${IMAGE}:${V}"
-          checked="$(docker image inspect --format '{{.Id}}' "$REF")"
-          while IFS= read -r tag; do
-            [ -n "$tag" ] || continue
-            docker image rm "$tag"
-          done <<< "$TAGS"
-          docker pull --platform linux/amd64 "$REF"
-          served="$(docker image inspect --format '{{.Id}}' "$REF")"
-          [ "$served" = "$checked" ] || {
-            echo "::error::${REF} in the registry is ${served}, not the ${checked} that was checked"
+          want="$(printf 'linux/amd64 %s\nlinux/arm64 %s' "$amd64" "$arm64")"
+          # One line for each image an index names, on standard input.
+          holds() { jq -r '.manifests[] | "\(.platform.os)/\(.platform.architecture) \(.digest)"' | sort; }
+          matches() { # <what it is> <what it holds>
+            [ "$2" = "$want" ] && return
+            echo "::error::$1 is not the two images that were verified. It holds:"
+            echo "$2"; echo "and not:"; echo "$want"
             exit 1
           }
-          said="$(docker run --rm "$REF" --version)"
-          [ "$said" = "dagpane ${V}" ] || { echo "::error::${REF} says '${said}', not 'dagpane ${V}'"; exit 1; }
-          echo "${REF} is ${served}, says '${said}'."
+          index=("docker.io/${IMAGE}@${amd64}" "docker.io/${IMAGE}@${arm64}")
+
+          # What would be written, before anything is.
+          matches "the index" "$(docker buildx imagetools create --dry-run "${index[@]}" | holds)"
+          for tag in $TAGS; do
+            docker buildx imagetools create -t "$tag" "${index[@]}"
+            matches "$tag" "$(docker buildx imagetools inspect --raw "$tag" | holds)"
+            said="$(docker run --rm --pull always "$tag" --version)"
+            [ "$said" = "dagpane ${V}" ] || { echo "::error::$tag says '${said}', not 'dagpane ${V}'"; exit 1; }
+            echo "$tag: linux/amd64 and linux/arm64, says '${said}'."
+          done
 
       - name: Summary
         env:
-          V: ${{ steps.cfg.outputs.version }}
-          PUSH: ${{ steps.cfg.outputs.push }}
+          TAGS: ${{ steps.tags.outputs.list }}
         run: |
-          if [ "$PUSH" = "true" ]; then
-            echo "Verified, then pushed \`${IMAGE}:${V}\` (${PLATFORMS})." >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "Dry run: built and verified \`${IMAGE}:${V}\` (${PLATFORMS}); not pushed." >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo "Verified, then published $TAGS for linux/amd64 and linux/arm64." >> "$GITHUB_STEP_SUMMARY"

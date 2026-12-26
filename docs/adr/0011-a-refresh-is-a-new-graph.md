@@ -90,6 +90,11 @@ holds now, and growing evicts others as an admission would. `SessionLease::rebas
 viewer's baseline onto the new rows, without which every viewer would be billed for the
 refreshed table as their own.
 
+> **Amended, 2026-12.** This is the schedule of a process that reads for itself. A `dagpane worker`
+> reads on the interval whether or not anybody is looking, and publishes the rows to a store.
+> Replicas that use the store keep the schedule of this section, and what they check on it is the
+> store: [ADR-0014](0014-one-worker-reads-and-every-replica-reads-what-it-published.md).
+
 ### 5. New rows go only to a token that still holds
 
 A token is checked when a connection opens, and not again — `dagpane-auth` makes no outbound
@@ -159,5 +164,9 @@ away, so it says so once instead of retrying a door the same token cannot open.
   retyped a column, distinct from a source that could not be reached or read.
 * **An operator override.** The manifest's interval is the one used. A flag to turn schedules
   off, or to cap them, waits for somebody who needs it.
-* **A schedule with no viewers.** A fleet's idle apps are not polled. A source with a cost per
-  read is the case for it, and the case against.
+* ~~**A schedule with no viewers.** A fleet's idle apps are not polled. A source with a cost per
+  read is the case for it, and the case against.~~ Built since, for whoever asks for it by running
+  a `dagpane worker`
+  ([ADR-0014](0014-one-worker-reads-and-every-replica-reads-what-it-published.md)): one read
+  an interval, however many replicas there are. A process that reads for itself still polls nothing
+  while nobody is looking.

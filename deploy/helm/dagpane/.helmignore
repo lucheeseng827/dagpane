@@ -1,0 +1,4 @@
+# What checks the chart is not part of the chart.
+ci/
+*.md.orig
+.DS_Store

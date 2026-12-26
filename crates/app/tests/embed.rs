@@ -287,6 +287,7 @@ fn an_app_built_by_hand_is_refused_rather_than_passed() {
         theme: None,
         arrangement: None,
         presets: Vec::new(),
+        download: None,
         title: "by hand".to_string(),
         subtitle: None,
         cut: dagpane_core::Cut::whole(&graph),
@@ -503,4 +504,67 @@ fn a_lock_that_is_not_admitted_opens_no_session() {
     let not_input = open("sales", Value::text("north")).unwrap_err();
     assert!(not_input.contains("is not an input"), "{not_input}");
     assert_eq!(open("region", Value::text("north")), Ok(()));
+}
+
+/// An embedded page is sent the digits its chart writes, or those its drawing needs where they are
+/// finer, and not the rest of the number. That keeps a frame small and still while nothing that can be
+/// seen changes. It hides nothing, as `docs/CHARTS.md` says: a number to keep is rounded in the cell.
+#[test]
+fn an_embedded_chart_is_sent_no_digit_that_nothing_on_it_needs() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use dagpane_app::AppSession;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sales.csv"),
+        "region,rep,amount\n\
+         north,ann,48213.123456\n\
+         south,bob,1234.567891\nsouth,cat,98.765432\nsouth,dee,0.123456\n",
+    )
+    .unwrap();
+    let frame = |options: &str| {
+        let text = format!(
+            r#"
+[app]
+title = "Locked"
+
+[[source]]
+name = "sales"
+csv = "sales.csv"
+
+[[input]]
+name = "region"
+select = {{ options = ["north", "south"], default = "north" }}
+
+{FILTERED_SALES}
+
+[[pane]]
+cell = "filtered_sales"
+chart = {{ kind = "bar", x = "rep", y = "amount"{options} }}
+"#
+        );
+        let app = compile(&manifest::parse(&text).unwrap(), dir.path()).unwrap();
+        assert!(check(&app, "region").unwrap().passed());
+        let locks = BTreeMap::from([("region".to_string(), Value::text("south"))]);
+        let (mut session, trace, _) =
+            AppSession::resume_locked(Arc::new(app), &BTreeMap::new(), &locks).unwrap();
+        serde_json::to_string(&session.init_message(&trace, None)).unwrap()
+    };
+    // Bars up to 1234 high can place no fraction, so their text decides. It writes two places, and
+    // three digits of a number under one.
+    for (options, sent) in [
+        ("", "[1234.57,98.77,0.123]"),
+        (", decimals = 1", "[1234.6,98.8,0.1]"),
+        (", decimals = 0", "[1235,99,0]"),
+        // Written "1235" and "99": a compact number is short from ten thousand up.
+        (", format = \"compact\", decimals = 0", "[1235,99,0]"),
+    ] {
+        let frame = frame(options);
+        assert!(frame.contains(&format!(r#""y":{sent}"#)), "{frame}");
+        for held_back in ["1234.567", "98.765", "0.1234", "48213", "ann"] {
+            assert!(!frame.contains(held_back), "{held_back} is in {frame}");
+        }
+    }
 }

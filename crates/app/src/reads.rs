@@ -233,6 +233,15 @@ impl Provenance {
             .collect();
     }
 
+    /// `filter` by an expression: which rows survive is decided by every column it reads, by their
+    /// values. Never a constraint, which is one column's.
+    pub(crate) fn kept_by(&mut self, read: &[usize]) {
+        for &col in read {
+            self.rows_depend_on(col);
+        }
+        self.pristine = false;
+    }
+
     /// `limit`: which rows survive is decided by the order they are already in, and whatever
     /// decided that order is in the row set already.
     pub(crate) fn limited(&mut self) {

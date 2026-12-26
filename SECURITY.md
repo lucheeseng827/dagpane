@@ -76,10 +76,12 @@ on `CellError`, which hashes cause and message; the regression is
 **Script injection through data or a manifest.** Column names, cell values, pane titles,
 the app title and subtitle, and cell error messages all reach the browser, and all of them
 come from a CSV or a TOML file that whoever deployed the app may not fully control. The
-client (`crates/serve/src/client.html`) builds every node with `createElement` and
-`textContent` — and `createElementNS` for the two SVG chart shapes — and never pastes
-markup. A unit test asserts the file contains no `insertAdjacentHTML` and no
-`document.write`, and CI greps for the same strings before a compile.
+client (`client.html`, `boot.html` and `charts/*.js` in `crates/serve/src`, served as one page)
+builds every node with `createElement` and `textContent` — and `createElementNS` for the SVG of a
+`line` or a `chart` pane — and never pastes markup. A name in the data that becomes a chart's
+legend, axis or tooltip is text like any other, and a chart's colours are names from a closed list or
+hex. A unit test asserts the page contains no `insertAdjacentHTML` and no `document.write`, and CI
+greps the same files for the same strings before a compile.
 
 The client touches `innerHTML` nowhere — the stats bar and a `rejected` message are built
 the same way as everything else — and `the_client_never_writes_server_text_as_markup` fails on
@@ -117,7 +119,7 @@ What the door does **not** cover, stated because the gap is the interesting part
 * **An audit of who read what.** A refusal is logged with the subject; an accepted
   connection is not.
 * **Revocation before a token expires.** There is no introspection call and no deny list —
-  again, because this process makes no outbound requests. `--auth-leeway-secs` is small and
+  because the front door makes no request to the provider. `--auth-leeway-secs` is small and
   the practical control is a short token lifetime at the provider.
 * **A connection that outlives its token.** A token is checked when the socket opens, and
   not again. A page open when its token expires keeps what it was sent and can go on moving
@@ -307,10 +309,10 @@ What this does not cover, stated because the gaps are the interesting part:
 
 * **The probe listener has no `Host` check**, and `dagpane host` binds it on every interface by
   default (`--admin-bind 0.0.0.0`, port 9787). A rebinding page aimed at that port can read
-  `/healthz` — the resident apps' names, their manifest digests, byte and session counts — though
-  no pane data. Keep the port unreachable from browsers: the start-up line already says not to
-  publish it, and `--admin-bind 127.0.0.1` keeps it from browsers on other machines but not from
-  one on this machine.
+  `/healthz` — the resident apps' names, their manifest digests, byte and session counts — and
+  `/metrics`, below, though no pane data. Keep the port unreachable from browsers: the start-up
+  line already says not to publish it, and `--admin-bind 127.0.0.1` keeps it from browsers on
+  other machines but not from one on this machine.
 * **`GET /` still compiles before any token.** Under `host`, serving the page opens the app —
   compiling it if it is not resident, evicting others if the budget needs the room — and a token
   is checked only at `/ws`. The rule above confines that to the directory's apps under declared
@@ -320,6 +322,22 @@ What this does not cover, stated because the gaps are the interesting part:
 * **A token is checked against the `Host`'s first label**, not against the app the source routed
   to. Under `DirAppSource` the two are the same label by construction; a source that routed a
   name to a differently named app would make them differ.
+
+**The admin port has no sign-in, and `/metrics` is on it.** `--auth-jwks` guards the app's port
+and nothing else. Whoever can reach port 9787 of a `serve` or a `host` reads `/healthz`,
+`/readyz` and `/metrics`: the names of the apps and of their sources, how many rows each source
+has, when it was last read and whether it is failing, how many pages are connected, and how
+much work they cause. A `worker` has the same port, and says there which store it writes to, a
+bucket and its prefix or a path, and why it cannot read a manifest. It is bound to every interface
+unless `--admin-bind` says otherwise,
+because a supervisor and a Prometheus are usually on other machines. So the network has to do
+it: publish the port nowhere, and let only those two reach it. In the Helm chart that is
+`networkPolicy.enabled` with `networkPolicy.adminFrom`.
+
+What is not in the metrics, by construction and not by a filter: a row, a viewer, a `Host`, a
+URL, a path, a query, a control's value, and the text of an error. Labels are the names a
+manifest gives and closed lists in the code, so nothing a request carries can become one. A way
+to get any of those onto that page is a finding.
 
 **No rate limit.** A connection is a sequential loop — read a message, run a pass, send a
 patch — so one client cannot overlap passes with itself, but nothing bounds how fast it
@@ -353,6 +371,79 @@ directory it is started from — and is not otherwise constrained: a manifest na
 because whoever can write the manifest already decides what the app computes and which
 panes show it. Treat a manifest like a program: it is one.
 
+**A manifest can use every credential the process has.** In a build with the network sources,
+which the image is, a manifest names the address a source is read from and the environment
+variable its credential is in, and nothing checks either against a list. One that says
+`http = { url = "https://elsewhere.example/", bearer_env = "DATABASE_URL" }` sends that
+variable there, and one can name an address only this machine can reach. So the environment of
+the process is as readable as the least trusted manifest it loads. Under `dagpane host` that is
+anybody who can write to the directory. Give a process only the credentials of the manifests it
+serves, and run two processes for two groups of authors who should not have each other's.
+
+**With a worker, the processes people reach need none of them.** `dagpane serve` and `dagpane host`
+with `--snapshots` read every `http`, `sql` and `bucket` source from the store and never contact
+what the manifest names, so give the sources' credentials to `dagpane worker` alone. That is worth
+having for its own sake: the worker listens on the admin port only and answers no viewer. The
+paragraph above is then about the worker, and about whoever can write a manifest it is given.
+
+**Ambient credentials are the process's own identity.** A `bucket` source with
+`credentials = "ambient"` signs with the role of the pod, the container or the machine: a key
+pair in the environment, an EKS service account's role, an ECS task's, an EC2 instance's. Every
+manifest the process loads can use it, for any bucket the role can read. Give dagpane a role of
+its own, with `s3:GetObject` and `s3:ListBucket` on the prefixes its dashboards read, and not
+the node's. Nothing asks for these credentials until a manifest says `ambient`. They are sent
+only over `https`, or to this machine. A container's or an instance's are fetched over plain
+`http`, which is how AWS hands them out, from an address that leads no further than the host.
+
+**The store of snapshots holds your rows, and what is in it is what viewers see.** `--snapshots`
+names a directory or a bucket that `dagpane worker` writes and the replicas read. Three things
+follow, and the store's own permissions are the only guard on any of them:
+
+* **Whoever can read it reads every row of every source in it**, whatever `--auth-jwks` says. The
+  rows are Parquet files, as they were read and in the clear: columns no pane shows are there too.
+  Encryption at rest is the bucket's or the disk's. Beside each file is a note of where it was read
+  from, with neither a credential nor a URL's query in it, and of what went wrong last.
+* **Whoever can write to it chooses what every viewer sees.** A replica believes the store as it would
+  believe the source. Nothing in it is signed. Give write access to the worker and to nobody else:
+  the replicas need `s3:GetObject` and `s3:ListBucket`, or a read-only mount, and no more.
+  `OPERATIONS.md`, *The store*, has the two policies.
+* **One prefix, or one directory, for each environment**, and for each group of people who should not
+  read each other's rows. A snapshot is found by what the manifest says of its source, and that is the
+  same text in staging and in production. So anybody who may read the store and write a manifest for a
+  replica of it can show themselves whatever is there.
+
+**What a credential goes through.** A token, a key and a password are kept out of every error,
+log line, metric, and message to a page, and an environment variable's *name* is what a mistake
+about one quotes. A URL is shown without its query, and a connection string as its host, port
+and database. A TOML mistake inside a `[[source]]` is reported without the line it is on. A
+token or a key is sent over `https`, or to this machine, and not on to where a server
+redirects. Every TLS connection, to an API, a bucket or a database, checks the certificate and
+the host name, and there is no option that turns that off. A connection string that asks for no
+encryption is a plaintext connection, password exchange included: write `sslmode=require`, or
+`ssl-mode=REQUIRED` for MySQL. Without a mode, or with `PREFERRED` or `DISABLED`, MySQL's is plaintext,
+and with `VERIFY_CA` or `VERIFY_IDENTITY` it is encrypted as `REQUIRED` is. Over a plaintext one, a MySQL server that asks for the password itself is refused it. An
+API read with `pages` says where its next page is, and what it says chooses a path and a query: the
+scheme and the host are the manifest's, so an answer cannot send the token elsewhere. A way around any
+of these is a finding.
+
+**What a page is sent.** What its panes and controls show, and the names of the cells behind
+them. That includes what the manifest itself writes for them to show: the options of a `select`,
+and the names in a chart's `order`, `series` and `marks`. They go to everyone who opens the page,
+an embedded one that is locked to one customer too, so do not write another customer's name
+there. Choices read from the data with `options_from` are every value of the column, so an embedded page
+with a locked value is not sent them. The CSV button saves what the page was already sent, and
+`download = false` is a tidier page and no protection. Of a source: its name, when its rows were read, how often it is read again, and whether
+that is failing, with one word for why (`unreachable`) and never the error. Rows that say what
+they are, as a Lakeleto export's do, add their table's name and version, which an embedded page
+is not sent. The manifest itself is not sent, nor any source's address, its query, or the name
+of its variable.
+
+That holds for an app with cells marked `place = "client"` too: no command serves the split
+yet, so every cell is computed on this side. A program of your own that opens the server's half
+of such an app through `dagpane_app` does send the page a manifest. From 0.5.0 its sources are
+cut down to their names, columns, order and window. Before that they were in it whole, a
+connection string included.
+
 **The digest is FNV-1a over 128 bits and is not collision-resistant.** A chance collision
 is about 2^-128 per comparison and is not a risk this project manages. An *adversarially*
 chosen collision is achievable by anyone who can choose a cell's exact output bytes, and
@@ -364,7 +455,7 @@ code above it names the algorithm.
 **A compute that returns an error is contained; a compute that panics is not.** Errors are
 values: a failing cell holds a `CellError`, cells below hold `Upstream { cause, message }`
 naming the cell that actually failed, the pass finishes and the rest of the page renders.
-There is no `catch_unwind` anywhere, so a closure that panics unwinds out of the pass and
+There is no `catch_unwind` around a pass, so a closure that panics unwinds out of it and
 takes that connection's task with it. Every cell a manifest can build returns `Result`; a
 cell written against the Rust API is the author's own code.
 
@@ -389,13 +480,21 @@ the `textContent` discipline above, and it is not in 0.2.0.
 **There is no HTTP client and no database driver in a default build, and CI checks for
 both.** A data-app runtime that can phone home is not one anybody self-hosts, and that should
 be checkable from `cargo tree` rather than from this paragraph. Through 0.1.1 there was none
-anywhere. From 0.2.0 one crate may hold them, `crates/connect` — `ureq` behind its `http`
-feature, `postgres` behind `sql`, both off by default — and CI fails if either appears in any
-other manifest, is not optional there, or is resolved by a default build of `dagpane-cli`,
-`dagpane-serve` or `dagpane-app`. The published image is a default build. The check exempts
-dev-dependencies, because `crates/serve` uses a WebSocket *client* to test its own wire.
+anywhere. From 0.2.0 one crate may hold them, `crates/connect` — `ureq` behind its `http` and
+`bucket` features, `tokio-postgres` and a small MySQL client of its own behind `sql`, all off by default — and CI fails if either
+appears in any other manifest, is not optional there, or is resolved by a default build of
+`dagpane-cli`, `dagpane-serve` or `dagpane-app`. The check exempts dev-dependencies, because
+`crates/serve` uses a WebSocket *client* to test its own wire.
 
-**The bundled client fetches nothing it was not told to.** It is one file compiled into the
+**The published image is not a default build.** From 0.5.0 it is compiled with all three,
+because an image that reads only what is mounted into it is no use where the data is in a
+bucket or a database. It makes a request only for a source a manifest names, and to the store that
+`--snapshots` names. For an image with
+no client in it, `docker build --build-arg FEATURES= -t dagpane:offline .`, which CI builds and
+runs as well. The image runs as user 65532, with no shell and no libc in it, and writes
+nothing, unless it is run as `dagpane worker`, which writes to its store and nowhere else.
+
+**The bundled client fetches nothing it was not told to.** It is one page compiled into the
 binary: no `<script src=`, no stylesheet `href`, no `@import`, no `importScripts`. Through
 0.1.1 it made no request but its socket; 0.2.0's front door, custom panes and `export` added
 four, and `the_client_is_one_self_contained_file` lists them and fails on any other. Two

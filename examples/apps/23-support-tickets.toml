@@ -1,0 +1,112 @@
+# SUPPORT LEAD — "who is still waiting for a first reply, and are we keeping our promise?"
+#
+# The mechanic: an API's answer, read as it came. `support_tickets.json` has the shape of one
+# response from a helpdesk's API, saved to a file; the tickets in it are made up. `records` says
+# where in it the rows are, and the objects inside a ticket are columns named with a dot:
+# `customer.plan`, `first_reply.minutes`. Nothing flattened it first.
+#
+# Two things JSON has and a CSV has not:
+#
+#   * a ticket nobody has answered has `"first_reply": null`, and is null in every
+#     `first_reply.…` column. That is what `waiting` looks for, and what a mean leaves out;
+#   * `tags` is a list, and a list is a column of its JSON text, `["login", "payments"]`, so
+#     `contains` is how to ask for one of them.
+#
+# Read from the live API instead, it is the same app: `examples/README.md` has the source to write.
+
+[app]
+title = "First replies"
+subtitle = "120 support tickets, out of one API response"
+
+[[source]]
+name = "tickets"
+file = { path = "../data/support_tickets.json", records = "data.tickets" }
+
+[[input]]
+name = "tag"
+label = "Tag"
+select = { options = ["all", "export", "login", "mobile", "payments", "speed"], default = "all" }
+
+[[input]]
+name = "plan"
+label = "Plan"
+select = { options = ["all", "free", "team", "business"], default = "all" }
+
+[[cell]]
+name = "tagged"
+from = "tickets"
+[[cell.step]]
+filter = { column = "tags", op = "contains", param = "tag", skip_when = "all" }
+
+# Reads the tag and not the plan: it is the comparison between plans.
+[[cell]]
+name = "by_plan"
+from = "tagged"
+[[cell.step]]
+group_by = { by = ["customer.plan"], agg = [
+  { agg = "count", as = "tickets" },
+  { column = "first_reply.minutes", agg = "mean", as = "mean_minutes" },
+  { column = "first_reply.minutes", agg = "max", as = "slowest" },
+] }
+[[cell.step]]
+sort = { column = "customer.plan" }
+
+[[cell]]
+name = "scoped"
+from = "tagged"
+[[cell.step]]
+filter = { column = "customer.plan", op = "eq", param = "plan", skip_when = "all" }
+
+[[cell]]
+name = "waiting"
+from = "scoped"
+[[cell.step]]
+derive = { name = "unanswered", expr = "is_null(`first_reply.minutes`)" }
+[[cell.step]]
+filter = { column = "unanswered", op = "eq", value = true }
+[[cell.step]]
+select = ["id", "opened_at", "customer.plan", "customer.region", "tags"]
+[[cell.step]]
+sort = { column = "opened_at" }
+
+[[cell]]
+name = "waiting_count"
+from = "waiting"
+[[cell.step]]
+count = true
+
+[[cell]]
+name = "late_count"
+from = "scoped"
+[[cell.step]]
+filter = { column = "first_reply.in_target", op = "eq", value = false }
+[[cell.step]]
+count = true
+
+[[cell]]
+name = "all_tickets"
+from = "tickets"
+[[cell.step]]
+count = true
+
+[[pane]]
+cell = "waiting_count"
+metric = { label = "Waiting for a first reply" }
+
+[[pane]]
+cell = "late_count"
+metric = { label = "Answered late" }
+
+[[pane]]
+cell = "all_tickets"
+metric = { label = "Tickets in the response" }
+
+[[pane]]
+cell = "by_plan"
+title = "First reply by plan, minutes"
+table = {}
+
+[[pane]]
+cell = "waiting"
+title = "Waiting, oldest first"
+table = { max_rows = 10 }

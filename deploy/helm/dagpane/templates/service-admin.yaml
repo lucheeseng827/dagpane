@@ -1,0 +1,35 @@
+# The admin port of the replicas: /healthz, /readyz and /metrics, for Prometheus in the
+# cluster. ClusterIP only: it has no sign-in and names the apps and their sources, so never
+# put an Ingress or a load balancer in front of it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dagpane.fullname" . }}-admin
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "dagpane.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+  ports:
+    - { name: admin, port: 9787, targetPort: admin, protocol: TCP }
+{{- if and .Values.worker.enabled (not .Values.worker.schedule) }}
+---
+# The admin port of the workers, which have no other. A scheduled one is gone too soon to have any.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dagpane.fullname" . }}-worker
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "dagpane.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+  ports:
+    - { name: admin, port: 9787, targetPort: admin, protocol: TCP }
+{{- end }}

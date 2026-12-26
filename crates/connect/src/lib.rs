@@ -1,10 +1,11 @@
 //! `dagpane-connect` — where a source's rows come from.
 //!
-//! One trait, three implementations, and no query engine. A source produces a whole frame;
-//! the engine's contract with a value is *produce it, digest it, compare the digest*, and
-//! nothing here changes that contract. Predicate pushdown, incremental loading and streaming
-//! are all deliberately absent: they change how long [`Source::load`] takes, never what it
-//! means.
+//! One trait, an implementation for each place rows come from, and no query engine. A source
+//! produces a whole frame; the engine's contract with a value is *produce it, digest it, compare
+//! the digest*, and nothing here changes that contract. Predicate pushdown, incremental loading
+//! and streaming are all deliberately absent: they change how long [`Source::load`] takes, never
+//! what it means. A feed of changes is no exception: [`ChangesSource`] reads the whole feed and
+//! folds it to the table it describes.
 //!
 //! # The two questions, and why they are two
 //!
@@ -29,8 +30,8 @@
 //!
 //! # What is not here
 //!
-//! No async runtime, no socket this crate listens on, and nothing above [`dagpane_core`] in
-//! the dependency arrow — `connect` does not know what a pane is. Both network-capable
+//! No async runtime a caller has to supply, no socket this crate listens on, and nothing above [`dagpane_core`] in
+//! the dependency arrow — `connect` does not know what a pane is. The network-capable
 //! implementations are **off by default**: a default build of this workspace links no HTTP
 //! stack and no database driver, and CI checks that this crate's manifest is the only place
 //! either can appear.
@@ -41,29 +42,46 @@
 
 #[cfg(feature = "bucket")]
 pub mod bucket;
+#[cfg(any(feature = "bucket", feature = "parquet", feature = "sql"))]
+mod calendar;
+pub mod changes;
 pub mod csv;
+mod decode;
+#[cfg(any(feature = "sql", feature = "snapshots"))]
+mod dsn_text;
 pub mod file;
+pub mod folder;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod json;
 mod label;
 pub mod memory;
 #[cfg(feature = "http")]
 pub mod network;
+#[cfg(any(feature = "bucket", feature = "snapshots"))]
+mod object;
 #[cfg(feature = "parquet")]
 pub mod parquet;
 pub mod push;
+mod read;
+mod several;
+mod shape;
+#[cfg(feature = "snapshots")]
+pub mod snapshot;
 #[cfg(feature = "sql")]
 pub mod sql;
 
 mod error;
-#[cfg(any(feature = "parquet", feature = "bucket"))]
 mod text;
+mod upstream;
 mod version;
 
 #[cfg(feature = "bucket")]
 pub use bucket::BucketSource;
+pub use changes::{Changes, ChangesSource};
 pub use error::SourceError;
 pub use file::FileSource;
+pub use folder::FolderSource;
 #[cfg(feature = "http")]
 pub use http::HttpSource;
 pub use label::{Label, Loaded};
@@ -73,6 +91,7 @@ pub use network::{Credential, Resolve, ResolveError};
 pub use push::{Appended, PushRefused, PushWindow};
 #[cfg(feature = "sql")]
 pub use sql::SqlSource;
+pub use upstream::{Upstream, UpstreamFailure};
 pub use version::Version;
 
 /// Bytes a bounded source accepts unless told otherwise: an HTTP body, a Parquet file, and what
@@ -170,6 +189,32 @@ pub trait Source: Send + Sync + fmt::Debug {
     fn at_path(&self, path: &std::path::Path) -> Option<Arc<dyn Source>> {
         let _ = path;
         None
+    }
+
+    /// What the last look at this source said of the **origin** of its rows, for a source that
+    /// hands over a copy somebody else keeps up to date: one read from a store of snapshots.
+    /// `None` from every source that reads its origin itself, whose own [`Source::version`] and
+    /// [`Source::load`] are what say how that went — and from a copy nobody has looked at yet.
+    ///
+    /// Costs nothing: it asks nobody, and says what the last [`Source::version`] or
+    /// [`Source::load`] learned, as of now. An origin that is failing is said here and never by
+    /// [`Source::version`], so that a copy newer than the rows held is still read while it fails.
+    fn upstream(&self) -> Option<Upstream> {
+        None
+    }
+
+    /// The bytes this source keeps between one read and the next, to ask its store for less: a
+    /// bucket's objects, as they were fetched. Beside the rows it built, which weigh themselves
+    /// ([`Frame::memory_size`]). `0` for a source that keeps nothing.
+    fn held_bytes(&self) -> u64 {
+        0
+    }
+
+    /// Whether this source hands over a copy that somebody else keeps up to date. Known before
+    /// anybody has looked, where [`Source::upstream`] is `None` until somebody has: what decides
+    /// how often a source is checked cannot wait for the first check.
+    fn is_copy(&self) -> bool {
+        false
     }
 }
 

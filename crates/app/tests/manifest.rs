@@ -1155,6 +1155,62 @@ fn a_scheduled_sql_source_with_nothing_to_watch_is_a_caution() {
     assert!(manifest::cautions(&with("", "")).is_empty());
 }
 
+/// The TOML parser quotes the line it stopped at, and for a misspelt key beside a connection
+/// string that line is a password on its way to a build log.
+#[test]
+fn a_parse_error_never_quotes_a_line_that_may_hold_a_credential() {
+    let source = |line: &str| {
+        let text = format!("[app]\ntitle = \"t\"\n\n[[source]]\nname = \"orders\"\n{line}\n");
+        manifest::parse(&text).unwrap_err().to_string()
+    };
+    for (line, says) in [
+        (
+            "sql = { dsn = \"postgres://app:hunter2@db/x\", qurey = \"select 1\" }",
+            "unknown field `qurey`",
+        ),
+        (
+            "sql = { dsn = \"host=db user=app password=hunter2\", qurey = \"select 1\" }",
+            "unknown field `qurey`",
+        ),
+        ("sql = \"postgres://app:hunter2@db/x\"", "wrong type"),
+        (
+            "http = { url = \"https://api/x.csv?token=hunter2\", fmt = \"csv\" }",
+            "unknown field `fmt`",
+        ),
+        // Under a key there is no such thing as, and so none that says what it holds.
+        (
+            "http = { url = \"https://api/rows\", header_env = { name = \"X-Api-Key\", value = \"hunter2\" } }",
+            "unknown field `value`",
+        ),
+        (
+            "bucket = { uri = \"s3://lake/m/\", secret_key = \"hunter2\" }",
+            "unknown field `secret_key`",
+        ),
+        ("pwd = \"hunter2\"", "unknown field `pwd`"),
+        ("bucket = \"hunter2\"", "wrong type"),
+        ("sql = { dsn = hunter2 }", "invalid string"),
+        ("sql = { dsn = \"hunter2", "line 6"),
+    ] {
+        let said = source(line);
+        assert!(!said.contains("hunter2"), "{said}");
+        assert!(said.contains("line 6"), "{said}");
+        assert!(said.contains(says), "{said}");
+    }
+    // In a table of the source's own, however its header is written.
+    for header in ["[source.bucket]", "[ source.bucket ]", "  [source.http]"] {
+        let said = source(&format!("{header}\nkey = \"hunter2\""));
+        assert!(!said.contains("hunter2"), "{said}");
+        assert!(said.contains("line 7"), "{said}");
+    }
+    // Under the wrong header, by what it says.
+    let said = manifest::parse("[app]\ntitle = \"t\"\nbucket = { secret_key = \"hunter2\" }\n");
+    let said = said.unwrap_err().to_string();
+    assert!(!said.contains("hunter2"), "{said}");
+    // Any other line is quoted, which is what makes the message worth reading.
+    let said = source("csv = \"sales.csv\"\n\n[[cell]]\nnmae = \"total\"");
+    assert!(said.contains("nmae = \"total\""), "{said}");
+}
+
 // ── how a metric writes its number ─────────────────────────────────────────────────────
 
 #[test]

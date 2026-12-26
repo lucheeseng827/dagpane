@@ -82,8 +82,107 @@ fn a_bucket_source_that_cannot_work_is_refused_when_the_app_compiles() {
     ))
     .contains("plain http"));
     assert!(refused(&bucket(", max_bytes = 0")).contains("`max_bytes = 0`"));
-    assert!(refused("bucket = { uri = \"https://lake/m/\" }").contains("s3://"));
+    assert!(refused("bucket = { uri = \"https://lake/m/\" }").contains("an Azure container"));
+    assert!(refused("bucket = { uri = \"lake/m/\" }").contains("s3://"));
+    // What is said of one cloud's store and means nothing to another's.
+    let azure = |rest: &str| {
+        format!("bucket = {{ uri = \"abfss://marts@acmelake.dfs.core.windows.net/o/\", {rest} }}")
+    };
+    for (source, says) in [
+        (
+            "bucket = { uri = \"gs://lake/m/\", region = \"eu\" }".to_string(),
+            "leave it out",
+        ),
+        (azure("region = \"westeurope\""), "leave it out"),
+        (
+            "bucket = { uri = \"gs://lake/m/\", secret_key_env = \"K\" }".to_string(),
+            "named together",
+        ),
+        (
+            azure("access_key_env = \"A\", secret_key_env = \"K\""),
+            "has one key and its name is in the URI",
+        ),
+        (azure("access_key_env = \"A\""), "named together"),
+    ] {
+        let why = refused(&source);
+        assert!(why.contains(says), "{source}: {why}");
+    }
     assert!(refused("bucket = { uri = \"s3://lake/m/\" }\ncsv = \"x.csv\"").contains("bucket"));
+}
+
+#[test]
+fn an_app_reads_the_last_objects_of_a_prefix() {
+    let s3 = FakeS3::start();
+    for day in 1..=5 {
+        s3.put_at(
+            &format!("marts/orders/dt={day}/part-0.csv"),
+            "n\n".to_string() + &"1\n".repeat(day),
+            day as u64,
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let app = compile(
+        dir.path(),
+        &format!(
+            "bucket = {{ uri = \"s3://lake/marts/orders/\", endpoint = \"{}\", select = \"all\", \
+             last = 2 }}",
+            s3.endpoint()
+        ),
+    )
+    .unwrap();
+    let (mut session, _) = dagpane_app::AppSession::open(std::sync::Arc::new(app));
+    let views = serde_json::to_string(&session.full_views()).unwrap();
+    let rows = |n: usize| views.contains(&format!("\"{n}\"")) || views.contains(&format!(":{n}"));
+    assert!(
+        rows(9) && !rows(15),
+        "days 4 and 5 are nine rows of fifteen: {views}"
+    );
+    assert_eq!(s3.lists_and_gets().1, 2, "and only those are fetched");
+}
+
+#[test]
+fn keys_that_cannot_be_kept_are_refused_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = |rest: &str| {
+        let source = format!("bucket = {{ uri = \"s3://lake/m/\"{rest} }}");
+        compile(dir.path(), &source).unwrap_err()
+    };
+    for one in ["", ", select = \"newest\""] {
+        let err = refused(&format!("{one}, last = 7"));
+        assert!(
+            err.contains("`last` keeps the newest") && err.contains("set `select = \"all\"`"),
+            "{err}"
+        );
+    }
+    assert!(refused(", select = \"all\", last = 0").contains("`last = 0` would read nothing"));
+    refused(", select = \"all\", last = -1");
+
+    for named in ["access_key_env", "secret_key_env", "session_token_env"] {
+        let err = refused(&format!(", credentials = \"ambient\", {named} = \"K\""));
+        assert!(err.contains("leave one or the other out"), "{err}");
+    }
+    // Whatever is there in place of the word may be a key, and is not repeated.
+    let err = refused(", credentials = \"wJalrXUt\"");
+    assert!(
+        err.contains("it is `ambient`") && !err.contains("wJalrXUt"),
+        "{err}"
+    );
+    let err = refused(", credentials = \"ambient\", endpoint = \"http://10.0.0.5:9000\"");
+    assert!(err.contains("plain http"), "{err}");
+}
+
+/// A manifest that uses neither key is written out as it was before there were any.
+#[test]
+fn a_bucket_source_that_uses_neither_key_is_written_without_them() {
+    let written = |rest: &str| {
+        let source = format!("bucket = {{ uri = \"s3://lake/m/\"{rest} }}");
+        let read: dagpane_app::Manifest = toml::from_str(&manifest(&source)).unwrap();
+        toml::to_string(&read).unwrap()
+    };
+    let without = written("");
+    assert!(!without.contains("last") && !without.contains("credentials"));
+    let with = written(", select = \"all\", last = 7, credentials = \"ambient\"");
+    assert!(with.contains("last = 7") && with.contains("credentials = \"ambient\""));
 }
 
 /// The bucket example in `docs/CUSTOMISING.md` is a manifest that parses, with the fields it

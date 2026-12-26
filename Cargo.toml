@@ -45,7 +45,7 @@ resolver = "2"
 members = ["crates/core", "crates/connect", "crates/app", "crates/auth", "crates/host", "crates/serve", "crates/cli", "crates/frame-arrow", "crates/wasm"]
 
 [workspace.package]
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
@@ -93,9 +93,13 @@ rust-version = "1.85"
 #     install works. `ring` is crypto, not a network client.
 #   no HTTP client and no database driver in any DEFAULT build. The rule used to be "nowhere",
 #     and it was worth what it cost: a data app runtime that phones home is not one anybody
-#     self-hosts. It is now "`crates/connect` only, behind `http` and `sql`, both off" — so
-#     `cargo build` of this workspace still links neither, and CI names that one manifest as
-#     the only place either may appear. Anywhere else is still a build failure.
+#     self-hosts. It is now "`crates/connect` only, behind `http`, `sql` and `bucket`, all off" —
+#     so `cargo build` of this workspace still links neither, and CI names that one manifest as
+#     the only place either may appear. Anywhere else is still a build failure. The container
+#     image is built with the three on, in the Dockerfile: docs/adr/0016.
+#   no Prometheus client in `serve` — `/metrics` is lines of text, held to the format by a
+#     parser in the tests. A client's registry hands out series by name at run time, which is
+#     how a label nobody meant to publish is published.
 # NOT inherited by the member crates. Every crate spells out its own `version`/`edition`/
 # `license`/`repository`/`rust-version` and its own dependency versions, for the reason each
 # crate manifest's header gives: cargo resolves `workspace = true` against whichever workspace
@@ -104,12 +108,12 @@ rust-version = "1.85"
 # step with the crates by review, not by cargo — plus `cargo add` ergonomics. If you change a
 # version here, change it in the crate that uses it too.
 [workspace.dependencies]
-dagpane-core = { path = "crates/core", version = "0.4.1" }
-dagpane-connect = { path = "crates/connect", version = "0.4.1" }
-dagpane-auth = { path = "crates/auth", version = "0.4.1" }
-dagpane-app = { path = "crates/app", version = "0.4.1" }
-dagpane-host = { path = "crates/host", version = "0.4.1" }
-dagpane-serve = { path = "crates/serve", version = "0.4.1" }
+dagpane-core = { path = "crates/core", version = "0.5.0" }
+dagpane-connect = { path = "crates/connect", version = "0.5.0" }
+dagpane-auth = { path = "crates/auth", version = "0.5.0" }
+dagpane-app = { path = "crates/app", version = "0.5.0" }
+dagpane-host = { path = "crates/host", version = "0.5.0" }
+dagpane-serve = { path = "crates/serve", version = "0.5.0" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

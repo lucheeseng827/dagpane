@@ -19,7 +19,9 @@ use dagpane_core::Session;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Footprint {
     /// Resident bytes held by the app's loaded sources, summed over
-    /// [`dagpane_core::frame::Frame::memory_size`].
+    /// [`dagpane_core::frame::Frame::memory_size`], and by what a source keeps between reads
+    /// ([`Source::held_bytes`](dagpane_app::Source::held_bytes)): the objects a bucket
+    /// source fetched, which can weigh as much as its rows.
     ///
     /// **This is the app's data, not the process's.** It excludes the graph's own nodes, the
     /// compiled pipelines, every session's slot vector, and the allocator's slack. Those are
@@ -50,6 +52,9 @@ impl Footprint {
                 source_bytes += frame.memory_size() as u64;
                 source_rows += frame.rows() as u64;
             }
+        }
+        for bound in &app.sources {
+            source_bytes += bound.source.held_bytes();
         }
 
         Footprint {
@@ -167,7 +172,10 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dagpane_core::{Column, Table, Value};
+    use dagpane_app::{BoundSource, SourceError, Version};
+    use dagpane_core::frame::{Frame, FrameBuilder};
+    use dagpane_core::{Column, ColumnType, Table, Value};
+    use std::sync::Arc;
 
     fn app_with_source(rows: usize) -> App {
         let mut b = dagpane_core::Graph::builder();
@@ -185,6 +193,7 @@ mod tests {
             theme: None,
             arrangement: None,
             presets: Vec::new(),
+            download: None,
             title: "t".into(),
             subtitle: None,
             // Hand-built and undivided: nothing here is placed anywhere but the server.
@@ -215,6 +224,47 @@ mod tests {
         );
     }
 
+    /// A source that keeps 1,000 bytes of what it fetched.
+    #[derive(Debug)]
+    struct Keeps;
+
+    impl dagpane_app::Source for Keeps {
+        fn describe(&self) -> String {
+            "a source that keeps what it fetched".into()
+        }
+        fn schema(&self) -> Result<Vec<(String, ColumnType)>, SourceError> {
+            unreachable!("nothing here reads it")
+        }
+        fn load(&self, _: Box<dyn FrameBuilder>) -> Result<Arc<dyn Frame>, SourceError> {
+            unreachable!("nothing here reads it")
+        }
+        fn version(&self) -> Result<Version, SourceError> {
+            unreachable!("nothing here reads it")
+        }
+        fn held_bytes(&self) -> u64 {
+            1_000
+        }
+    }
+
+    #[test]
+    fn a_footprint_counts_what_a_source_keeps_beside_its_rows() {
+        let mut app = app_with_source(10);
+        let rows = Footprint::of(&app).source_bytes;
+        app.sources.push(BoundSource {
+            cell: "data".into(),
+            source: Arc::new(Keeps),
+            loaded_version: Version::unknowable(),
+            loaded_label: None,
+            refresh_secs: None,
+            declared: None,
+            undeclared: Vec::new(),
+            order_by: Vec::new(),
+            unread: None,
+            push: None,
+        });
+        assert_eq!(Footprint::of(&app).source_bytes, rows + 1_000);
+    }
+
     #[test]
     fn a_graph_with_no_loaded_source_costs_no_bytes() {
         let mut b = dagpane_core::Graph::builder();
@@ -225,6 +275,7 @@ mod tests {
             theme: None,
             arrangement: None,
             presets: Vec::new(),
+            download: None,
             title: "t".into(),
             subtitle: None,
             cut: dagpane_core::Cut::whole(&graph),

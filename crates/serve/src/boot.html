@@ -1,0 +1,28 @@
+// A bare address opens on the view this viewer chose to open with, if they chose one — put in
+// the state *before* the socket opens, so the server's first pass is that view and the page is
+// not drawn once at the defaults and again a moment later. A link that carries state wins: it
+// is somebody showing them something. Here, at the end, because it uses the views code above.
+const openedBare = Object.keys(saved).length === 0 && !EMBED;
+if (openedBare) {
+  const start = readViews().start;
+  if (start && !start.dormant && fitsResume(start.set)) {
+    saved = Object.assign({}, start.set);
+    openedWith = { name: start.name, owner: start.owner };
+    writeSaved();
+  }
+}
+
+// An engine in this tab needs no front door: there is no server to be refused by, and the
+// data is already in the page. A served app asks the front door first — with none configured
+// `frontDoor` returns immediately and this is the same single `connect()` it always was, and
+// with one the page may navigate away to the provider and come back here with a code.
+if (window.DAGPANE_LOCAL) {
+  connectLocal(window.DAGPANE_LOCAL);
+} else {
+  frontDoor().then((door) => {
+    if (door.open) connect(door.token);
+  });
+}
+</script>
+</body>
+</html>

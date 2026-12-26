@@ -641,8 +641,21 @@ async fn under_run_a_viewer_stuck_in_a_write_cannot_hold_the_stop() {
     // held to the grace and says what it left, rather than waiting the write deadline out.
     let dir = app_dir();
     let manifest = arg(&dir.path().join("wide.toml"));
+    // Neither limit is this test's: on a busy machine either could drop the viewer first, and
+    // then nobody is stuck when the signal arrives.
+    let patient = PATIENCE.as_secs().to_string();
+    let run = ["run", &manifest, "--port", "0"];
+    let limits = [
+        "--write-timeout-seconds",
+        &patient,
+        "--ping-timeout-seconds",
+        &patient,
+    ];
     let server = start(
-        command(&["run", &manifest, "--port", "0"]),
+        run.iter()
+            .chain(&limits)
+            .map(|word| word.to_string())
+            .collect(),
         "dagpane: http://",
         |port| format!("127.0.0.1:{port}"),
     )
@@ -659,8 +672,9 @@ async fn under_run_a_viewer_stuck_in_a_write_cannot_hold_the_stop() {
     if !matches!(tokio::time::timeout(PATIENCE, asking).await, Ok(Ok(()))) {
         panic!("the requests did not go out\n{}", server.output());
     }
-    // Long enough for the answers to back up behind it, and well inside the write deadline.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // Until the answers have backed up behind it. Megabytes of them have to be made first, which
+    // a debug build on a busy machine does not do in a second.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let (mut reading, _) = server.open(None).await;
 
     let asked = Instant::now();

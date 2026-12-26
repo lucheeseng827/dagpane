@@ -11,6 +11,9 @@ use dagpane_core::frame::Frame;
 use dagpane_core::{CellError, ColumnType, Outcome, Value};
 use serde::{Deserialize, Serialize};
 
+use crate::chart::{Chart, ChartView};
+use crate::table::{Browse, ColumnLook};
+
 /// How a pane presents its cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "pane", rename_all = "snake_case")]
@@ -52,8 +55,15 @@ pub enum PaneKind {
     Table {
         /// How many rows to send. The cap is on the *wire*, not on the cell: the table is
         /// computed in full and the view carries the true height beside the rows it sends.
-        #[serde(default = "default_max_rows")]
+        #[serde(default = "default_max_rows", deserialize_with = "rows")]
         max_rows: usize,
+        /// Whether a viewer may sort the table, search it and turn its pages: every row the cell
+        /// holds then, and not the first `max_rows` alone. Omitted from the encoding when not.
+        #[serde(default, skip_serializing_if = "is_false")]
+        browse: bool,
+        /// How the page draws a column that is more than its text.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        columns: std::collections::BTreeMap<String, ColumnLook>,
     },
     /// One bar per row.
     Bar {
@@ -65,7 +75,8 @@ pub enum PaneKind {
     /// One point per row, in row order.
     Line {
         /// The column holding each point's x: numeric, or text holding ISO-8601 dates or
-        /// timestamps, which are spaced by time. A categorical axis is a [`PaneKind::Bar`].
+        /// timestamps, which are spaced by time. Names along the axis are for a
+        /// [`PaneKind::Bar`] or a [`PaneKind::Chart`].
         x_column: String,
         /// The column holding each point's y. Must be numeric.
         y_column: String,
@@ -73,10 +84,10 @@ pub enum PaneKind {
     /// A pane this crate does not know how to draw, handed to a renderer the **client**
     /// supplies.
     ///
-    /// The four variants above are closed: adding a treemap meant editing this enum, [`View`],
-    /// [`render`], the manifest compiler and the client's own `switch` — five places in two
-    /// crates, and a rebuilt server binary. That is the right cost for a vocabulary the
-    /// runtime has to understand, and the wrong cost for a drawing.
+    /// The kinds above, and the charts of [`PaneKind::Chart`], are closed: a new one means editing
+    /// this enum or [`crate::chart`], the view it is sent as and the page's own script, in two
+    /// crates, and a rebuilt server binary. That is the right cost for a vocabulary the runtime has
+    /// to understand, and the wrong cost for a drawing one app wants.
     ///
     /// This variant is the seam. The engine does what it is actually good at — decide which
     /// rows exist, decide whether anything moved, and put the answer on the wire — and hands
@@ -89,7 +100,7 @@ pub enum PaneKind {
     /// because it never touches the path that decides what goes on the wire.
     Custom {
         /// The renderer's name, as the client registered it. Not resolved here: this crate
-        /// has no opinion about what draws a `"sankey"`, and a server that refused to start
+        /// has no opinion about what draws a `"seats"`, and a server that refused to start
         /// because a browser had not loaded a script yet would be checking the wrong thing in
         /// the wrong process.
         renderer: String,
@@ -106,7 +117,7 @@ pub enum PaneKind {
         ///
         /// The default is higher than a table's because the shapes differ in what they are
         /// for: fifty rows is a page of a table and a fiftieth of a sparkline.
-        #[serde(default = "default_custom_max_rows")]
+        #[serde(default = "default_custom_max_rows", deserialize_with = "rows")]
         max_rows: usize,
         /// Whatever the renderer wants, passed through from the manifest untouched.
         ///
@@ -122,10 +133,23 @@ pub enum PaneKind {
         #[serde(default)]
         options: std::collections::BTreeMap<String, serde_json::Value>,
     },
+    /// One of the charts the page draws itself: see [`crate::chart`].
+    ///
+    /// Everything about how it looks is here, on the pane, which the page is sent once. The
+    /// [`View`] holds only the numbers. Nested rather than flattened as the other kinds are, because
+    /// a chart's `x` and `name` must not sit beside the pane's `id` and `title`.
+    Chart {
+        /// Which chart, over which columns, and how it looks.
+        chart: Box<Chart>,
+    },
 }
 
 fn yes() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_true(b: &bool) -> bool {
@@ -263,6 +287,27 @@ pub enum Better {
     Down,
 }
 
+/// Reads a number of rows, or the place of one, and holds one too large for this machine as the
+/// largest it has, which no table reaches either.
+///
+/// A manifest is compiled twice when its app is split: by a server, where a `usize` is 64 bits, and
+/// by the page, where it is 32. `max_rows = 5000000000`, somebody's way of saying "all of them",
+/// would otherwise compile on the one and be refused by the other.
+pub(crate) fn rows<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    u64::deserialize(deserializer).map(held)
+}
+
+/// [`rows`], for a setting that may be left out.
+pub(crate) fn some_rows<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<usize>, D::Error> {
+    Ok(Option::<u64>::deserialize(deserializer)?.map(held))
+}
+
+fn held(rows: u64) -> usize {
+    usize::try_from(rows).unwrap_or(usize::MAX)
+}
+
 fn default_max_rows() -> usize {
     50
 }
@@ -297,6 +342,13 @@ pub struct Pane {
     /// nothing sends the opening frame it always sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<crate::look::PaneLayout>,
+    /// The control a click on a bar, a slice or a point sets, by input name: to what that mark
+    /// stands for, and back to its default when it is clicked again. The page does what moving
+    /// the control by hand does and nothing else, so the server checks it as it checks that.
+    ///
+    /// Checked by the compiler, and omitted from the encoding when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_click: Option<String>,
     /// How to present the cell's value.
     #[serde(flatten)]
     pub kind: PaneKind,
@@ -350,6 +402,16 @@ pub enum View {
         rows: Vec<Vec<Value>>,
         /// The table's real height. `rows.len()` is what was sent.
         total_rows: usize,
+        /// How many rows come before the first one sent, for a viewer on a later page. Omitted
+        /// from the encoding at zero, and so are the two below when there is nothing to say.
+        #[serde(default, skip_serializing_if = "crate::table::is_zero")]
+        offset: usize,
+        /// How many rows hold what the viewer searched for.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        matched: Option<usize>,
+        /// The least and the most in each column drawn as bars, over all of the table's rows.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        spans: std::collections::BTreeMap<String, [f64; 2]>,
     },
     /// A bar chart, one bar per row.
     Bar {
@@ -383,6 +445,8 @@ pub enum View {
         #[serde(flatten)]
         data: CustomData,
     },
+    /// The numbers of a [`PaneKind::Chart`], as one small table whatever the kind.
+    Chart(ChartView),
     /// The cell is in error. A pane in error is still a pane: it keeps its place on the
     /// page and says what went wrong, rather than disappearing and taking the layout with it.
     Error {
@@ -422,6 +486,11 @@ pub enum CustomData {
 
 /// Render one cell's current outcome through one pane.
 pub fn render(pane: &Pane, outcome: &Outcome) -> View {
+    render_for(pane, outcome, &Browse::default())
+}
+
+/// [`render`], for a viewer who is looking at a table pane in their own way.
+pub fn render_for(pane: &Pane, outcome: &Outcome, how: &Browse) -> View {
     let value = match outcome {
         Outcome::Error { error } => {
             return View::Error {
@@ -452,8 +521,11 @@ pub fn render(pane: &Pane, outcome: &Outcome) -> View {
             target: target
                 .map(|t| target_view(value, t, *better, *decimals, *format, prefix, suffix)),
         },
-        PaneKind::Table { max_rows } => match value.as_frame() {
-            Some(t) => table_view(t, *max_rows),
+        PaneKind::Table {
+            max_rows, columns, ..
+        } => match value.as_frame() {
+            Some(t) => crate::table::view(t, *max_rows, columns, how)
+                .unwrap_or_else(|e| error_view(pane, e)),
             None => wrong_shape(pane, "a table", value),
         },
         PaneKind::Bar {
@@ -481,6 +553,13 @@ pub fn render(pane: &Pane, outcome: &Outcome) -> View {
         } => match custom_view(renderer, value, columns.as_deref(), *max_rows) {
             Ok(v) => v,
             Err(e) => error_view(pane, e),
+        },
+        PaneKind::Chart { chart } => match chart.view(&pane.cell, value) {
+            Ok(v) => View::Chart(v),
+            Err(message) => View::Error {
+                message,
+                cause: pane.cell.clone(),
+            },
         },
     }
 }
@@ -667,19 +746,6 @@ pub fn format_scalar(v: &Value) -> String {
     }
 }
 
-fn table_view(t: &dyn Frame, max_rows: usize) -> View {
-    let shown = t.head(max_rows);
-    View::Table {
-        head: t
-            .schema()
-            .into_iter()
-            .map(|(name, column_type)| Head { name, column_type })
-            .collect(),
-        rows: (0..shown.rows()).map(|r| shown.row(r)).collect(),
-        total_rows: t.rows(),
-    }
-}
-
 fn numeric_column(t: &dyn Frame, name: &str) -> Result<Vec<f64>, CellError> {
     let c = t
         .column_index(name)
@@ -760,10 +826,10 @@ fn x_axis(t: &dyn Frame, name: &str) -> Result<Vec<f64>, CellError> {
 /// Seconds since 1970-01-01T00:00:00Z for an ISO-8601 date or timestamp, or `None`.
 ///
 /// Accepted: `YYYY-MM`, `YYYY-MM-DD`, and `YYYY-MM-DD` followed by `T` or a space and
-/// `HH:MM[:SS[.fraction]]`, then an optional `Z` or `±HH:MM` offset. No offset means UTC: the
-/// shape of the line is what is drawn, and a whole column without offsets keeps its spacing
-/// whatever zone it was written in.
-fn iso_seconds(s: &str) -> Option<f64> {
+/// `HH:MM[:SS[.fraction]]`, then an optional `Z` or an offset: `±HH:MM`, `±HHMM`, or `±HH` as
+/// PostgreSQL prints one. No offset means UTC: the shape of the line is what is drawn, and a whole
+/// column without offsets keeps its spacing whatever zone it was written in.
+pub(crate) fn iso_seconds(s: &str) -> Option<f64> {
     let s = s.trim();
     let num = |part: &str, len: usize| -> Option<i64> {
         (part.len() == len && part.bytes().all(|b| b.is_ascii_digit()))
@@ -814,8 +880,15 @@ fn iso_seconds(s: &str) -> Option<f64> {
         match offset {
             "" | "Z" | "z" => {}
             _ => {
-                let sign = if offset.starts_with('-') { 1.0 } else { -1.0 };
-                let (oh, om) = offset[1..].split_once(':')?;
+                let (sign, digits) = match offset.strip_prefix('-') {
+                    Some(digits) => (1.0, digits),
+                    None => (-1.0, offset.strip_prefix('+')?),
+                };
+                let (oh, om) = match digits.split_once(':') {
+                    Some(parts) => parts,
+                    None if digits.len() == 4 => (digits.get(..2)?, digits.get(2..)?),
+                    None => (digits, "00"),
+                };
                 let (oh, om) = (num(oh, 2)?, num(om, 2)?);
                 if oh > 23 || om > 59 {
                     return None;
@@ -856,6 +929,7 @@ mod tests {
     fn pane(kind: PaneKind) -> Pane {
         Pane {
             layout: None,
+            on_click: None,
             id: "p".into(),
             cell: "c".into(),
             title: None,
@@ -878,7 +952,11 @@ mod tests {
         let View::Table {
             rows, total_rows, ..
         } = render(
-            &pane(PaneKind::Table { max_rows: 10 }),
+            &pane(PaneKind::Table {
+                max_rows: 10,
+                browse: false,
+                columns: Default::default(),
+            }),
             &Outcome::ok(Value::table(big)),
         )
         else {
@@ -1011,7 +1089,11 @@ mod tests {
     #[test]
     fn a_pane_given_the_wrong_shape_says_so_and_names_both_ends() {
         let v = render(
-            &pane(PaneKind::Table { max_rows: 10 }),
+            &pane(PaneKind::Table {
+                max_rows: 10,
+                browse: false,
+                columns: Default::default(),
+            }),
             &Outcome::ok(Value::int(3)),
         );
         let View::Error { message, .. } = v else {
@@ -1059,6 +1141,11 @@ mod tests {
             iso_seconds("2026-11-09T07:30:00-04:30"),
             Some(1_794_225_600.0)
         );
+        // As PostgreSQL prints one, and with no colon.
+        for noon in ["12:00:00+00", "07:00:00-05", "14:00:00+0200", "07:30-0430"] {
+            let said = format!("2026-11-09 {noon}");
+            assert_eq!(iso_seconds(&said), Some(1_794_225_600.0), "{said}");
+        }
         assert_eq!(
             iso_seconds("2026-11-09T12:00:00.250Z"),
             Some(1_794_225_600.25)
@@ -1082,6 +1169,12 @@ mod tests {
             "2026-11-09T",
             "2026-11-09T25:00",
             "2026-11-09T12:00:00+2",
+            "2026-11-09T12:00:00+020",
+            "2026-11-09T12:00:00+2460",
+            "2026-11-09T12:00:00+a€",
+            "2026-11-09T12:00:00Z02",
+            "2026-11-09T12:00:00Z0200",
+            "2026-11-09T12:00:00z02:00",
             "2026-11T12:00",
             "2026-11-09-01",
             "2026-11-09T12:00:00.",

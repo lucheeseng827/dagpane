@@ -169,3 +169,18 @@ questions inside it.
 variants because there are two places to be. A third — an edge worker, a second server —
 would generalise to a total order over sides with the same monotonicity rule, and nothing here
 forecloses it, but writing it before anything needs it would be inventing requirements.
+
+## Amendment, 2026-12: what the page is told of a source
+
+The opening frame of a split app does carry the page's half of the manifest and its boundary
+schemas, as the first question above asked for. The manifest in it was the whole one, so each
+`[[source]]` was there as its author wrote it: a connection string with its password, a URL with its
+query, the name of a bucket and of the variables that hold its keys, in a message written for
+anybody who opens the page. No `dagpane` command has sent one, because none serves a split yet. A
+program that opens the server's side itself, with `AppSession::open_side`, would have.
+
+It now carries a source's name, columns, order, window and refresh interval, and nothing about where
+the rows are: the page is sent rows and never reads a source. The code that strips it names every
+field of a source, so that a field added later does not compile until somebody has decided about it
+here too.
+`the_pages_half_does_not_say_where_a_source_is` holds it, in `crates/app/tests/placement.rs`.

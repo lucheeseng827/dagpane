@@ -1,18 +1,20 @@
 # dagpane-cli — the `dagpane` binary
 
-Eight commands, and the ordering of the first four is deliberate. Nothing is decided in this
+Ten commands, and the ordering of `check` to `run` is deliberate. Nothing is decided in this
 crate: it parses arguments, calls `dagpane-app`, and formats. A number printed here is a number
 some test in `dagpane-core` already asserted.
 
 | command | what it answers |
 |---|---|
+| `new` | what does a dashboard over this file look like? Writes `<dir>/app.toml` from a CSV, JSON, NDJSON or Parquet file, compiled before it is written. `--records data.items` says where the rows are in a JSON file that is not all rows. |
 | `check` | is this app well-formed? Exits non-zero and names what is wrong. Also reports the **cut**, for an app that placed any cell with `place = "client"`: how wide the frontier is, and how many controls would need no network. |
 | `graph` | what will the runtime actually do — before it runs. `--format text\|mermaid\|json`. |
 | `explain` | what did this one interaction cost? `--set`, and `--change-column` and `--replace-source` for what the *data* moving costs. |
 | `run` | serve it, here, now. Loopback, a URL printed, and you to stop it. |
-| `serve` | serve it as one replica of however many. Every interface, `/healthz` and `/readyz` on a listener you do not publish, a drain that goes unready before it stops accepting, `SIGTERM`, and the origins you publish it at. |
+| `serve` | serve it as one replica of however many. Every interface, `/healthz`, `/readyz` and `/metrics` on a listener you do not publish, a drain that goes unready before it stops accepting, `SIGTERM`, and the origins you publish it at. |
 | `refresh` | re-read the sources and print what that cost. `--force`, `--watch`. |
-| `host` | serve every manifest in a directory from one process, routed by the `Host` header. Operated like `serve`: probes, a drain, and an idle sweep that actually runs. Readiness is whether this process can compile and serve — **not** whether every app it holds is healthy. |
+| `host` | serve every manifest in a directory from one process, routed by the `Host` header. Operated like `serve`: probes, metrics, a drain, and an idle sweep that actually runs. Readiness is whether this process can compile and serve — **not** whether every app it holds is healthy. |
+| `worker` | read the `http`, `sql` and `bucket` sources of one or many manifests for everybody who serves them: on each one's `refresh_secs`, viewers or none, into the directory or bucket `--snapshots` names. `serve` and `host` with the same `--snapshots` show what is there and never ask the source. `--once` does it now and exits. |
 | `export` | write it as static files with the engine compiled into the page — no server. |
 
 `check` and `graph` are only possible because the edges are written down rather than
@@ -177,6 +179,10 @@ from one that could, an answer at every address it printed.
 server at the number given. What each setting does once it is there is `dagpane-serve`'s to
 test. Its three tests take about six seconds when they can run at once, on three cores or more,
 and about three times that on one.
+`tests/worker.rs` runs `dagpane worker`, and `tests/snapshots.rs` runs `serve` and `host` over a store:
+what each prints, what it waits for, what it exits with, and which mistakes in a command line are
+refused. The feature is `snapshots`, on by default; a store in a bucket also needs `bucket`, which
+the published image has.
 
 ```sh
 cargo test -p dagpane-cli

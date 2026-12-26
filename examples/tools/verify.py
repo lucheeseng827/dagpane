@@ -68,6 +68,13 @@ INTERACTIONS = {
     # which is the point. If a `place` line ever started changing them, this row would move.
     "20-placed.toml": ["min_amount=400"],
     "21-orders-churn.toml": ["min_amount=800"],
+    "22-orders-feed.toml": ["region=north"],
+    # The plan rather than the tag: it is the control the comparison between plans is fenced
+    # off from.
+    "23-support-tickets.toml": ["plan=business"],
+    "24-chart-gallery.toml": ["region=north"],
+    "25-click-through.toml": ["regions=north,south"],
+    "26-account-book.toml": ["plan=scale"],
     # The app every number in the top-level README is measured on. Included so a change to
     # the engine that breaks the headline example fails here too.
     "../sales.toml": ["min_amount=400"],
@@ -91,6 +98,54 @@ WORKSHOP = [
     ("undo", None, None, None, None, None, True),
     ("new-day", "ordered.toml", "applied", 7, 6, [], True),
 ]
+
+
+# The changes `examples/README.md` has its reader append to 22-orders-feed's file, in order, each
+# with what it says they cost: (what, line, outcome, rows left, cells run, panes sent).
+_DELIVERED = (
+    '{"op":"u","source":{"lsn":27000000},"after":{"id":54,"region":"east",'
+    '"status":"delivered","amount":454.59,"placed_at":"2026-08-04T07:12:00Z"}}'
+)
+_DELETED = '{"op":"d","source":{"lsn":27000001},"before":{"id":54}}'
+FEED = [
+    ("delivered", _DELIVERED, "applied", 59, 6, 4),
+    ("deleted", _DELETED, "applied", 58, 5, 3),
+    # The first line again, after the delete: an older change, so the order stays deleted.
+    ("late", _DELIVERED, "same", 58, 0, 0),
+]
+
+
+def feed():
+    """Append the README's changes to a copy of the feed and check what each one costs."""
+    print("\ndagpane: the change feed, line by line\n")
+    failures = []
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = pathlib.Path(tmp)
+        (tmp / "apps").mkdir()
+        (tmp / "data").mkdir()
+        app = tmp / "apps" / "22-orders-feed.toml"
+        live = tmp / "data" / "orders_changes.ndjson"
+        shutil.copyfile(APPS / app.name, app)
+        shutil.copyfile(ROOT / "data" / live.name, live)
+        for what, line, *want in FEED:
+            if line not in readme:
+                failures.append(f"feed {what}: README.md no longer has the line `{line}`")
+            grown = tmp / "next.ndjson"
+            grown.write_text(live.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+            out = run(["explain", str(app), "--replace-source", f"orders={grown}", "--json"])
+            if out is None:
+                failures.append(f"feed {what}: explain failed")
+                continue
+            i = json.loads(out)["interaction"]
+            ran = sum(1 for s in i["trace"]["steps"] if s["outcome"] == "evaluated")
+            got = [i["replaced_source"]["outcome"], i["replaced_source"].get("rows"), ran,
+                   len(i["panes_sent"])]
+            print(f"  {what:<12} {got[0]:<12} rows {got[1]}  ran {ran}  sent {got[3]}")
+            if got != want:
+                failures.append(f"feed {what}: README says {want}, explain says {got}")
+            grown.replace(live)
+    return failures
 
 
 def workshop():
@@ -140,6 +195,7 @@ def workshop():
             if apply:
                 upstream(act)
     return failures
+
 
 def run(args):
     """Run `dagpane` with `args`; return stdout, or None having printed why it failed."""
@@ -197,6 +253,7 @@ def main():
         if panes_sent == 0:
             failures.append(f"{label}: no pane changed — `{sets[0]}` is wired to nothing")
 
+    failures += feed()
     failures += workshop()
 
     print()
@@ -206,7 +263,8 @@ def main():
             print(f"  - {f}")
         return 1
     print(f"ok — {len(INTERACTIONS)} apps compile, and every one of them skipped work; the "
-          f"workshop's {len(WORKSHOP) - 1} counts are the ones its README prints.")
+          f"feed's {len(FEED)} counts and the workshop's {len(WORKSHOP) - 1} are the ones their "
+          "READMEs print.")
     return 0
 
 

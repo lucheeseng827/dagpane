@@ -45,15 +45,21 @@
 //! milliseconds, paid once per replica per rollout.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
+
+use crate::metrics::{self, Metrics, Role};
 
 /// Where a process is in its life, as a probe sees it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
+    /// Not accepting yet: waiting for what the app cannot be compiled without, or compiling it.
+    /// Only a replica made by [`Lifecycle::starting`] is ever here; any other is compiled before
+    /// there is anything to ask.
+    Starting,
     /// Accepting, and asking to be sent work.
     Serving,
     /// Asking **not** to be sent more, while still accepting and still finishing what it has.
@@ -267,7 +273,37 @@ pub struct Lifecycle {
     state: watch::Sender<State>,
     stop: watch::Sender<bool>,
     drain: Duration,
-    health: Arc<dyn Health>,
+    /// Behind a lock because a replica that is starting says less of itself than one that has
+    /// compiled its app.
+    health: Mutex<Arc<dyn Health>>,
+    /// The sources a replica that is starting waits for.
+    waiting_for: Mutex<Vec<String>>,
+    metrics: Arc<Metrics>,
+}
+
+/// What a replica says it is before its app is compiled: an [`Identity`] without the counts, which
+/// nobody knows yet. The digest is there, because the manifest has been read, and because a
+/// rollout that is stuck here is one where somebody will want to know which manifest is waiting.
+#[derive(Debug)]
+struct NotYet {
+    app: String,
+    fingerprint: String,
+}
+
+impl Health for NotYet {
+    fn describe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "app",
+            "app": self.app,
+            "fingerprint": self.fingerprint,
+            "version": env!("CARGO_PKG_VERSION"),
+        })
+    }
+}
+
+/// What a lock guards here is never left half-written, so one a panic poisoned is still good.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Lifecycle {
@@ -277,24 +313,81 @@ impl Lifecycle {
     /// that product is how long the balancer may take to notice, and this is the window it has
     /// to notice in. Too short and the last few connections are reset; too long and a rollout
     /// is slow. Neither is silent, which is why it is a number and not a guess.
+    ///
+    /// Its metrics say `role="serve"` and this crate's version. [`Lifecycle::with_metrics`] is
+    /// how a program says its own.
     pub fn new(identity: Identity, drain: Duration) -> Lifecycle {
         Lifecycle::describing(Arc::new(identity), drain)
+            .with_metrics(Metrics::new(Role::Serve, env!("CARGO_PKG_VERSION")))
     }
 
     /// [`Lifecycle::new`], for a process whose description changes while it runs — a
     /// [`Fleet`], or anything else implementing [`Health`].
+    ///
+    /// Its metrics say `role="host"` until [`Lifecycle::with_metrics`] says otherwise.
     pub fn describing(health: Arc<dyn Health>, drain: Duration) -> Lifecycle {
         Lifecycle {
             state: watch::channel(State::Serving).0,
             stop: watch::channel(false).0,
             drain,
-            health,
+            health: Mutex::new(health),
+            waiting_for: Mutex::default(),
+            metrics: Arc::new(Metrics::new(Role::Host, env!("CARGO_PKG_VERSION"))),
         }
+    }
+
+    /// [`Lifecycle::new`], for a replica whose app is not compiled yet: [`State::Starting`] until
+    /// [`Lifecycle::serving`]. `app` is its name and `manifest` the manifest's own bytes, as
+    /// [`Identity::of`] takes them. For [`crate::serve_replica_when`].
+    pub fn starting(app: impl Into<String>, manifest: &str, drain: Duration) -> Lifecycle {
+        let health = NotYet {
+            app: app.into(),
+            fingerprint: dagpane_host::manifest_digest(manifest).to_string(),
+        };
+        let lifecycle = Lifecycle::describing(Arc::new(health), drain)
+            .with_metrics(Metrics::new(Role::Serve, env!("CARGO_PKG_VERSION")));
+        lifecycle.state.send_replace(State::Starting);
+        lifecycle
+    }
+
+    /// Say what a replica that is starting waits for, by name: what `/readyz` answers with, beside
+    /// its `503`. Replaces what was said before; none is a replica that waits for nothing more and
+    /// is compiling.
+    pub fn waiting_for(&self, sources: Vec<String>) {
+        *locked(&self.waiting_for) = sources;
+    }
+
+    /// The app is compiled, and is being served: it describes itself as `identity` from now on,
+    /// and asks to be sent work — unless it has been asked to stop meanwhile, which is only ever
+    /// followed by stopping.
+    pub fn serving(&self, identity: Identity) {
+        *locked(&self.health) = Arc::new(identity);
+        self.state.send_if_modified(|state| {
+            let starting = *state == State::Starting;
+            if starting {
+                *state = State::Serving;
+            }
+            starting
+        });
+    }
+
+    /// The same replica, reporting `metrics` at `/metrics`. Before it is served: a server counts
+    /// into whichever it finds here when it starts.
+    pub fn with_metrics(mut self, metrics: impl Into<Arc<Metrics>>) -> Lifecycle {
+        self.metrics = metrics.into();
+        self
+    }
+
+    /// What this process counts, and the page it reports it on.
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
     }
 
     /// What this process says it is, asked now.
     pub fn describe(&self) -> serde_json::Value {
-        self.health.describe()
+        // Let go of before it is asked: a fleet describes itself at some length.
+        let health = Arc::clone(&locked(&self.health));
+        health.describe()
     }
 
     /// How long this replica will answer `/readyz` with `503` before it stops accepting.
@@ -332,7 +425,7 @@ impl Lifecycle {
 
     /// Resolve once [`Lifecycle::request_stop`] has been called — including if it already was
     /// before this was awaited, which is why it is a watch and not a notification.
-    async fn requested(&self) {
+    pub(crate) async fn requested(&self) {
         let mut rx = self.stop.subscribe();
         while !*rx.borrow_and_update() {
             if rx.changed().await.is_err() {
@@ -356,7 +449,7 @@ impl Lifecycle {
         // would still be in the balancer's pool, and every connection routed to it between
         // now and the balancer's next health check would be a reset.
         self.state.send_if_modified(|s| {
-            if *s == State::Serving {
+            if matches!(*s, State::Starting | State::Serving) {
                 *s = State::Draining;
                 true
             } else {
@@ -424,22 +517,42 @@ pub async fn stop_signal() {
     }
 }
 
-/// The probe listener's two endpoints, and nothing else.
+/// The probe listener's three endpoints, and nothing else: `/healthz`, `/readyz` and
+/// `/metrics`.
 ///
 /// **A separate listener on purpose.** The app's port has four endpoints and no others, and
 /// that is a claim worth keeping — a health surface on the same port is a fifth, it collides
 /// with the renderer route's namespace, and it goes out through whatever ingress publishes
-/// the app. The supervisor is not the public, so it gets its own door.
+/// the app. The supervisor is not the public, so it gets its own door, and so does whatever
+/// scrapes the metrics.
 ///
 /// Bind it on an address the supervisor can reach and leave it out of the Service, the target
-/// group, or the upstream. It carries no row of anybody's data — an app name, a manifest
-/// digest, two counts and a state — but it is still not a page to publish.
+/// group, or the upstream. It carries no row of anybody's data — app names, source names,
+/// manifest digests, counts and a state — but it is still not a page to publish.
 pub fn admin_router(lifecycle: Arc<Lifecycle>) -> axum::Router {
     use axum::routing::get;
     axum::Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics_page))
         .with_state(lifecycle)
+}
+
+/// What this process counts and where its sources stand, for a Prometheus to scrape. See
+/// [`crate::metrics`].
+///
+/// `200` for as long as the process runs, draining included, as `/healthz` is: the counts of a
+/// replica on its way out are the ones that say how its viewers were let go.
+async fn metrics_page(
+    axum::extract::State(lifecycle): axum::extract::State<Arc<Lifecycle>>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let page = lifecycle.metrics.render(lifecycle.state().ready());
+    (
+        [(axum::http::header::CONTENT_TYPE, metrics::CONTENT_TYPE)],
+        page,
+    )
+        .into_response()
 }
 
 /// Liveness, and the replica's identity.
@@ -462,7 +575,9 @@ async fn healthz(
     axum::Json(body).into_response()
 }
 
-/// Readiness: whether to send this replica a new connection.
+/// Readiness: whether to send this replica a new connection — and of one that is starting, which
+/// sources it waits for, so that whoever asks why a rollout does not move need not go and find its
+/// log.
 async fn readyz(
     axum::extract::State(lifecycle): axum::extract::State<Arc<Lifecycle>>,
 ) -> axum::response::Response {
@@ -474,9 +589,9 @@ async fn readyz(
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    (
-        status,
-        axum::Json(serde_json::json!({ "state": state, "ready": state.ready() })),
-    )
-        .into_response()
+    let mut body = serde_json::json!({ "state": state, "ready": state.ready() });
+    if state == State::Starting {
+        body["waiting_for"] = serde_json::json!(*locked(&lifecycle.waiting_for));
+    }
+    (status, axum::Json(body)).into_response()
 }

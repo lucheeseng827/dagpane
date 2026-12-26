@@ -19,6 +19,7 @@
 #![deny(missing_debug_implementations)]
 #![deny(missing_docs)]
 
+pub mod chart;
 pub mod declared;
 pub mod embed;
 pub mod look;
@@ -27,7 +28,9 @@ pub mod order;
 pub mod preset;
 pub mod refresh;
 pub mod resume;
+pub mod source;
 pub mod sql;
+pub mod table;
 pub mod view;
 pub mod widget;
 pub mod wire;
@@ -41,15 +44,19 @@ mod session;
 /// `dagpane_app::csv::parse` should not have to care that the file moved.
 pub use dagpane_connect::csv;
 
+/// A store of snapshots, re-exported for the same reason.
+#[cfg(feature = "snapshots")]
+pub use dagpane_connect::snapshot;
 /// The source vocabulary, re-exported so a caller of this crate needs one dependency and not
 /// two. `dagpane-connect` is where these are defined and where a new source is added.
 pub use dagpane_connect::{
-    file::FileFormat, Appended, BytesSource, Label, Loaded, PushRefused, PushWindow, SchemaSource,
-    Source, SourceError, Version,
+    file::FileFormat, Appended, BytesSource, FileSource, FolderSource, Label, Loaded, PushRefused,
+    PushWindow, SchemaSource, Source, SourceError, Upstream, UpstreamFailure, Version,
 };
 
+pub use chart::{Chart, ChartKind, ChartView};
 pub use look::{
-    Arrangement, Color, Columns, Density, Height, PageLayout, PaneLayout, Scheme, Section,
+    Arrangement, Color, Columns, Density, Height, PageLayout, Palette, PaneLayout, Scheme, Section,
     SectionMode, Theme,
 };
 pub use manifest::{
@@ -58,8 +65,10 @@ pub use manifest::{
 pub use refresh::{Reading, Refresh, RefreshOutcome, SourceRefresh};
 pub use resume::{Dropped, ResumeError};
 pub use session::AppSession;
+pub use source::{Held, ReadError, SourceReader};
+pub use table::{Browse, ColumnLook};
 pub use view::{render, Better, CustomData, NumberFormat, Pane, PaneKind, TargetView, View};
-pub use widget::{Widget, WidgetKind};
+pub use widget::{OptionsFrom, Widget, WidgetKind, MAX_OPTIONS, MAX_PICKS};
 pub use wire::{
     BoundaryValue, ClientHalf, ClientMessage, ColumnSpec, FailureReason, PaneUpdate, PassStats,
     ServerMessage, SourceFreshness, SourceLabel, SourceState,
@@ -117,6 +126,8 @@ pub struct App {
     /// The views the page offers, from `[[view]]`, each checked against the controls it sets —
     /// see [`preset`]. Empty for an app that declares none.
     pub presets: Vec<preset::Preset>,
+    /// `[app] download`: whether the page offers a pane's rows as a CSV file, where the app says.
+    pub download: Option<bool>,
     /// The two halves, built once when the app compiled — `None` unless [`App::cut`] splits.
     ///
     /// Built here rather than per session, and that is the whole reason this field exists on
@@ -241,6 +252,7 @@ impl App {
             arrangement: self.arrangement.clone(),
             // The views are the manifest's too.
             presets: self.presets.clone(),
+            download: self.download,
             title: self.title.clone(),
             subtitle: self.subtitle.clone(),
             split: self
@@ -248,7 +260,15 @@ impl App {
                 .as_ref()
                 .map(|_| Arc::new(graph.split(&self.cut))),
             graph,
-            widgets: self.widgets.clone(),
+            // The controls are the manifest's, and the choices one reads are the rows'.
+            widgets: self
+                .widgets
+                .iter()
+                .map(|w| match reading.options.get(&w.cell) {
+                    Some(options) => w.with_options(options.clone()),
+                    None => w.clone(),
+                })
+                .collect(),
             panes: self.panes.clone(),
             sources: self
                 .sources

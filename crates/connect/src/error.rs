@@ -69,6 +69,16 @@ impl SourceError {
             | SourceError::Refused { source, .. } => source,
         }
     }
+
+    /// What went wrong, without the source: for a message that has named it already.
+    pub fn reason(&self) -> &str {
+        match self {
+            SourceError::Unreachable { reason, .. }
+            | SourceError::Unreadable { reason, .. }
+            | SourceError::Misconfigured { reason, .. }
+            | SourceError::Refused { reason, .. } => reason,
+        }
+    }
 }
 
 impl fmt::Display for SourceError {

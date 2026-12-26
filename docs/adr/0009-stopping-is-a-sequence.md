@@ -274,3 +274,30 @@ ROADMAP §4 are unchanged by this: a deployment shape is not the page that holds
 
 **There are no metrics.** Two endpoints that answer health and identity are not telemetry, and
 `OPERATIONS.md` still says there is no metrics endpoint, because there is not one.
+
+## Amendment, 2026-12: the probe listener has a third answer
+
+The probe listener answers `GET /metrics` too, in the Prometheus text format, so three sentences
+above are no longer the whole of it: the table's "two, on their own port", and the last section's
+"There are no metrics" and "there is no metrics endpoint".
+
+What this record decided is what put them there. The metrics are on the listener of section 3 and
+for its reasons: the app's port still has four endpoints and no others, and "do not publish this"
+is still a port left out of a `Service`. They are not a probe. Nothing about a stop reads them, a
+draining replica answers them until it exits, and `dagpane_ready` on the page is `/readyz`'s
+answer written as a number. What is counted, and what may never be a label, is
+[ADR-0016](0016-metrics-are-asked-for-and-never-sent.md).
+
+"N replicas is N × the sources" is still true, and is now easier to see: each replica reports the
+rows it holds.
+
+## Amendment, 2026-12: the reads can be shared, and the memory cannot
+
+"N replicas is N × the sources" said two things at once, and one of them now has an answer. With
+`--snapshots`, a `dagpane worker` reads each `http`, `sql` and `bucket` source once an interval, and
+any number of replicas read what it published:
+[ADR-0014](0014-one-worker-reads-and-every-replica-reads-what-it-published.md). Each replica
+still holds its app's rows, so in memory it is N × as before. Without a store, all of it stands.
+
+A worker keeps to this record: the same probe listener, and the same exit code. What it drains is
+its reads, since it has no connections.

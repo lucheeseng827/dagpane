@@ -576,3 +576,124 @@ async fn a_metered_host_counts_who_viewed_each_app_in_a_minute() {
     assert!(left, "the closed connection is still counted");
     drop(first);
 }
+
+/// Routes as the source under it does, and hands over a manifest when the test lets it: or stops
+/// in the middle, the first time, when it is told to.
+#[derive(Debug)]
+struct Gated {
+    under: MemAppSource,
+    opens: std::sync::Mutex<()>,
+    panics: std::sync::atomic::AtomicBool,
+}
+
+impl AppSource for Gated {
+    fn resolve(&self, host: &str) -> Result<dagpane_host::AppKey, dagpane_host::HostError> {
+        self.under.resolve(host)
+    }
+    fn fetch(
+        &self,
+        key: &dagpane_host::AppKey,
+    ) -> Result<dagpane_host::ManifestBytes, dagpane_host::HostError> {
+        if key.app_id.as_str() == "slow" {
+            drop(self.opens.lock());
+        }
+        if self.panics.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            panic!("a panic this test asked for");
+        }
+        self.under.fetch(key)
+    }
+}
+
+fn gated(dir: &std::path::Path) -> Arc<Gated> {
+    let csv = write_csv(dir);
+    let under = MemAppSource::new();
+    for app in ["slow", "quick"] {
+        let id = AppId::parse(app).unwrap();
+        under.publish(&format!("{app}.localhost"), &id, manifest(app, &csv), dir);
+    }
+    Arc::new(Gated {
+        under,
+        opens: std::sync::Mutex::new(()),
+        panics: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+fn roomy() -> Budget {
+    Budget::new(64 << 20, Duration::from_secs(3600))
+}
+
+/// Without a store of snapshots as much as with one. One thread serves every request here, and an
+/// app that takes long to compile does not have it.
+#[tokio::test]
+async fn an_app_that_takes_long_to_compile_keeps_nobody_from_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = gated(dir.path());
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let (holding, is_held) = std::sync::mpsc::channel::<()>();
+    let slow = Arc::clone(&source);
+    std::thread::spawn(move || {
+        let _shut = slow.opens.lock().unwrap();
+        holding.send(()).unwrap();
+        let _ = held.recv();
+    });
+    is_held.recv().unwrap();
+    let (addr, host) = start_host(source, roomy()).await;
+
+    let waiting = tokio::spawn(async move { get_page(addr, "slow.localhost").await.0 });
+    // And one who does not wait for it.
+    let mut leaving = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = b"GET / HTTP/1.1\r\nHost: slow.localhost\r\n\r\n";
+    tokio::io::AsyncWriteExt::write_all(&mut leaving, request)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(leaving);
+    assert_eq!(get_page(addr, "quick.localhost").await.0, 200);
+    assert!(!waiting.is_finished());
+    assert_eq!(host.compiles().ok, 1);
+
+    drop(hold);
+    assert_eq!(waiting.await.unwrap(), 200);
+    assert_eq!(host.compiles().ok, 2);
+}
+
+/// A viewer who leaves while their app compiles does not take it with them: the next one finds it
+/// there.
+#[tokio::test]
+async fn a_compile_nobody_waits_for_any_more_is_finished_all_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = gated(dir.path());
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let (holding, is_held) = std::sync::mpsc::channel::<()>();
+    let slow = Arc::clone(&source);
+    std::thread::spawn(move || {
+        let _shut = slow.opens.lock().unwrap();
+        holding.send(()).unwrap();
+        let _ = held.recv();
+    });
+    is_held.recv().unwrap();
+    let (addr, host) = start_host(source, roomy()).await;
+    let only = tokio::time::timeout(Duration::from_millis(300), get_page(addr, "slow.localhost"));
+    assert!(only.await.is_err(), "it left before there was an answer");
+    drop(hold);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while host.resident().is_empty() {
+        assert!(std::time::Instant::now() < until, "it was never compiled");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(get_page(addr, "slow.localhost").await.0, 200);
+    assert_eq!(host.compiles().ok, 1);
+}
+
+#[tokio::test]
+async fn a_compile_that_panics_is_an_answer_and_the_next_request_compiles_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = gated(dir.path());
+    source
+        .panics
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (addr, _) = start_host(source, roomy()).await;
+    let (status, body) = get_page(addr, "quick.localhost").await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(get_page(addr, "quick.localhost").await.0, 200);
+}

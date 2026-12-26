@@ -1,0 +1,564 @@
+# Unit tests for the rules beside this file: `promtool test rules alerts.test.yml`, from this
+# directory.
+#
+# Each alert has an input that fires it and an input beside it that must not, because a rule
+# that is always quiet and a rule that is always loud both pass a test of only one of them.
+# scripts/monitoring-check.sh fails for an alert with no firing test.
+
+rule_files: [alerts.yml, worker-cronjob.yml, worker.yml]
+evaluation_interval: 1m
+
+tests:
+  # ── DagpaneDown ─────────────────────────────────────────────────────────────────────────
+  # The only worker goes at ten minutes. Serve stays, and another job's worker stays: neither
+  # hides it, and neither is reported.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_build_info{namespace="a", job="panels", instance="w1", role="worker", version="1"}'
+        values: '1x10 stale'
+      - series: 'dagpane_build_info{namespace="a", job="panels", instance="s1", role="serve", version="1"}'
+        values: '1x1600'
+      - series: 'dagpane_build_info{namespace="b", job="panels", instance="w9", role="worker", version="1"}'
+        values: '1x1600'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DagpaneDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: DagpaneDown
+        exp_alerts:
+          - exp_labels: { severity: critical, namespace: a, job: panels, role: worker }
+            exp_annotations:
+              summary: 'No dagpane worker of panels is answering'
+              description: >-
+                Prometheus reached a dagpane process with role worker within the last day and has
+                reached none for five minutes. With serve or host gone, nobody can open a
+                dashboard. With the worker gone, every page keeps the last rows it was given and
+                nothing pulls new ones. Look at why the process does not start: a manifest that
+                does not compile and a source that cannot be read are both printed on its way out.
+      # A day later it is over, whatever became of the worker.
+      - eval_time: 1500m
+        alertname: DagpaneDown
+        exp_alerts: []
+
+  # A rollout: the old replica is gone and a new one answers. One role, never absent.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_build_info{job="panels", instance="s1", role="serve", version="1"}'
+        values: '1x10 stale'
+      - series: 'dagpane_build_info{job="panels", instance="s2", role="serve", version="2"}'
+        values: '_x9 1x30'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DagpaneDown
+        exp_alerts: []
+
+  # ── DagpaneReplicaNotReady ──────────────────────────────────────────────────────────────
+  # One replica is stuck; the other drains for a minute and comes back.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_ready{job="panels", instance="s1"}'
+        values: '1x4 0x20'
+      - series: 'dagpane_ready{job="panels", instance="s2"}'
+        values: '1x4 0 1x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DagpaneReplicaNotReady
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DagpaneReplicaNotReady
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels, instance: s1 }
+            exp_annotations:
+              summary: 'dagpane replica s1 has not been ready for five minutes'
+              description: >-
+                The process answers its admin port and says it is not ready. A worker says so until
+                every source of its manifests has a snapshot in the store, so after a deploy this is
+                usually a query that does not work: the worker before it is still running, and the
+                new one's log and its dagpane_source_failing name the source. A replica says so
+                while it waits for the first snapshots, and for the few seconds of a drain. /healthz
+                on the same port has the details.
+
+  # ── DagpaneSourceFailing and DagpaneSourceChecksStopped ─────────────────────────────────
+  # One database goes away, under a worker and the three replicas that read what it publishes. All
+  # four say so, and it is one alert, and not also the other one, though the last good check gets
+  # older all the while. `users` fails for three minutes and recovers.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_source_failing{job="panels", instance="w1", app="sales", source="orders"}'
+        values: '0x4 1x30'
+      - series: 'dagpane_source_scheduled{job="panels", instance="w1", app="sales", source="orders"}'
+        values: '1x40'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="w1", app="sales", source="orders"}'
+        values: '0+60x4 240x30'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="w1", app="sales", source="orders"}'
+        values: '60x40'
+      - series: 'dagpane_source_failing{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '0x4 1x30'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '1x40'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '0+60x4 240x30'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '60x40'
+      - series: 'dagpane_source_failing{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '0x4 1x30'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '1x40'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '0+60x4 240x30'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '60x40'
+      - series: 'dagpane_source_failing{job="panels", instance="s3", app="sales", source="orders"}'
+        values: '0x4 1x30'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s3", app="sales", source="orders"}'
+        values: '1x40'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s3", app="sales", source="orders"}'
+        values: '0+60x4 240x30'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s3", app="sales", source="orders"}'
+        values: '60x40'
+      - series: 'dagpane_source_failing{job="panels", instance="w1", app="sales", source="users"}'
+        values: '0x4 1x2 0x30'
+      - series: 'dagpane_source_scheduled{job="panels", instance="w1", app="sales", source="users"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DagpaneSourceFailing
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: DagpaneSourceFailing
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels, app: sales, source: orders }
+            exp_annotations:
+              summary: 'dagpane cannot refresh source orders of sales'
+              description: >-
+                Every check of this source has failed for ten minutes. The pages over it still show
+                the last rows that were read, dimmed and marked as failing.
+                dagpane_source_failures_total by reason says what kind of failure it is, and the
+                process that pulls it, the worker where there is one, prints the whole error to its
+                log.
+      - eval_time: 25m
+        alertname: DagpaneSourceChecksStopped
+        exp_alerts: []
+
+  # Two replicas and no worker. The last viewer of s1 left while the source was failing: it keeps
+  # no schedule and still says 1, for hours after the database recovered. s2 has a viewer, and at
+  # minute 60 the source fails there too.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_source_failing{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '0x4 1x100'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '1x9 0x95'
+      - series: 'dagpane_source_failing{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '0x59 1x45'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '1x104'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: DagpaneSourceFailing
+        exp_alerts: []
+      - eval_time: 75m
+        alertname: DagpaneSourceFailing
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels, app: sales, source: orders }
+            exp_annotations:
+              summary: 'dagpane cannot refresh source orders of sales'
+              description: >-
+                Every check of this source has failed for ten minutes. The pages over it still show
+                the last rows that were read, dimmed and marked as failing.
+                dagpane_source_failures_total by reason says what kind of failure it is, and the
+                process that pulls it, the worker where there is one, prints the whole error to its
+                log.
+
+  # Five sources, none failing. `hung` is checked every 15 minutes and was last checked at
+  # minute 0, so it is late from minute 45 and reported from minute 50. The others are quiet:
+  # `idle` is as old but has no viewer and so no schedule; `hourly` is not late yet; `fast` is
+  # checked every second, and its age is only the scrape's; `moving` is checked every minute.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s1", app="sales", source="hung"}'
+        values: '0x60'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s1", app="sales", source="hung"}'
+        values: '900x60'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="hung"}'
+        values: '1x60'
+      - series: 'dagpane_source_failing{job="panels", instance="s1", app="sales", source="hung"}'
+        values: '0x60'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s1", app="sales", source="idle"}'
+        values: '0x60'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s1", app="sales", source="idle"}'
+        values: '900x60'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="idle"}'
+        values: '0x60'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s1", app="sales", source="hourly"}'
+        values: '0x60'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s1", app="sales", source="hourly"}'
+        values: '3600x60'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="hourly"}'
+        values: '1x60'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s1", app="sales", source="fast"}'
+        values: '-50+60x60'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s1", app="sales", source="fast"}'
+        values: '1x60'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="fast"}'
+        values: '1x60'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s1", app="sales", source="moving"}'
+        values: '0+60x60'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s1", app="sales", source="moving"}'
+        values: '60x60'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="moving"}'
+        values: '1x60'
+    alert_rule_test:
+      - eval_time: 48m
+        alertname: DagpaneSourceChecksStopped
+        exp_alerts: []
+      - eval_time: 55m
+        alertname: DagpaneSourceChecksStopped
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels, app: sales, source: hung }
+            exp_annotations:
+              summary: 'dagpane has stopped checking source hung of sales'
+              description: >-
+                The last check that succeeded was 55m 0s ago, more than three times this source's
+                refresh interval, while its schedule is running and no failure is reported. Where
+                a worker pulls this source, it is the worker that stopped: look there. A read that
+                never returns looks like this too, and without a worker one slow source holds up
+                the others of its app. Restarting the process that pulls it reads the source again.
+
+  # A worker that hangs, and three replicas that report its last check and not their own: one
+  # alert. Each of the four is late by itself.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="w1", app="sales", source="orders"}'
+        values: '0+60x10 600x40'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="w1", app="sales", source="orders"}'
+        values: '60x50'
+      - series: 'dagpane_source_scheduled{job="panels", instance="w1", app="sales", source="orders"}'
+        values: '1x50'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '0+60x10 600x40'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '60x50'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s1", app="sales", source="orders"}'
+        values: '1x50'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '0+60x10 600x40'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '60x50'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s2", app="sales", source="orders"}'
+        values: '1x50'
+      - series: 'dagpane_source_last_check_timestamp_seconds{job="panels", instance="s3", app="sales", source="orders"}'
+        values: '0+60x10 600x40'
+      - series: 'dagpane_source_refresh_interval_seconds{job="panels", instance="s3", app="sales", source="orders"}'
+        values: '60x50'
+      - series: 'dagpane_source_scheduled{job="panels", instance="s3", app="sales", source="orders"}'
+        values: '1x50'
+    alert_rule_test:
+      - eval_time: 19m
+        alertname: DagpaneSourceChecksStopped
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DagpaneSourceChecksStopped
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels, app: sales, source: orders }
+            exp_annotations:
+              summary: 'dagpane has stopped checking source orders of sales'
+              description: >-
+                The last check that succeeded was 20m 0s ago, more than three times this source's
+                refresh interval, while its schedule is running and no failure is reported. Where
+                a worker pulls this source, it is the worker that stopped: look there. A read that
+                never returns looks like this too, and without a worker one slow source holds up
+                the others of its app. Restarting the process that pulls it reads the source again.
+
+  # ── DagpaneSourceUnheld ─────────────────────────────────────────────────────────────────
+  # Three sources. One worker holds two and the other holds one until minute 10, when it drops
+  # it and nobody takes it. In the second job the handover takes two minutes.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_worker_sources{job="panels", instance="w1", state="held"}'
+        values: '2x30'
+      - series: 'dagpane_worker_sources{job="panels", instance="w1", state="elsewhere"}'
+        values: '1x30'
+      - series: 'dagpane_worker_sources{job="panels", instance="w2", state="held"}'
+        values: '1x9 0x20'
+      - series: 'dagpane_worker_sources{job="panels", instance="w2", state="elsewhere"}'
+        values: '2x9 3x20'
+      - series: 'dagpane_worker_sources{job="other", instance="w1", state="held"}'
+        values: '2x11 3x20'
+      - series: 'dagpane_worker_sources{job="other", instance="w1", state="elsewhere"}'
+        values: '1x11 0x20'
+      - series: 'dagpane_worker_sources{job="other", instance="w2", state="held"}'
+        values: '1x9 stale'
+      - series: 'dagpane_worker_sources{job="other", instance="w2", state="elsewhere"}'
+        values: '2x9 stale'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: DagpaneSourceUnheld
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: DagpaneSourceUnheld
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels }
+            exp_annotations:
+              summary: '1 source(s) of panels are held by no worker'
+              description: >-
+                The workers that are alive know of sources that none of them is pulling, so the
+                pages over those sources keep their last rows. Workers that cannot read or write
+                the snapshot store cannot take a source over: look at
+                dagpane_worker_store_errors_total and at the workers' logs.
+
+  # ── DagpaneStoreErrors ──────────────────────────────────────────────────────────────────
+  # Writes fail every minute, over two workers. Two lists failed in one minute and none since,
+  # which is still inside the fifteen minutes looked at.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_worker_store_errors_total{job="panels", instance="w1", op="write"}'
+        values: '0x5 1+1x30'
+      - series: 'dagpane_worker_store_errors_total{job="panels", instance="w2", op="write"}'
+        values: '0x5 1+1x30'
+      - series: 'dagpane_worker_store_errors_total{job="panels", instance="w1", op="list"}'
+        values: '0x5 2x30'
+      - series: 'dagpane_worker_store_errors_total{job="panels", instance="w1", op="read"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DagpaneStoreErrors
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: DagpaneStoreErrors
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels, op: write }
+            exp_annotations:
+              summary: 'dagpane workers cannot write their snapshot store'
+              description: >-
+                More than three snapshot store requests of kind write failed in fifteen minutes.
+                One failed request is retried and is not a problem; this many is a store that is
+                down, full or refusing the workers' credentials. What is pulled meanwhile does not
+                reach the serve replicas.
+
+  # ── DagpaneConnectionsRefused ───────────────────────────────────────────────────────────
+  # Fifteen a minute for one reason, two a minute (one page, retrying) for another, and fifty a
+  # minute of people who have not signed in yet.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_requests_refused_total{job="panels", instance="s1", reason="origin"}'
+        values: '0x9 15+15x20'
+      - series: 'dagpane_requests_refused_total{job="panels", instance="s1", reason="embed"}'
+        values: '0+2x30'
+      - series: 'dagpane_requests_refused_total{job="panels", instance="s1", reason="unauthenticated"}'
+        values: '0+50x30'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: DagpaneConnectionsRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: DagpaneConnectionsRefused
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels, reason: origin }
+            exp_annotations:
+              summary: 'dagpane is refusing connections to panels: origin'
+              description: >-
+                150 requests were refused in ten minutes. If this began with a deploy or a change
+                of name, the address people type is probably not one the server was given (--origin
+                under serve, --domain under host). If nothing changed, look at who is asking: a load
+                balancer that checks the app's port under a name of its own, and anything that crawls
+                a public address, count here too.
+
+  # ── DagpaneAppUnpublished ───────────────────────────────────────────────────────────────
+  # One tab on the page that waits, asking twelve times a minute, and one that waited two minutes
+  # and was answered. Neither is a refusal by the alert above.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_requests_refused_total{job="panels", instance="h1", reason="unpublished"}'
+        values: '0x5 12+12x30'
+      - series: 'dagpane_requests_refused_total{job="quick", instance="h1", reason="unpublished"}'
+        values: '0x5 12+12x1 24x30'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: DagpaneAppUnpublished
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: DagpaneConnectionsRefused
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: DagpaneAppUnpublished
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels }
+            exp_annotations:
+              summary: 'An app of panels is waiting for rows no worker has published'
+              description: >-
+                For ten minutes somebody has been shown a page saying that a source of this app is
+                not published yet. The process's log names the app, the source and why. Usually no
+                `dagpane worker` runs with that app's manifest and the same store, or the worker
+                cannot read the source: its own log says which.
+
+  # ── DagpaneAppNotCompiling ──────────────────────────────────────────────────────────────
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_apps_compiled_total{job="panels", instance="h1", outcome="failed"}'
+        values: '0x5 1x30'
+      - series: 'dagpane_apps_compiled_total{job="panels", instance="h1", outcome="ok"}'
+        values: '0+1x35'
+      - series: 'dagpane_apps_compiled_total{job="fine", instance="h1", outcome="failed"}'
+        values: '0x35'
+      - series: 'dagpane_apps_compiled_total{job="fine", instance="h1", outcome="ok"}'
+        values: '0+1x35'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DagpaneAppNotCompiling
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: DagpaneAppNotCompiling
+        exp_alerts:
+          - exp_labels: { severity: warning, job: panels }
+            exp_annotations:
+              summary: 'An app of panels does not compile'
+              description: >-
+                Somebody opened an app whose manifest dagpane host could not compile, and was shown
+                an error. The process's log names the app and the reason, and `dagpane check` on the
+                manifest prints the same.
+      # Fifteen minutes after the last failure, nobody has asked for it again.
+      - eval_time: 30m
+        alertname: DagpaneAppNotCompiling
+        exp_alerts: []
+
+  # ── DagpaneMetricsLabelsDropped ─────────────────────────────────────────────────────────
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_metrics_labels_dropped_total{job="panels", instance="h1"}'
+        values: '0x5 3x30'
+      - series: 'dagpane_metrics_labels_dropped_total{job="small", instance="h1"}'
+        values: '0x35'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DagpaneMetricsLabelsDropped
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: DagpaneMetricsLabelsDropped
+        exp_alerts:
+          - exp_labels: { severity: info, job: panels }
+            exp_annotations:
+              summary: 'panels has more sources than dagpane labels in its metrics'
+              description: >-
+                The first 500 pairs of app and source have series of their own and the rest are
+                counted together as app="other", source="other", so an alert cannot say which of
+                those is at fault. Splitting the apps over two deployments brings the labels back.
+
+  # ── DagpaneWorkerAbsent ─────────────────────────────────────────────────────────────────
+  # One came up, went at minute 30 and never came back. Before it came nothing had ever been
+  # seen, which is the case DagpaneDown cannot know about, and two days later it still is not
+  # there, which DagpaneDown has forgotten. While it is away there is one alert and not two.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_build_info{job="dagpane", instance="s1", role="serve", version="1"}'
+        values: '1x3000'
+      - series: 'dagpane_build_info{job="dagpane", instance="w1", role="worker", version="1"}'
+        values: '_x9 1x20 stale'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DagpaneWorkerAbsent
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: DagpaneWorkerAbsent
+        exp_alerts: &absent
+          - exp_labels: { severity: critical, job: dagpane, role: worker }
+            exp_annotations:
+              summary: 'No dagpane worker of dagpane is answering'
+              description: >-
+                There should be a worker, and Prometheus has reached none for five minutes. The
+                pages stay up and keep the last rows it published, and nothing pulls new ones. A
+                replica that starts meanwhile shows the same rows. Look at why the worker does not
+                start: a manifest that cannot be read and a store it may not write are both in its
+                log.
+      - eval_time: 30m
+        alertname: DagpaneWorkerAbsent
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: DagpaneWorkerAbsent
+        exp_alerts: *absent
+      - eval_time: 45m
+        alertname: DagpaneDown
+        exp_alerts: []
+      - eval_time: 2990m
+        alertname: DagpaneWorkerAbsent
+        exp_alerts: *absent
+
+  # The rule is about one deployment: this one, which Prometheus sees without a namespace. A
+  # worker under the same job in some namespace is another's, and does not hide that this one has
+  # none.
+  - interval: 1m
+    input_series:
+      - series: 'dagpane_build_info{namespace="b", job="dagpane", instance="w9", role="worker", version="1"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: DagpaneWorkerAbsent
+        exp_alerts: *absent
+
+  # ── DagpaneWorkerJobFailing and DagpaneWorkerJobUnwatched ───────────────────────────────
+  # A run every two hours, from minute 0. The first takes an hour and the second twenty minutes.
+  # The third, at minute 240, fails. Two copies of kube-state-metrics are not two alerts.
+  - interval: 1m
+    input_series:
+      - series: 'kube_cronjob_info{namespace="default", cronjob="dagpane-worker", instance="k1"}'
+        values: '1x400'
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="default", cronjob="dagpane-worker", instance="k1"}'
+        values: '0x119 7200x119 14400x160'
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="default", cronjob="dagpane-worker", instance="k2"}'
+        values: '0x119 7200x119 14400x160'
+      - series: 'kube_cronjob_status_last_successful_time{namespace="default", cronjob="dagpane-worker", instance="k1"}'
+        values: '_x60 3600x79 8400x260'
+    alert_rule_test:
+      - eval_time: 59m
+        alertname: DagpaneWorkerJobFailing
+        exp_alerts: []
+      - eval_time: 239m
+        alertname: DagpaneWorkerJobFailing
+        exp_alerts: []
+      - eval_time: 330m
+        alertname: DagpaneWorkerJobFailing
+        exp_alerts: &failing
+          - exp_labels: { severity: warning, namespace: default, cronjob: dagpane-worker }
+            exp_annotations:
+              summary: 'The dagpane worker dagpane-worker did not finish its last run'
+              description: >-
+                The CronJob dagpane-worker started a run that has not succeeded. It exits with an
+                error when any of its sources could not be read: those keep the rows they had, and
+                the others are up to date. The log of the failed pod names the source and the
+                reason.
+      - eval_time: 330m
+        alertname: DagpaneWorkerJobUnwatched
+        exp_alerts: []
+
+  # One whose very first run fails has no time of a success at all.
+  - interval: 1m
+    input_series:
+      - series: 'kube_cronjob_status_last_schedule_time{namespace="default", cronjob="dagpane-worker"}'
+        values: '0x100'
+    alert_rule_test:
+      - eval_time: 80m
+        alertname: DagpaneWorkerJobFailing
+        exp_alerts: *failing
+
+  # kube-state-metrics is not there, or the CronJob is not. Another of the same name in another
+  # namespace is not it.
+  - interval: 1m
+    input_series:
+      - series: 'kube_cronjob_info{namespace="default", cronjob="somebody-elses"}'
+        values: '1x40'
+      - series: 'kube_cronjob_info{namespace="b", cronjob="dagpane-worker"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: DagpaneWorkerJobUnwatched
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: DagpaneWorkerJobUnwatched
+        exp_alerts:
+          - exp_labels: { severity: warning, namespace: default, cronjob: dagpane-worker }
+            exp_annotations:
+              summary: 'Prometheus knows of no CronJob dagpane-worker'
+              description: >-
+                Either it was deleted, and nothing pulls the sources, or kube-state-metrics is not
+                running or not scraped, and nobody would be told if a run failed.

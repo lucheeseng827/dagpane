@@ -118,11 +118,12 @@ Written deliberately in-tree rather than taken from a dependency:
     lines whose failure modes fit in a reviewer's head, against a dependency that would
     still leave the interesting half to write.
 
-  the front end                    crates/serve/src/client.html
-    One file, no build step, no package manager, nothing fetched at run time. A framework
+  the front end                    crates/serve/src/client.html, boot.html and charts/*.js
+    One page, no build step, no package manager, nothing fetched at run time. A framework
     whose hello-world starts with `npm install` has a different first five minutes than one
     whose binary already contains the page, and the difference is most of the adoption. The
-    cost is a hand-written renderer with two chart shapes and no charting library.
+    cost is a hand-written renderer, its charts included, and no charting library. docs/CHARTS.md
+    names the projects whose charts were looked at; no code, name or asset of theirs is here.
 
   the LCG in the differential test crates/core/tests/oracle.rs
     A failing seed has to be reproducible from the number printed in the assertion message,

@@ -35,11 +35,11 @@ cells recompute → a patch goes out, not a page* — and each segment is a crat
 
 ```mermaid
 flowchart TD
-    cli["<b>cli</b><br/>the dagpane binary<br/>check · graph · explain · run"]
+    cli["<b>cli</b><br/>the dagpane binary<br/>check · explain · run · serve · worker"]
     serve["<b>serve</b><br/>axum, one session per connection<br/>the only clock and the only socket"]
     host["<b>host</b><br/>many apps, one process<br/>keyed by (app, manifest digest)"]
     app["<b>app</b><br/>widgets, panes, the patch,<br/>the manifest compiler"]
-    connect["<b>connect</b><br/>file · url · sql<br/>the only network client, gated off"]
+    connect["<b>connect</b><br/>file · url · sql · bucket<br/>the only network clients, off by default"]
     auth["<b>auth</b><br/>verify a token against a pinned JWKS<br/>no HTTP client: keys are a file"]
     core["<b>core</b><br/>pure. no I/O, no async, no clock<br/>forbid(unsafe_code) · one dependency"]
 
@@ -76,11 +76,12 @@ The dotted edges are the ones CI enforces with a grep, and each of them is load-
 * **Nothing in a default build depends on an HTTP client or a database driver.** This used
   to read "nothing anywhere", and it was worth what it cost: a data-app runtime that can
   phone home is not one anybody self-hosts. Real sources made "nowhere" impossible, so it
-  became a shape rather than an absence — one crate (`connect`), both clients `optional`,
-  both features off by default. CI checks all three, and then checks the thing that actually
-  matters: that `cargo tree` on a default `dagpane-cli` resolves neither. A manifest rule can
-  be satisfied while some other crate's default feature turns the client on; the resolution
-  cannot.
+  became a shape rather than an absence — one crate (`connect`), each client `optional`, and
+  each feature (`http`, `sql`, `bucket`) off by default. CI checks all three, and then checks the
+  thing that actually matters: that `cargo tree` on a default `dagpane-cli` resolves no client. A
+  manifest rule can be satisfied while some other crate's default feature turns the client on;
+  the resolution cannot. The container image asks for all three by name, in its `Dockerfile` and in
+  no manifest (ADR-0016).
 * **`host` never depends on a runtime either,** and for a reason worth stating separately.
   Serving many apps from one process makes isolation a property of a data structure rather
   than of a database, and the rule is one line: *the graph is shared, the session is not.*
@@ -92,13 +93,75 @@ The dotted edges are the ones CI enforces with a grep, and each of them is load-
   one sets an input and the other's panes must not move. A runtime in `host` would make
   that test need a socket, which is exactly the test that then gets skipped.
 
-`serve` is the smallest crate here on purpose. It owns the three things that cannot exist
-without a machine — an address, a clock and a browser — and nothing else. The clock is why
-scheduled refresh lives there too: it decides *when* to re-read a source, and everything a read
-does after that is the other crates' — `app` builds the app over the new rows, `core` builds the
-graph that weighs them once and moves each session onto it, `host` replaces the resident slot.
-"Immutable, compiled once" stays true per generation: a refresh is a new graph sharing every
-computation with the old one, not a mutation of it (ADR-0011).
+`connect` turns whatever a source reads into one kind of thing, a whole frame, and everything that
+differs between sources ends there, whether the rows come from their origin or from the store below.
+CSV and JSON follow one rule wherever they were fetched from: a column's type is decided over every
+row, never over a sample. A source that says its rows are a feed of changes is folded before `app`
+sees it, by a function of the rows read and nothing else (ADR-0015). So a cell cannot tell a bucket
+from a file, and no rule about passes has a case for one.
+
+`serve` owns the three things that cannot exist without a machine — an address, a clock and a
+browser — and nothing else, on purpose. The clock is why scheduled refresh lives there too: it
+decides *when* to re-read a source, and everything a read does after that is the other crates' —
+`app` builds the app over the new rows, `core` builds the graph that weighs them once and moves each
+session onto it, `host` replaces the resident slot. "Immutable, compiled once" stays true per
+generation: a refresh is a new graph sharing every computation with the old one, not a mutation of
+it (ADR-0011).
+
+It is also the crate that says how the process is doing. A second listener, for a supervisor and a
+Prometheus and not for people, answers `/healthz`, `/readyz` and `/metrics`. What happened is
+counted where it happens; how things stand is asked of whoever holds it at the moment of the
+scrape, so there is no second copy to be wrong (ADR-0016).
+
+### Three roles: a worker, a store and the replicas
+
+A replica that reads for itself is the whole of dagpane in one process. In a cluster the reading can
+be given to a process of its own, which is the same binary and the same crates (ADR-0014):
+
+```text
+  http, sql and bucket sources
+            |
+            |  one read an interval, with viewers or without
+            v
+  +--------------------+
+  |  dagpane worker    |  1 or more. They share the sources out and elect nobody.
+  +--------------------+
+            |
+            |  each source's rows as one Parquet file, and a small status that names it
+            v
+  +--------------------+
+  |  the store         |  a directory, or a prefix of a bucket. A copy: it can be deleted.
+  +--------------------+
+            |
+            |  the status while somebody is looking, and the rows when they are new
+            v
+  +--------------------+
+  |  dagpane serve     |  1 or more, and none knows of another. The rows are in memory,
+  |  or dagpane host   |  the graph and the sessions are here, and no origin is asked.
+  +--------------------+
+            |
+            v
+         browsers
+```
+
+Files and pushed rows do not pass through the store. Whoever serves the page has those itself.
+
+| Crate | What it holds of this |
+|---|---|
+| `connect` | the store, as a directory and as a bucket; a source's rows as a Parquet file and back; the status; `PublishedSource`, which is a source like any other and reads the store |
+| `app` | what makes two sources the same one, `source_key`; and the choice, for a whole app, between each source's origin and what was published of it |
+| `serve` | the worker: which sources are its own, when each is due, and what a failure leaves. `worker/rules.rs` and `worker/engine.rs` decide, and take the time and the store's answers as arguments; `worker/jobs.rs` does what they decided |
+| `host` | hands the store to each app it compiles, and does not wait for one that is not published |
+| `cli` | `dagpane worker`, and `--snapshots` on `serve` and `host` |
+
+`core` knows nothing of it. A published source answers the two questions every source answers,
+*which version are you at* and *what are your rows*, so a refresh from the store is the refresh of
+ADR-0011 and moves sessions the same way. The one thing it adds is what the worker knows of the
+origin: when it was last read, and since when it has been failing and how. So a page over a store
+says of its rows what a page over the origin would.
+
+The worker is in `serve` because that crate owns the clock. It opens no app and compiles no cell: a
+manifest whose sources can be read and whose panes are wrong is `dagpane check`'s to find.
 
 ## 3. The pass
 
@@ -278,8 +341,8 @@ rather than hidden.
 
 ## 7. The wire contract, and why it is renderer-blind
 
-The server sends `View` values — `metric`, `table`, `bar`, `line`, `text`, `error` — not
-HTML. The bundled client turns them into DOM nodes; anything else could turn them into
+The server sends `View` values — `metric`, `table`, `bar`, `line`, `chart`, `text`, `custom`,
+`error` — not HTML. The bundled client turns them into DOM nodes; anything else could turn them into
 something else. Two consequences follow, and both were the reason:
 
 * A different front end is **additive**. It reads the same `init` and the same `patch`, and
@@ -287,12 +350,22 @@ something else. Two consequences follow, and both were the reason:
 * The patch stays measurable. If the server sent markup, "three panes of seven" would be a
   statement about a string, and nobody could check it.
 
+The `chart` view shows where the line is. Which rows are drawn, in what order, what is left out and
+what is an error are decided in `crates/app/src/chart.rs`, and what crosses is a small table of
+numbers. The page only makes shapes of it. How a chart looks rides its pane, once, in `init`
+(ADR-0017).
+
 Every `patch` carries a `stats` block — the same numbers `explain` prints. That is not
 telemetry and it never leaves the connection; it is there so the claim is visible in a
-browser's network tab without a special build.
+browser's network tab without a special build. Whoever runs the process can read how many cells
+ran, were reused and were never looked at, added up over every pass, at `/metrics`; nobody is sent
+them.
 
-The client is one file with inline CSS and JavaScript, no package manager and no third-party
-resource at run time. A test asserts that the only external URL in it is the SVG namespace.
+The client is one page with inline CSS and JavaScript, no package manager and no third-party
+resource at run time. In the source it is several files — `client.html`, one script for each family of
+charts in `charts/`, and `boot.html`, which connects — joined when the crate is compiled, so there is
+no build step. The comments with a line to themselves are left out of what is sent, and it is
+otherwise the source as it stands. A test asserts that the only external URL in it is the SVG namespace.
 That matters twice: the first five minutes of using this project do not involve `npm install`,
 and an app served on an air-gapped host renders.
 
@@ -304,7 +377,7 @@ another origin; the air-gapped case still holds because none of the four is a th
 
 ## 8. What is checked, and what is not
 
-**Checked.** 878 tests. `crates/core/tests/oracle.rs` is the one that decides whether the
+**Checked.** 1,413 tests. `crates/core/tests/oracle.rs` is the one that decides whether the
 rest mean anything: 200 pseudo-random graphs from a seeded in-tree LCG, 12 interactions each,
 and after every one of the 2,400 commits both a correctness assertion against a full-recompute
 oracle and an economy assertion that the pass stayed inside the structural closure. A count
@@ -320,9 +393,8 @@ holds inside `commit` itself as a `debug_assert`, so every test in the suite che
 free.
 
 **Not checked, and therefore not claimed.** `BENCHMARKS.md` does hold measurements now — the
-row sweep, the wasm payload sizes, the fleet comparison and the round-trip figures — each one
-dated and carrying the app, the machine and the command that produced it. What none of them
-is, is a claim about **this runtime** in general, and three specific things are still
-unmeasured: apps-per-core, memory under N viewers, and latency against another runtime under
-identical load. `ROADMAP.md` §7 records that those have to come *before* a general performance
-sentence does, not after.
+row sweep, the wasm payload sizes, the fleet comparison, the round trip, what one more viewer
+costs and how many apps fit on one core — each one dated and carrying the app, the machine and
+the command that produced it. What none of them is, is a claim about **this runtime** in general.
+The last two turned out to depend on the app far more than on the engine, and `ROADMAP.md` §7
+keeps what each figure is conditional on.

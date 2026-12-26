@@ -1,6 +1,7 @@
-//! AWS Signature Version 4, for the requests a bucket source makes: `GET` and `HEAD`, with no
-//! body. Checked against the worked examples in AWS's own documentation (the tests below), so a
-//! mistake here fails a test rather than a customer's first request.
+//! AWS Signature Version 4, for the requests [`super::client`] makes: reads with no body, and
+//! writes that sign the hash of theirs. Checked against the worked examples in AWS's own
+//! documentation, and against what botocore signs (the tests below), so a mistake here fails a
+//! test rather than a customer's first request.
 
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,12 +11,14 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// The SHA-256 of an empty body, which every request here has.
+/// The SHA-256 of an empty body, which every request but a write has.
 pub(crate) const EMPTY_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
-/// What a request is signed with. Read from the environment for each request and dropped after
-/// it, so never in a source's struct, its `Debug`, or a compiled app.
+/// What a request is signed with. Read from the environment a manifest names for each request
+/// and dropped after it, or held by [`super::credentials`] for the process — so never in a
+/// source's struct, a `Debug`, or a compiled app.
+#[derive(Clone)]
 pub(crate) struct Credentials {
     pub access_key: String,
     pub secret_key: String,
@@ -39,6 +42,9 @@ pub(crate) struct Request<'a> {
     pub query: &'a str,
     /// Other headers sent and signed, by lower-case name.
     pub headers: &'a [(&'a str, &'a str)],
+    /// The body's SHA-256, in hex: [`EMPTY_SHA256`] for none, else [`sha256`] of it. Sent as
+    /// `x-amz-content-sha256`, so a body changed on the way is refused by the store.
+    pub payload_sha256: &'a str,
     pub region: &'a str,
     /// `YYYYMMDDTHHMMSSZ`, as [`amz_date`] writes it.
     pub amz_date: &'a str,
@@ -53,7 +59,7 @@ pub(crate) fn sign(
 ) -> Vec<(&'static str, String)> {
     let mut signed: Vec<(&str, &str)> = vec![
         ("host", request.host),
-        ("x-amz-content-sha256", EMPTY_SHA256),
+        ("x-amz-content-sha256", request.payload_sha256),
         ("x-amz-date", request.amz_date),
     ];
     if let Some(token) = &credentials.session_token {
@@ -71,15 +77,15 @@ pub(crate) fn sign(
         .collect::<Vec<_>>()
         .join(";");
     let canonical_request = format!(
-        "{}\n{}\n{}\n{canonical_headers}\n{names}\n{EMPTY_SHA256}",
-        request.method, request.path, request.query
+        "{}\n{}\n{}\n{canonical_headers}\n{names}\n{}",
+        request.method, request.path, request.query, request.payload_sha256
     );
     let day = &request.amz_date[..8];
     let scope = format!("{day}/{}/s3/aws4_request", request.region);
     let to_sign = format!(
         "AWS4-HMAC-SHA256\n{}\n{scope}\n{}",
         request.amz_date,
-        hex(&Sha256::digest(canonical_request.as_bytes()))
+        sha256(canonical_request.as_bytes())
     );
     let key = [day, request.region, "s3", "aws4_request"].iter().fold(
         format!("AWS4{}", credentials.secret_key).into_bytes(),
@@ -89,7 +95,7 @@ pub(crate) fn sign(
 
     let mut out = vec![
         ("x-amz-date", request.amz_date.to_string()),
-        ("x-amz-content-sha256", EMPTY_SHA256.to_string()),
+        ("x-amz-content-sha256", request.payload_sha256.to_string()),
     ];
     if let Some(token) = &credentials.session_token {
         out.push(("x-amz-security-token", token.clone()));
@@ -104,11 +110,16 @@ pub(crate) fn sign(
     out
 }
 
-fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+pub(crate) fn hmac(key: &[u8], data: &[u8]) -> Vec<u8> {
     // A key of any length is accepted by HMAC, so this cannot fail.
     let mut mac = HmacSha256::new_from_slice(key).expect("HMAC takes a key of any length");
     mac.update(data);
     mac.finalize().into_bytes().to_vec()
+}
+
+/// The SHA-256 of `bytes`, in hex.
+pub(crate) fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -151,26 +162,13 @@ pub(crate) fn canonical_query(pairs: &[(&str, &str)]) -> String {
 pub(crate) fn amz_date(now: SystemTime) -> String {
     let secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let (days, rem) = (secs / 86_400, secs % 86_400);
-    let (y, m, d) = civil(days as i64);
+    let (y, m, d) = crate::calendar::civil(days as i64);
     format!(
         "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
         rem / 3600,
         rem % 3600 / 60,
         rem % 60
     )
-}
-
-/// The calendar date `days` after 1970-01-01 (Howard Hinnant's `civil_from_days`).
-fn civil(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 #[cfg(test)]
@@ -210,6 +208,7 @@ mod tests {
                 path: "/test.txt",
                 query: "",
                 headers: &[("range", "bytes=0-9")],
+                payload_sha256: EMPTY_SHA256,
                 region: "us-east-1",
                 amz_date: "20130524T000000Z",
             },
@@ -237,6 +236,7 @@ mod tests {
                 path: "/",
                 query: &query,
                 headers: &[],
+                payload_sha256: EMPTY_SHA256,
                 region: "us-east-1",
                 amz_date: "20130524T000000Z",
             },
@@ -251,6 +251,110 @@ mod tests {
         );
     }
 
+    /// "Example: PUT Object" — a body, signed by its hash.
+    #[test]
+    fn signs_a_put_as_the_documented_example() {
+        let payload = sha256(b"Welcome to Amazon S3.");
+        assert_eq!(
+            payload,
+            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        );
+        let headers = sign(
+            &Request {
+                method: "PUT",
+                host: "examplebucket.s3.amazonaws.com",
+                path: &encode("/test$file.text", true),
+                query: "",
+                headers: &[
+                    ("date", "Fri, 24 May 2013 00:00:00 GMT"),
+                    ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
+                ],
+                payload_sha256: &payload,
+                region: "us-east-1",
+                amz_date: "20130524T000000Z",
+            },
+            &example(),
+        );
+        assert!(
+            authorization(&headers).ends_with(
+                "SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class, \
+                 Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+            ),
+            "{}",
+            authorization(&headers)
+        );
+        assert!(headers.contains(&("x-amz-content-sha256", payload)));
+    }
+
+    /// The writes the client makes, conditions and all, against signatures botocore 1.45 made of
+    /// the same requests (`S3SigV4Auth`, its clock held at 2026-11-14T06:12:00Z).
+    #[test]
+    fn signs_conditional_writes_and_deletes_as_botocore_does() {
+        let mut creds = example();
+        creds.session_token = Some("session/token==".into());
+        let body = sha256(b"PAR1 rows PAR1");
+        let absent = Request {
+            method: "PUT",
+            host: "127.0.0.1:9000",
+            path: &encode("/lake/snapshots/orders/dt=1/a b.parquet", true),
+            query: "",
+            headers: &[
+                ("content-type", "application/vnd.apache.parquet"),
+                ("if-none-match", "*"),
+            ],
+            payload_sha256: &body,
+            region: "eu-west-1",
+            amz_date: "20261114T061200Z",
+        };
+        let status = sha256(br#"{"v":1}"#);
+        let tagged = Request {
+            method: "PUT",
+            host: "acme-lake.s3.eu-west-1.amazonaws.com",
+            path: "/snapshots/status.json",
+            query: "",
+            headers: &[
+                ("content-type", "application/json"),
+                ("if-match", "\"9b2cf535f27731c974343645a3985328\""),
+            ],
+            payload_sha256: &status,
+            region: "eu-west-1",
+            amz_date: "20261114T061200Z",
+        };
+        let deleted = Request {
+            method: "DELETE",
+            path: "/snapshots/old.parquet",
+            headers: &[],
+            payload_sha256: EMPTY_SHA256,
+            ..tagged
+        };
+        for (request, credentials, signature) in [
+            (
+                absent,
+                &creds,
+                "e2b58c0722942daaadd73407966e4ee4e36fa9e75010d467fa0a50ea4cb50d11",
+            ),
+            (
+                tagged,
+                &example(),
+                "a37d34bc8f3617e1a3ab2c04011092007ffa333b1772c2a7d38356fb149fc5cb",
+            ),
+            (
+                deleted,
+                &example(),
+                "2bb91ef0601cf8714c67b83c8c84e1cdf25a72d80dec843d6661ab2ffc743f26",
+            ),
+        ] {
+            let headers = sign(&request, credentials);
+            assert!(
+                authorization(&headers).ends_with(&format!("Signature={signature}")),
+                "{} {}: {}",
+                request.method,
+                request.path,
+                authorization(&headers)
+            );
+        }
+    }
+
     #[test]
     fn a_session_token_is_sent_and_signed() {
         let mut creds = example();
@@ -262,6 +366,7 @@ mod tests {
                 path: "/k",
                 query: "",
                 headers: &[],
+                payload_sha256: EMPTY_SHA256,
                 region: "eu-west-1",
                 amz_date: "20260101T000000Z",
             },

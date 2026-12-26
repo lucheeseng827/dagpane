@@ -117,3 +117,18 @@ actually hold would be in neither list.
   the figure; the process's own RSS answers the same question there.
 * **The busy term.** What a viewer's pass leaves behind in the allocator is not a frame a session
   holds, so the ledger does not see it. `benches/sessions/busy.sh` is where it is measured.
+
+## Amendment, 2026-12: "source bytes" includes what a source keeps to read the next one
+
+The budget was a ceiling on the rows that resident apps hold. A bucket source with
+`select = "all"` also keeps the objects it fetched, as they arrived, so that one new object under a
+prefix of many is one request. Those bytes can weigh as much as the rows, and an app that had them
+was admitted and evicted as if it did not.
+
+A source now says what it keeps between reads (`Source::held_bytes`), and an app's footprint is its
+rows and that. The budget, `/healthz` and `dagpane_resident_bytes` all count it. Nothing else here
+moves: it is a cost a second *app* adds and a second *viewer* does not, which is the test the
+budget was written against. An app near its budget may be evicted, or refused, where it was not
+before.
+
+`crates/host/src/budget.rs` holds it: `a_footprint_counts_what_a_source_keeps_beside_its_rows`.

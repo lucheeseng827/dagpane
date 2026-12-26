@@ -49,6 +49,23 @@ cell = "total"
 metric = { label = "Revenue" }
 "#;
 
+/// A URL can hold a key, and the build that cannot fetch it has no use for one in its message.
+#[cfg(not(feature = "http"))]
+#[test]
+fn a_build_without_http_refuses_a_url_without_quoting_it() {
+    let manifest = MANIFEST.replace(
+        "csv = \"sales.csv\"",
+        "http = { url = \"https://key:hunter2@example.com/sales.csv?sig=hunter2\" }",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.toml"), manifest).unwrap();
+    let error = dagpane_app::load(&dir.path().join("app.toml")).unwrap_err();
+    let said = error.to_string();
+    assert!(said.contains("the `http` feature"), "{said}");
+    assert!(said.contains("sales"), "{said}");
+    assert!(!said.contains("hunter2"), "{said}");
+}
+
 /// A compiled app over `csv`, in a directory the test can rewrite it in.
 fn fixture(csv: &str) -> (tempfile::TempDir, Result<App, ManifestError>) {
     let dir = tempfile::tempdir().unwrap();

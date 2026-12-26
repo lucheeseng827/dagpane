@@ -825,3 +825,68 @@ custom = { renderer = "sparkline" }
         "export const sparkline = () => {};"
     );
 }
+
+/// The page's half is sent to whoever opens the page, and it reads no source: where a source's
+/// rows come from, and what it is reached with, stays on the server.
+#[test]
+fn the_pages_half_does_not_say_where_a_source_is() {
+    let text = r#"
+[app]
+title = "t"
+[[source]]
+name = "orders"
+sql = { dsn = "postgres://app:hunter2@db/shop", query = "select amount from orders" }
+[[source]]
+name = "targets"
+http = { url = "https://ops:hunter2@api.example.com/targets.csv?token=s3cret" }
+[[source]]
+name = "returns"
+bucket = { uri = "s3://private-lake/returns/", access_key_env = "LAKE_ID", secret_key_env = "LAKE_KEY" }
+[[source]]
+name = "staff"
+file = { path = "payroll/staff.csv" }
+[[input]]
+name = "floor"
+slider = { min = 0.0, max = 10.0, step = 1.0, default = 0.0 }
+place = "client"
+[[cell]]
+name = "scoped"
+from = "orders"
+place = "client"
+[[cell.step]]
+filter = { column = "amount", op = "ge", param = "floor" }
+[[pane]]
+cell = "scoped"
+table = {}
+"#;
+    let parsed = manifest::parse(text).unwrap();
+    let sources: BTreeMap<String, Arc<dyn Source>> = ["orders", "targets", "returns", "staff"]
+        .into_iter()
+        .map(|name| {
+            let rows =
+                dagpane_app::BytesSource::new(name, dagpane_app::FileFormat::Csv, "amount\n1\n2\n");
+            (name.to_string(), Arc::new(rows) as Arc<dyn Source>)
+        })
+        .collect();
+    let renderers = BTreeMap::new();
+    let bound = Sources::Bound {
+        sources: &sources,
+        renderers: &renderers,
+    };
+    let app = compile_with(&parsed, bound).unwrap();
+    let half = app.client_half.expect("a split app has one");
+    for kept in [
+        "hunter2",
+        "s3cret",
+        "select amount",
+        "api.example.com",
+        "private-lake",
+        "payroll",
+        "LAKE_",
+    ] {
+        assert!(!half.manifest.contains(kept), "{kept}: {}", half.manifest);
+    }
+
+    // And it is still a manifest the page can compile.
+    compile_with(&manifest::parse(&half.manifest).unwrap(), bound).unwrap();
+}

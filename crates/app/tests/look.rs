@@ -177,6 +177,71 @@ fn a_forged_frame_with_an_unsafe_colour_does_not_decode() {
     serde_json::from_str::<ServerMessage>(&honest).expect("the honest frame decodes");
 }
 
+/// The bundled example with this `palette`, which is all its theme says.
+fn painted(palette: &str) -> Result<App, ManifestError> {
+    compile_text(&format!(
+        "{}\n[app.theme]\npalette = {palette}\n",
+        sales_text()
+    ))
+}
+
+#[test]
+fn a_palette_reaches_the_opening_frame_in_the_order_it_was_written() {
+    let app = painted(r##"["violet", "#0F62FE", "red"]"##).unwrap();
+    assert_eq!(
+        init_json(&Arc::new(app))["theme"],
+        serde_json::json!({"palette": ["violet", "#0f62fe", "red"]})
+    );
+    let eight = r##"["#000", "#111", "#222", "#333", "#444", "#555", "#666", "#777"]"##;
+    painted(eight).expect("as many as a chart has series");
+}
+
+#[test]
+fn a_palette_that_could_not_tell_series_apart_is_refused() {
+    for (palette, said) in [
+        ("[]", "a palette is one to 8 colours, not 0"),
+        (
+            r##"["#000", "#111", "#222", "#333", "#444", "#555", "#666", "#777", "#888"]"##,
+            "a palette is one to 8 colours, not 9",
+        ),
+        (
+            r##"["red", "#0F62FE", "#0f62fe"]"##,
+            "`#0f62fe` is in the palette twice, and two series would look the same",
+        ),
+        // One colour, written two ways.
+        (
+            r##"["#abc", "red", "#AABBCC"]"##,
+            "`#aabbcc` is in the palette twice, and two series would look the same",
+        ),
+        (
+            r#"["red", "bad"]"#,
+            "`bad` has a meaning of its own, so no series takes it unasked",
+        ),
+        (r#"["violett"]"#, "did you mean `violet`?"),
+        (r#"["url(https://example.com/x)"]"#, "is not a colour"),
+    ] {
+        let told = painted(palette).expect_err(palette).to_string();
+        assert!(told.contains(said), "{palette}: {told}");
+        assert!(told.contains("line"), "toml points at it: {told}");
+    }
+}
+
+#[test]
+fn a_palette_survives_the_round_trip_and_a_forged_one_does_not_decode() {
+    let text = sales_text() + "\n[app.theme]\npalette = [\"aqua\", \"#0f62fe\"]\n";
+    let parsed = manifest::parse(&text).unwrap();
+    let again = manifest::parse(&toml::to_string(&parsed).unwrap()).unwrap();
+    assert!(parsed.app.theme.as_ref().unwrap().palette.is_some());
+    assert_eq!(parsed.app.theme, again.app.theme);
+
+    let forged = r##"{"type":"init","title":"t","widgets":[],"panes":[],"views":[],
+        "theme":{"palette":["red;background:url(https://example.com)"]},
+        "stats":{"epoch":0,"total_cells":0,"visited":0,"evaluated":0,"reused":0,"changed":0,"untouched":0}}"##;
+    assert!(serde_json::from_str::<ServerMessage>(forged).is_err());
+    let honest = forged.replace("red;background:url(https://example.com)", "red");
+    serde_json::from_str::<ServerMessage>(&honest).expect("the honest frame decodes");
+}
+
 #[test]
 fn a_refresh_keeps_the_theme() {
     // `App::with_sources` rebuilds the app from itself when a source's rows change — every

@@ -212,6 +212,84 @@ async fn the_socket_refuses_an_upgrade_from_another_origin() {
 }
 
 #[tokio::test]
+async fn a_viewer_looks_through_a_table_and_only_that_table_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("rows.csv"),
+        "id,name\n1,ann\n2,bo\n3,cy\n4,ann\n",
+    )
+    .unwrap();
+    let manifest = dir.path().join("app.toml");
+    std::fs::write(
+        &manifest,
+        r#"
+[app]
+title = "t"
+[[source]]
+name = "rows"
+csv = "rows.csv"
+[[pane]]
+cell = "rows"
+table = { max_rows = 2, browse = true }
+[[pane]]
+id = "plain"
+cell = "rows"
+table = { max_rows = 2 }
+"#,
+    )
+    .unwrap();
+    let app = Arc::new(dagpane_app::load(&manifest).expect("it compiles"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = dagpane_serve::serve_on(app, listener).await;
+    });
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+        .await
+        .unwrap();
+    let _ = next_json(&mut socket).await;
+
+    let ask =
+        r#"{"type":"browse","seq":3,"pane":"rows","sort":"id","descending":true,"search":"ANN"}"#;
+    socket.send(Message::Text(ask.into())).await.unwrap();
+    let patch = next_json(&mut socket).await;
+    assert_eq!(
+        (&patch["type"], &patch["seq"]),
+        (&"patch".into(), &3.into())
+    );
+    assert_eq!(patch["panes"].as_array().unwrap().len(), 1, "{patch}");
+    let view = &patch["panes"][0]["view"];
+    assert_eq!(view["rows"][0][0]["v"], 4, "{view}");
+    assert_eq!(view["rows"][1][0]["v"], 1, "{view}");
+    assert_eq!(
+        (&view["matched"], &view["total_rows"]),
+        (&2.into(), &4.into())
+    );
+    assert_eq!(patch["stats"]["evaluated"], 0, "it is a look and no pass");
+
+    // One the app did not open to it, one there is none of and a column there is none of: each is
+    // refused in words, and the session is there for the next.
+    for (pane, sort, why) in [
+        ("plain", "id", "browse"),
+        ("nope", "id", "nope"),
+        ("rows", "nope", "nope"),
+    ] {
+        let ask = format!(r#"{{"type":"browse","seq":4,"pane":"{pane}","sort":"{sort}"}}"#);
+        socket.send(Message::Text(ask.into())).await.unwrap();
+        let refused = next_json(&mut socket).await;
+        assert_eq!(refused["type"], "rejected", "{refused}");
+        assert!(
+            refused["message"].as_str().unwrap().contains(why),
+            "{refused}"
+        );
+    }
+    let ask = r#"{"type":"browse","seq":5,"pane":"rows"}"#;
+    socket.send(Message::Text(ask.into())).await.unwrap();
+    let back = next_json(&mut socket).await;
+    assert_eq!(back["panes"][0]["view"]["rows"][0][0]["v"], 1, "{back}");
+}
+
+#[tokio::test]
 async fn two_browsers_do_not_share_a_session() {
     let addr = start().await;
     let (mut a, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))

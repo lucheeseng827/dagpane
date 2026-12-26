@@ -1,0 +1,35 @@
+# The same with a worker that comes by every morning in place of one that stays: a CronJob, and a
+# Job that does its work once at each deploy. The alerts are about the CronJob then.
+origins: [https://sales.example.com]
+manifests:
+  sales.toml: |
+    [app]
+    title = "Sales"
+    [[source]]
+    name = "orders"
+    refresh_secs = 86400
+    bucket = { uri = "s3://acme-lake/marts/orders/", region = "eu-west-1" }
+    [[source.column]]
+    name = "amount"
+    type = "float"
+    [[cell]]
+    name = "orders_shown"
+    from = "orders"
+    [[cell.step]]
+    limit = 10
+    [[pane]]
+    cell = "orders_shown"
+    table = { max_rows = 10 }
+snapshots:
+  store: s3://acme-dagpane/prod
+  env:
+    - { name: AWS_REGION, value: eu-west-1 }
+worker:
+  enabled: true
+  schedule: "0 5 * * *"
+networkPolicy:
+  enabled: true
+  adminFrom: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } } }]
+metrics:
+  serviceMonitor: { enabled: true }
+  prometheusRule: { enabled: true, shared: false }

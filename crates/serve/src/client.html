@@ -1,7 +1,8 @@
 <!doctype html>
 <!--
-  The dagpane client. One file, no build step, no package manager, and no third-party
-  resource at run time — the binary already contains this page.
+  The dagpane client. One page, no build step, no package manager, and no third-party
+  resource at run time — the binary already contains it. Its script goes on in `charts/*.js`
+  and ends in `boot.html`; `CLIENT` in `lib.rs` is all of them, one after the other.
 
   Not "fetches nothing", which is what this said before renderers existed. Four requests are
   allowed, and all but the token endpoint are same-origin: `GET /auth`, a configured
@@ -25,6 +26,12 @@
     --bg: #fbfaf8; --panel: #ffffff; --ink: #17181a; --muted: #6b6f76;
     --line: #e3e1dc; --accent: #2f6f4f; --warn: #a4432b;
     --good: #2b7a46; --bad: #b2402a;
+    /* What the series of a chart wear, in the order they take them. Neighbours in it are told
+       apart by colour-blind eyes, in the light and in the dark: `tests/palette.rs` holds them
+       to that, so a new value is a new measurement. */
+    --c-blue: #257de0; --c-orange: #f47230; --c-aqua: #00b894; --c-yellow: #f2a600;
+    --c-magenta: #ee7fac; --c-green: #008a17; --c-violet: #6a4ce2; --c-red: #ec4647;
+    --c-grey: #74797f;
   }
   /* Dark follows the system unless a theme says otherwise. `data-scheme` is set from the
      app's `[app.theme]` and then from the viewer's own choice, which wins: see `applyLook`. */
@@ -33,7 +40,10 @@
             color-scheme: dark;
             --bg:#141517; --panel:#1c1e21; --ink:#e9e7e3; --muted:#9aa0a8;
             --line:#2c2f34; --accent:#6fbf94; --warn:#e08a6d;
-            --good:#7fd39b; --bad:#ef9277; }
+            --good:#7fd39b; --bad:#ef9277;
+            --c-blue:#338ced; --c-orange:#e76624; --c-aqua:#00a888; --c-yellow:#d28e05;
+            --c-magenta:#e24d8b; --c-green:#0aac23; --c-violet:#9887ef; --c-red:#eb6263;
+            --c-grey:#a8adb3; }
   }
   :root[data-scheme=light] { color-scheme: light; }
   :root[data-scheme=dark] {
@@ -41,6 +51,9 @@
     --bg:#141517; --panel:#1c1e21; --ink:#e9e7e3; --muted:#9aa0a8;
     --line:#2c2f34; --accent:#6fbf94; --warn:#e08a6d;
     --good:#7fd39b; --bad:#ef9277;
+    --c-blue:#338ced; --c-orange:#e76624; --c-aqua:#00a888; --c-yellow:#d28e05;
+    --c-magenta:#e24d8b; --c-green:#0aac23; --c-violet:#9887ef; --c-red:#eb6263;
+    --c-grey:#a8adb3;
   }
   * { box-sizing: border-box; }
   body {
@@ -90,14 +103,29 @@
     width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
     background: var(--panel); color: var(--ink); font: inherit; font-size: 13px;
   }
+  #controls .control { margin-bottom: 18px; font-size: 13px; color: var(--muted); }
+  #controls input[type=date], #controls input[type=search], .find {
+    width: 100%; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px;
+    background: var(--panel); color: var(--ink); font: inherit; font-size: 13px;
+  }
+  #controls .choices { max-height: 190px; overflow: auto; margin-top: 5px; padding: 4px 8px;
+                       border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
+  #controls .choices label { display: flex; gap: 7px; align-items: baseline; margin: 0; padding: 2px 0;
+                             color: var(--ink); overflow-wrap: anywhere; }
+  #controls .choices label[hidden] { display: none; }
+  #controls .days { display: grid; grid-template-columns: auto 1fr; gap: 5px 8px; align-items: center;
+                    margin-top: 5px; }
+  #controls .days label { margin: 0; }
+  #controls .note { margin: 5px 0 0; font-size: 12px; color: var(--warn); }
+  #controls .note:empty { display: none; }
   .readout { float: right; font: 12px ui-monospace, Menlo, monospace; color: var(--ink); }
-  /* Twelve columns. A pane spans `--span` of them: 4 for a card and 12 for a wide pane unless
-     the app or the viewer said otherwise. Below 760px every pane takes the full width, because
-     four columns of a phone is not a pane. */
+  /* Twelve columns. A pane spans `--span` of them: 4 for a card, 12 for a wide pane, and for a
+     chart what suits its kind (`--usual`), unless the app or the viewer said otherwise. Below
+     760px every pane takes the full width, because four columns of a phone is not a pane. */
   #panes { padding: 20px 26px 60px; display: grid; gap: 18px;
            grid-template-columns: repeat(12, minmax(0, 1fr)); }
   .pane { background: var(--panel); border: 1px solid var(--line); border-radius: 9px;
-          padding: 15px 17px; overflow: hidden; grid-column: span var(--span, 4); }
+          padding: 15px 17px; overflow: hidden; grid-column: span var(--span, var(--usual, 4)); }
   .pane.wide { --span: 12; }
   /* A pane given a height scrolls inside itself rather than cutting rows off silently. */
   .pane.sized { overflow: auto; }
@@ -131,6 +159,8 @@
      that folds them is not drawn at all. */
   #side-toggle { display: none; }
   #side.empty { display: none; }
+  /* With no controls beside them the panes have the whole width, not the column for the controls. */
+  #side.empty + #panes { grid-column: 1 / -1; }
   /* A phone is where a dashboard is read first thing — so the panes come first, one column,
      and the filters fold into one line that says what they are set to. Nothing here changes
      on a wide screen. */
@@ -187,8 +217,15 @@
      works on a screen. Every section is laid out, as stacked and open; what the viewer hid
      stays hidden, because that is what they chose to look at. */
   @media print {
-    :root { color-scheme: light; --bg: #fff; --panel: #fff; --ink: #000; --muted: #444;
-            --line: #ccc; }
+    /* Twice, to outweigh `:root[data-scheme=dark]`: a page read in the dark is printed on white
+       paper all the same. */
+    :root:root {
+      color-scheme: light; --bg: #fff; --panel: #fff; --ink: #000; --muted: #444; --line: #ccc;
+      --accent: #2f6f4f; --warn: #a4432b; --good: #2b7a46; --bad: #b2402a;
+      --c-blue: #257de0; --c-orange: #f47230; --c-aqua: #00b894; --c-yellow: #f2a600;
+      --c-magenta: #ee7fac; --c-green: #008a17; --c-violet: #6a4ce2; --c-red: #ec4647;
+      --c-grey: #74797f;
+    }
     body { background: #fff; }
     header, #stats, #side, #customize, #tabs { display: none !important; }
     /* A section keeps its title on paper; only the arrow that opens it goes. */
@@ -271,18 +308,278 @@
   th { color: var(--muted); font-weight: 560; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .truncated { color: var(--muted); font-size: 12px; padding-top: 7px; }
+  /* A table a viewer sorts, searches and pages. */
+  th button { all: unset; cursor: pointer; }
+  th button:hover { color: var(--ink); }
+  th button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+  .arrow { font-size: 9px; margin: 0 4px; vertical-align: 1px; color: var(--accent); }
+  .find.find { display: block; width: min(100%, 240px); margin-bottom: 8px; }
+  .pages { display: flex; align-items: center; gap: 6px; min-height: 28px; font-variant-numeric: tabular-nums; }
+  .pages > span { margin-right: auto; }
+  .pages .tool[hidden] { display: none; }
+  .pages .tool[aria-disabled="true"] { opacity: 0.4; cursor: default; }
+  /* A column that is more than its text. */
+  .filled { padding-left: 8px; padding-right: 18px; }
+  td.filled { background: no-repeat left center / calc(100% - 10px) calc(100% - 7px);
+              print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  td.barred { min-width: 110px; }
+  td a { color: inherit; text-decoration: underline; text-decoration-color: var(--accent); text-underline-offset: 2px; }
+  .trend { width: 96px; height: 22px; }
+  .trend path { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .trend circle { fill: var(--accent); }
   .err { color: var(--warn); font-size: 13px; }
   .err code { font-family: ui-monospace, Menlo, monospace; }
   /* The label and the value give way before the bar does: a viewer can make a pane two columns
      wide, and a bar chart with no bars is a list of numbers that still says "chart". */
-  .bar-row { display: grid; grid-template-columns: minmax(36px, 90px) minmax(40px, 1fr) minmax(0, max-content);
+  .bar-row { display: grid; grid-template-columns: minmax(36px, 90px) minmax(40px, 1fr) minmax(0, var(--numbers));
              gap: 9px; align-items: center; margin-bottom: 5px; font-size: 13px; }
   .bar-row > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bar-track { background: color-mix(in srgb, var(--accent) 16%, transparent);
                border-radius: 3px; height: 15px; }
   .bar-fill { background: var(--accent); height: 15px; border-radius: 3px; }
+  .bar-row.picks { cursor: pointer; border-radius: 3px; }
+  .bar-row.picks:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .bar-row.unpicked { opacity: 0.35; }
+  .charted .plot.picks { cursor: pointer; }
+  /* Drawn again as the pointer moves: a press on one would end on another, and be no click. */
+  .charted .point { pointer-events: none; }
+  /* The rows of a pane as a file. Out of the way until the pane is being used, on a screen that
+     can tell, and then over the end of a title that is as long as the pane. */
+  .pane { position: relative; }
+  .pane > .csv { all: unset; position: absolute; top: 14px; right: 14px; cursor: pointer; padding: 1px 5px;
+                 border-radius: 4px; font-size: 11.5px; line-height: 18px; color: var(--muted);
+                 background: var(--panel); }
+  .pane.charted > .csv { right: 60px; }
+  .pane > .csv:hover { color: var(--ink); background: var(--bg); }
+  .pane > .csv:focus-visible { outline: 2px solid var(--accent); }
+  .pane > .csv[hidden], .editing .csv { display: none; }
+  @media (hover: hover) {
+    .pane > .csv { opacity: 0; }
+    .pane:hover > .csv, .pane:focus-within > .csv { opacity: 1; }
+  }
+  /* On one that cannot, it is always there and the title makes room, where the pane has any: a
+     narrow one goes without, and the title and the chart keep theirs. */
+  @media (hover: none) {
+    .pane.has-csv h2 { padding-right: 36px; }
+    .pane.charted.has-csv h2 { padding-right: 96px; }
+    @container (max-width: 280px) {
+      .pane.charted > .csv { display: none; }
+      .pane.charted.has-csv h2 { padding-right: 50px; }
+    }
+    @container (max-width: 170px) { .pane.charted.has-csv h2 { padding-right: 0; } }
+  }
+  @media print { .pane > .csv, .find, .pages .tool { display: none; } }
   .bar-value { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .bar-track.signed { position: relative; }
+  .bar-zero { position: absolute; top: -2px; bottom: -2px; width: 1px; background: var(--muted); }
   svg { width: 100%; height: 190px; display: block; }
+
+  /* ── charts ──
+     A chart is as tall as suits its kind (`--tall`) and grows to fill its card: beside a taller
+     neighbour, or in a pane that was given a height. */
+  .pane.charted:not([hidden]) { display: flex; flex-direction: column; }
+  .charted { container-type: inline-size; }
+  .charted h2 { padding-right: 52px; overflow-wrap: anywhere; }
+  .charted > .body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; }
+  .charted .chart { position: relative; margin: 0; flex: 1 1 auto; min-width: 0; min-height: 0;
+                    display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
+  .charted .stage { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+  .charted .stage[data-legend=right] { flex-direction: row-reverse; gap: 18px; }
+  .charted .stage[data-legend=bottom] { flex-direction: column-reverse; }
+  .charted .plot { position: relative; flex: 1 1 0; min-width: 0; min-height: var(--tall);
+                   max-height: max(var(--tall), 420px); outline: 0; border-radius: 3px;
+                   touch-action: pan-y; }
+  .sized.charted .plot { min-height: 40px; max-height: none; }
+  .charted .plot:focus-visible { outline: 2px solid var(--accent); outline-offset: 5px; }
+  .charted .plot svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+  .charted .none { position: absolute; inset: 0; display: grid; place-content: center; color: var(--muted); }
+  .charted .note { color: var(--muted); font-size: 12px; margin: 0; }
+  .charted text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+  .charted .rule { stroke: var(--line); shape-rendering: crispEdges; }
+  .charted .zero { stroke: color-mix(in oklab, var(--muted) 60%, var(--panel)); shape-rendering: crispEdges; }
+  .charted .guide { stroke: color-mix(in oklab, var(--muted) 60%, var(--panel)); shape-rendering: crispEdges; }
+  .charted .goal { fill: none; stroke-width: 1.5; stroke-dasharray: 5 4; }
+  .charted .edge { fill: none; stroke-width: 4; stroke: var(--panel); }
+  .charted .band { fill-opacity: .13; }
+  /* Words over the marks keep an edge of the card's own colour, so a line under them does not
+     run through them. */
+  .charted .front text { fill: var(--ink); paint-order: stroke; stroke: var(--panel); stroke-width: 3px;
+                         stroke-linejoin: round; }
+  .charted .point { stroke: var(--panel); stroke-width: 2; }
+  .charted .dim { opacity: .2; }
+  .charted .legend { display: flex; flex-wrap: wrap; gap: 3px 14px; margin: 0; padding: 0; list-style: none; }
+  .charted [hidden] { display: none !important; }
+  .charted .stage[data-legend=right] .legend { flex: 0 1 auto; max-width: 42%; flex-direction: column;
+                                               flex-wrap: nowrap; justify-content: safe center; overflow-y: auto; }
+  /* A pane given a height is a chart first, and a list of its names in what room that leaves. */
+  .sized.charted .legend { max-height: 40%; overflow-y: auto; }
+  .charted .legend li { min-width: 0; max-width: 100%; }
+  .charted .legend button { all: unset; box-sizing: border-box; max-width: 100%; display: flex; gap: 6px;
+                            align-items: center; padding: 1px 0; cursor: pointer; border-radius: 3px; }
+  .charted .legend button[aria-pressed=true] .name { font-weight: 640; }
+  .charted .legend button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .charted .legend .dim { opacity: .45; }
+  .charted .legend svg { width: auto; height: 12px; flex: none; }
+  .charted .legend .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; unicode-bidi: isolate; }
+  .charted .legend .value { color: var(--muted); margin-left: auto; font-variant-numeric: tabular-nums; }
+  /* In the row of the title, at its end; above the drawing when there is no title. */
+  .charted .swap { all: unset; align-self: flex-end; cursor: pointer; color: var(--muted); font-size: 11.5px;
+                   line-height: 18px; padding: 0 6px; margin: 0 -6px; border-radius: 4px; }
+  .charted h2 ~ .body .swap { position: absolute; right: 0; top: -28px; }
+  /* Under a title that has no room beside it. */
+  @container (max-width: 170px) {
+    .charted h2 { padding-right: 0; }
+    .charted h2 ~ .body .swap { position: static; }
+  }
+  .charted .swap:hover { color: var(--ink); background: var(--bg); }
+  .charted .swap:focus-visible { outline: 2px solid var(--accent); }
+  .editing .charted .swap { visibility: hidden; }
+  .charted .chart-table { min-height: min(var(--tall), 240px); max-height: max(var(--tall), 320px); overflow: auto; }
+  .sized.charted .chart-table { flex: 1 1 0; min-height: 60px; max-height: none; }
+  .charted .chart-table:focus-visible { outline: 2px solid var(--accent); }
+  .charted thead th { position: sticky; top: 0; background: var(--panel); }
+  .charted .said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #chart-tip { position: fixed; z-index: 40; pointer-events: none; max-width: min(320px, calc(100vw - 8px));
+               max-height: 70vh; overflow: hidden; padding: 8px 11px; border: 1px solid var(--line);
+               border-radius: 8px; background: var(--panel); color: var(--ink); font-size: 12px;
+               box-shadow: 0 6px 20px rgb(0 0 0 / .13); overflow-wrap: anywhere; }
+  #chart-tip[hidden] { display: none; }
+  #chart-tip .head { color: var(--muted); margin-bottom: 3px; }
+  #chart-tip .row { display: flex; align-items: baseline; gap: 7px; }
+  #chart-tip .row.dim { opacity: .45; }
+  #chart-tip i { width: 10px; height: 3px; border-radius: 2px; flex: none; align-self: center; }
+  #chart-tip .name { unicode-bidi: isolate; }
+  #chart-tip .value { margin-left: auto; padding-left: 14px; font-weight: 600; white-space: nowrap;
+                      font-variant-numeric: tabular-nums; }
+  @media (prefers-reduced-motion: no-preference) { .charted .mark { transition: opacity .12s; } }
+  @media print {
+    .charted .swap, #chart-tip { display: none; }
+    .charted .chart-table { max-height: none; overflow: visible; }
+    /* On paper no card has the height it was given, so a chart in one has its own again. */
+    .sized.charted .plot { min-height: var(--tall); }
+    /* Chromium prints a gradient with the opacity of what was drawn before it, and forgets its
+       fill-opacity. A layer of its own begins again from a whole one. */
+    .charted .marks { opacity: .999; }
+    .charted .dot[fill^=url] { opacity: .6; }
+  }
+  /* Charts: line, area, column, bar, combo */
+  .charted .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+  .charted .marks path.at { filter: brightness(1.08); }
+  .charted .glow { fill: none; stroke-width: 7; stroke-opacity: .55; stroke-linejoin: round; stroke-linecap: round;
+                   filter: blur(5px); }
+  .charted .area.unsure { opacity: .45; }
+  .charted .marks .edge { stroke-width: 5; stroke-linejoin: round; fill: none; }
+  .charted .marks path.unsure:not(.area) { stroke-dasharray: 3 3; }
+  .charted .faint:not(.dim) { opacity: .45; }
+  @media print { .charted .glow { display: none; } }
+  /* Charts: histogram, waterfall, scatter */
+  .charted .carry { fill: none; stroke: var(--muted); stroke-dasharray: 2 2; }
+  .charted .dot { fill-opacity: .5; stroke-width: 1.25; }
+  .charted .heart { stroke-width: 1.25; pointer-events: none; }
+  .charted .dot.hollow { stroke-width: 2; }
+  .charted .dot.at { fill-opacity: 1; stroke: var(--ink); }
+  /* Charts: pie, donut, radial, gauge */
+  .charted .slice { stroke: var(--panel); stroke-linejoin: round; transform-box: view-box; transform-origin: 50% 50%; }
+  .charted .slice.at { transform: scale(1.03); }
+  .charted .track { fill-opacity: .18; }
+  .charted .target { stroke: var(--panel); stroke-width: 1.5; paint-order: stroke; }
+  .charted .front .big { font-weight: 640; letter-spacing: -.01em; }
+  .charted .front .caption { fill: var(--muted); }
+  @media (prefers-reduced-motion: no-preference) { .charted .slice { transition: opacity .12s, transform .15s; } }
+  /* Charts: heatmap, calendar. The key to their colours is one strip, with a number at each end. */
+  .charted .empty { fill: transparent; stroke: color-mix(in oklab, var(--line) 75%, var(--muted)); }
+  .charted .cell.at, .charted .empty.at { stroke: var(--ink); stroke-width: 1.5; }
+  .charted .year { fill: var(--ink); font-weight: 600; }
+  .charted .month { fill: none; stroke: color-mix(in oklab, var(--muted) 70%, var(--panel)); }
+  .charted .legend.ramp { gap: 2px; align-items: center; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .charted .ramp li { display: flex; align-items: center; gap: 7px; }
+  .charted .ramp li:first-child { flex-direction: row-reverse; }
+  .charted .ramp i { width: 22px; height: 10px; border-radius: 2px; print-color-adjust: exact; }
+  .charted .ramp .blank { margin-left: 14px; }
+  .charted .ramp .blank i { width: 10px; border: 1px solid color-mix(in oklab, var(--line) 75%, var(--muted)); }
+  .charted .stage[data-legend=right] .legend.ramp { flex-direction: column-reverse; align-items: flex-start; }
+  .charted .stage[data-legend=right] .ramp li { flex-direction: row; min-height: 12px; }
+  .charted .stage[data-legend=right] .ramp .blank { margin: 0 0 8px; }
+  @container (max-width: 240px) { .charted .ramp i { width: 12px; } }
+  #chart-tip i:not([style]) { display: none; }
+  /* Black or white, whichever is plainer on the colour under it, `--on`: the two are equally plain
+     where that has 0.179 of the light of white. At least 4.5 to 1 on any colour there is. */
+  .charted .on { fill: var(--ink); paint-order: stroke; stroke: var(--panel); stroke-width: 3px; pointer-events: none; }
+  @supports (color: color(from red srgb-linear r g b)) {
+    .charted .on { --white: calc((.179 - .2126 * r - .7152 * g - .0722 * b) * 9999);
+                   fill: color(from var(--on) srgb-linear var(--white) var(--white) var(--white)); stroke: none; }
+  }
+  /* Charts: radar, funnel, treemap, sankey */
+  .charted .net { fill: none; stroke: var(--line); }
+  .charted .rim { fill: color-mix(in oklab, var(--muted) 5%, transparent); stroke: color-mix(in oklab, var(--muted) 35%, var(--panel)); }
+  .charted .front :is(.scale, .spoke) { fill: var(--muted); }
+  .charted .front .quiet { fill: color-mix(in oklab, var(--ink) 72%, var(--panel)); }
+  .charted .front .flat { stroke: none; }
+  .charted .slope { fill-opacity: .18; }
+  /* Not fill-opacity on what a gradient fills: Chromium loses it on the way to paper. */
+  .charted .tile { stroke-opacity: .6; }
+  .charted .tile.dim { opacity: .12; }
+  .charted .tile.at { opacity: .8; stroke-opacity: 1; stroke-width: 1.5; }
+  /* A flow is followed by fading the others: `:has` is what a browser of before 2024 may lack, and
+     there the one that is read is only stronger. */
+  .charted .ribbon { opacity: .38; }
+  .charted .ribbon.at { opacity: .75; }
+  .charted .marks:has(.at) .ribbon:not(.at) { opacity: .1; }
+  .charted .trail { opacity: 0; pointer-events: none; }
+  .charted .trail.at { opacity: .45; }
+  .charted .short { pointer-events: none; }
+  @media (prefers-reduced-motion: no-preference) { .charted .ribbon, .charted .trail { transition: opacity .12s; } }
+  /* Charts: the entrance and the brush. Every mark arrives in 700 ms, and those of one row together:
+     what is on an axis grows from zero, a line is uncovered from the left, and the rest opens where it is.
+     Then come the numbers, and what only joins the marks.
+     `--gone` is how much of it is over, and `--at` where along the rows a mark is, from 0 to 1. */
+  @media screen and (prefers-reduced-motion: no-preference) {
+    .arriving .wiped { animation: chart-wiped 700ms cubic-bezier(.35, .1, .25, 1) calc(0ms - var(--gone)) backwards; }
+    .arriving .grown { animation: chart-grown 450ms cubic-bezier(.2, .8, .2, 1) calc(var(--at, 0) * 250ms - var(--gone)) backwards;
+                       transform-origin: var(--foot); }
+    .arriving .opened { animation: chart-opened 450ms cubic-bezier(.2, .8, .2, 1) calc(var(--at, 0) * 250ms - var(--gone)) backwards;
+                        transform-origin: var(--foot); }
+    .arriving .popped { animation: chart-opened 350ms cubic-bezier(.2, .8, .2, 1) calc(var(--at, 0) * 350ms - var(--gone)) backwards;
+                        transform-box: fill-box; transform-origin: center; }
+    .arriving .front, .arriving .marks > :not(.mark) { animation: chart-shown 300ms ease-out calc(400ms - var(--gone)) backwards; }
+  }
+  @keyframes chart-wiped {
+    from { clip-path: inset(-20px 100% -20px -20px); clip-path: inset(-20px 100% -20px -20px) view-box; }
+    to { clip-path: inset(-20px); clip-path: inset(-20px) view-box; }
+  }
+  @keyframes chart-grown { from { transform: var(--flat); } }
+  @keyframes chart-opened { from { transform: scale(.5); opacity: 0; } }
+  @keyframes chart-shown { from { opacity: 0; } }
+  .charted .brush { position: relative; flex: none; height: 36px; order: 1; touch-action: pan-y; user-select: none;
+                    -webkit-user-select: none; cursor: pointer; }
+  .charted .brushed .plot { order: 2; }
+  .charted .brushed:not([data-legend=bottom]) .plot { order: 0; }
+  .charted .brushed[data-legend=right] { display: grid; gap: 10px 18px; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr) fit-content(42%); }
+  .charted .brushed[data-legend=right] .legend { grid-area: 1 / 2 / 3; max-width: none; }
+  .charted .small { position: absolute; inset: 0; border-radius: 5px; overflow: hidden; background: var(--bg); }
+  .charted .small svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .charted .small .mark { vector-effect: non-scaling-stroke; }
+  .charted .small .line { stroke-width: 1.25; }
+  /* Outside the window it is as if behind paper. */
+  .charted .small::after { content: ""; position: absolute; inset: 0; --shade: color-mix(in oklab, var(--panel) 74%, transparent);
+    background: linear-gradient(90deg, var(--shade) var(--from), transparent var(--from) var(--to), var(--shade) var(--to)); }
+  .charted .whole .small::after { display: none; }
+  .charted .brush input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; pointer-events: none; }
+  .charted .hold { position: absolute; top: 0; bottom: 0; left: var(--from); width: calc(var(--to) - var(--from));
+                   box-sizing: border-box; border: 1px solid color-mix(in oklab, var(--muted) 60%, var(--panel));
+                   border-radius: 5px; cursor: grab; }
+  .charted .hold:active { cursor: grabbing; }
+  .charted .whole .hold { border-color: var(--line); cursor: crosshair; }
+  .charted .hold i { position: absolute; top: 0; bottom: 0; left: -9px; width: 16px; cursor: ew-resize; }
+  .charted .hold i + i { left: auto; right: -9px; }
+  .charted .hold i::before { content: ""; position: absolute; inset: 9px 5px; border-radius: 3px; background: var(--panel);
+                             border: 1.5px solid var(--muted); }
+  .charted .brush:hover .hold i::before { border-color: var(--ink); }
+  .charted .brush input:first-of-type:focus-visible ~ .hold i:first-child::before,
+  .charted .brush input:last-of-type:focus-visible ~ .hold i:last-child::before {
+    border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 2px; }
+  @media print { .charted .brush { display: none; } }
+
   #offline { display: none; padding: 9px 26px; background: var(--warn); color: #fff; font-size: 13px; }
   #offline a { color: #fff; }
   .dropped { margin-top: 6px; color: var(--warn); }
@@ -789,8 +1086,8 @@ function signInAgain(message) {
 
 // ── the extension point ────────────────────────────────────────────────────────────────
 //
-// Everything above draws the five presentations the runtime knows about. This is how a page
-// gets a sixth without any of it changing.
+// Everything else draws the presentations the runtime knows about. This is how a page gets
+// another without any of it changing.
 //
 // A `custom` pane names a renderer; a script the app declared registers one under that name.
 // The engine still decides which rows exist, whether anything moved and what goes on the
@@ -869,6 +1166,7 @@ function handle(msg) {
     }
     if ((msg.dropped && msg.dropped.length) || unsaved) writeSaved();
 
+    offersCsv = typeof msg.download === "boolean" ? msg.download : !EMBED;
     buildControls(msg.widgets);
     sentKey = filterKey();
     authorViews = cleanPresets(msg.presets);
@@ -882,6 +1180,8 @@ function handle(msg) {
     // would show "no renderer" on a page that is about to have one, and the flicker would be
     // indistinguishable from a real misconfiguration.
     loadRenderers(msg.renderers).then(() => {
+      // Before the paint, which puts every table on the page it paints: the first.
+      browseAgain();
       for (const u of msg.views) paint(u, false);
       showStats(msg.stats, msg.views.length, "first");
       showDropped(msg.dropped);
@@ -891,8 +1191,13 @@ function handle(msg) {
       flush();
     });
   } else if (msg.type === "patch") {
-    for (const u of msg.panes) paint(u, true);
-    showStats(msg.stats, msg.panes.length, "patch");
+    // What a viewer asked of a table they are looking at needs no flash to be found.
+    for (const u of msg.panes) paint(u, askedOf === null);
+    // An order that leaves the rows where they were is not sent, and its header still has to say it.
+    const asked = panes.get(askedOf);
+    if (asked && !msg.panes.length && asked.view.view === "table") paintTable(asked, asked.view);
+    showStats(msg.stats, msg.panes.length, askedOf === null ? "patch" : "browse");
+    askedOf = null;
     inFlight = false;
     flush();
   } else if (msg.type === "refreshed") {
@@ -905,7 +1210,8 @@ function handle(msg) {
     // no `set`, so `inFlight` is left exactly as it is — a pass the viewer asked for is still
     // owed its own `patch`, and clearing the flag here would send the next value before it.
     for (const u of msg.panes) paint(u, true);
-    showStats(msg.stats, msg.panes.length, "reload", msg.sources);
+    for (const [cell, options] of Object.entries(msg.options || {})) moveOptions(cell, options);
+    if (msg.panes.length) showStats(msg.stats, msg.panes.length, "reload", msg.sources);
     for (const f of msg.freshness || []) standing.set(f.source, f);
     relabelAll();
   } else if (msg.type === "source_status") {
@@ -919,6 +1225,8 @@ function handle(msg) {
     const what = document.createElement("b");
     what.textContent = "rejected";
     el.append(what, document.createTextNode(" — " + msg.message));
+    if (askedOf !== null) looking.delete(askedOf);
+    askedOf = null;
     inFlight = false;
     flush();
   }
@@ -933,6 +1241,7 @@ function set(name, value) {
   saved[name] = value;
   writeSaved();
   renderViews();
+  showPicked();
   flush();
 }
 
@@ -955,7 +1264,7 @@ function filtersInWords() {
   if (showing) parts.push("View: " + showing.name);
   for (const w of shownControls) {
     const v = current(w);
-    if (!sameValue(v, w.default)) parts.push(w.label + ": " + valueOf(v));
+    if (!sameValue(w, v, w.default)) parts.push(w.label + ": " + inWords(w, v));
   }
   return parts.length ? parts.join(" · ") : "Defaults";
 }
@@ -1028,6 +1337,7 @@ document.addEventListener("click", (e) => {
 window.addEventListener("beforeprint", () => {
   printing = true;
   paintGroups();
+  redrawAll();
   const head = document.getElementById("print-head");
   head.textContent = "";
   const h = document.createElement("h1");
@@ -1045,7 +1355,11 @@ window.addEventListener("beforeprint", () => {
 window.addEventListener("afterprint", () => {
   printing = false;
   paintGroups();
+  redrawAll();
 });
+// `beforeprint` comes while the page is still as wide as the window. This comes when it is as wide
+// as the paper, in the browsers that say so; in the others a chart is scaled to fit.
+matchMedia("print").addEventListener("change", () => redrawAll());
 
 // ── views ─────────────────────────────────────────────────────────────────────────────
 //
@@ -1071,7 +1385,9 @@ function isWireValue(v) {
   return v && typeof v === "object" && !Array.isArray(v) && typeof v.kind === "string" &&
     ((v.kind === "float" || v.kind === "int") ? typeof v.v === "number" && isFinite(v.v)
       : v.kind === "text" ? typeof v.v === "string"
-      : v.kind === "bool" ? typeof v.v === "boolean" : false);
+      : v.kind === "bool" ? typeof v.v === "boolean"
+      : v.kind === "list" ? Array.isArray(v.v) && v.v.every((item) => isWireValue(item) && item.kind !== "list")
+      : false);
 }
 
 // A stored or sent view, as the page will use it: a name and a map of well-formed values, in a
@@ -1132,11 +1448,23 @@ function writeViews(data) {
   try { localStorage.setItem(viewsKey(), JSON.stringify(data)); } catch (_) { /* off or full */ }
 }
 
-function sameValue(a, b) {
+function sameValue(w, a, b) {
   if (!a || !b) return false;
   const num = (x) => x.kind === "float" || x.kind === "int";
   if (num(a) && num(b)) return a.v === b.v;
+  if (a.kind === "list" && b.kind === "list") return sameList(w, textsOf(a), textsOf(b));
   return a.kind === b.kind && a.v === b.v;
+}
+
+// The words of a list, for a control that holds one. Anything else is none.
+const textsOf = (v) => (v && Array.isArray(v.v) ? v.v.map((item) => String(item && item.v)) : []);
+
+// What was picked is a set, in whatever order a link or a view has it. A range is its two ends, and
+// which of them is open matters.
+function sameList(w, a, b) {
+  if (a.length !== b.length) return false;
+  if (w.widget !== "date_range") { a.sort(); b.sort(); }
+  return a.every((text, i) => text === b[i]);
 }
 
 // What a view sets each control to: what it names, and every other control's default.
@@ -1146,22 +1474,23 @@ function target(view, w) {
 
 function isCurrent(view) {
   return shownControls.length > 0 && shownControls.every((w) =>
-    Object.prototype.hasOwnProperty.call(locked, w.cell) || sameValue(current(w), target(view, w)));
+    Object.prototype.hasOwnProperty.call(locked, w.cell) || sameValue(w, current(w), target(view, w)));
 }
 
 function applyView(view) {
   for (const w of shownControls) {
     if (Object.prototype.hasOwnProperty.call(locked, w.cell)) continue;
     const want = target(view, w);
-    if (sameValue(current(w), want)) continue;
+    if (sameValue(w, current(w), want)) continue;
     if (pending === null) pending = {};
     pending[w.cell] = want;
-    if (sameValue(want, w.default)) delete saved[w.cell];
+    if (sameValue(w, want, w.default)) delete saved[w.cell];
     else saved[w.cell] = want;
   }
   writeSaved();
   buildControls(shownControls);
   renderViews();
+  showPicked();
   flush();
 }
 
@@ -1171,7 +1500,7 @@ function currentSet() {
   for (const w of shownControls) {
     if (Object.prototype.hasOwnProperty.call(locked, w.cell)) continue;
     const v = current(w);
-    if (!sameValue(v, w.default)) set[w.cell] = v;
+    if (!sameValue(w, v, w.default)) set[w.cell] = v;
   }
   return set;
 }
@@ -1280,7 +1609,7 @@ function renderSideToggle() {
   const views = EMBED ? [] : authorViews.concat(readViews().views);
   const showing = views.find(isCurrent);
   const moved = shownControls.filter((w) => !Object.prototype.hasOwnProperty.call(locked, w.cell) &&
-    !sameValue(current(w), w.default)).length;
+    !sameValue(w, current(w), w.default)).length;
   const what = showing ? showing.name
     : moved === 0 ? "defaults" : moved + (moved === 1 ? " filter set" : " filters set");
   button.textContent = "";
@@ -1421,7 +1750,8 @@ window.addEventListener("storage", (e) => {
 });
 
 function flush() {
-  if (!painted || inFlight || pending === null || !transport || !transport.ready()) return;
+  if (!painted || inFlight || !transport || !transport.ready()) return;
+  if (pending === null) return askNext();
   const values = pending;
   pending = null;
   inFlight = true;
@@ -1454,6 +1784,14 @@ function showStats(s, sent, kind, sources) {
     put("refresh · " + s.total_cells + " cells · resent ");
     strong(sent);
     put(" pane" + (sent === 1 ? "" : "s") + " from cache, recomputing nothing");
+    return;
+  }
+
+  if (kind === "browse") {
+    put("a table, another way · " + s.total_cells + " cells · ran ");
+    strong(0);
+    put(" · panes sent ");
+    strong(sent);
     return;
   }
 
@@ -1502,9 +1840,52 @@ function showDropped(dropped) {
 
 function buildControls(widgets) {
   shownControls = widgets;
-  const root = document.getElementById("controls");
-  root.textContent = "";
-  for (const w of widgets) {
+  document.getElementById("controls").replaceChildren(...widgets.map(controlOf));
+}
+
+// The one control again, set to what it is set to now.
+function rebuildControl(cell) {
+  const at = shownControls.findIndex((w) => w.cell === cell);
+  const old = document.getElementById("controls").children[at];
+  if (old) old.replaceWith(controlOf(shownControls[at]));
+}
+
+// The data has other choices than it had. A control somebody is in the middle of using gets them
+// when they leave it: a list that changes under a finger is how the wrong thing is picked.
+function moveOptions(cell, options) {
+  const at = shownControls.findIndex((w) => w.cell === cell);
+  if (at < 0 || !Array.isArray(options)) return;
+  shownControls[at].options = options;
+  const node = document.getElementById("controls").children[at];
+  if (!node.contains(document.activeElement)) return rebuildControl(cell);
+  if (node.dataset.waiting) return;
+  node.dataset.waiting = "yes";
+  node.addEventListener("focusout", (e) => {
+    if (!node.contains(e.relatedTarget)) setTimeout(() => node.isConnected && rebuildControl(cell));
+  });
+}
+
+// Every choice there is, and whatever is picked that is no longer one: its rows are gone from the
+// data, and a control that hid that would show a filter that is not the one in force.
+const choicesOf = (w, picked) => w.options.concat(picked.filter((v) => !w.options.includes(v)));
+
+const texts = (list) => ({ kind: "list", v: list.map((v) => ({ kind: "text", v })) });
+
+// The most values one control may hold: `MAX_PICKS` on the server, which says why.
+const MAX_PICKS = 50;
+
+// Why a control may not hold these, or "" when it may. What does not fit in the address would take
+// every other control with it at the next reconnect.
+function noRoom(w, picked) {
+  if (picked.length > MAX_PICKS) return "Up to " + MAX_PICKS + " can be picked at once.";
+  return fitsResume({ ...saved, [w.cell]: texts(picked) }) ? ""
+    : "No room for another: these are as long as a link can hold.";
+}
+
+function controlOf(w) {
+  if (w.widget === "multi_select") return multiSelect(w);
+  if (w.widget === "date_range") return dateRange(w);
+  {
     const label = document.createElement("label");
     const name = document.createElement("span");
     name.className = "name";
@@ -1527,9 +1908,9 @@ function buildControls(widgets) {
       label.appendChild(input);
     } else if (w.widget === "select") {
       const select = document.createElement("select");
-      for (const option of w.options) {
+      for (const option of choicesOf(w, [valueOf(current(w))])) {
         const o = document.createElement("option");
-        o.value = option; o.textContent = option;
+        o.value = option; o.textContent = option || "(blank)";
         select.appendChild(o);
       }
       select.value = valueOf(current(w));
@@ -1562,8 +1943,282 @@ function buildControls(widgets) {
       for (const control of label.querySelectorAll("input, select")) control.disabled = true;
       label.title = "Fixed for this view";
     }
-    root.appendChild(label);
+    return label;
   }
+}
+
+const isLocked = (w) => Object.prototype.hasOwnProperty.call(locked, w.cell);
+
+// A control made of several: named as one for a reader that cannot see that it is.
+function groupOf(w, said, ...inside) {
+  const id = "control-" + w.cell;
+  const note = el("p", { className: "note", role: "status" });
+  const box = el("div", { className: "control", role: "group", "aria-labelledby": id },
+    el("span", { className: "name", id }, w.label, said), ...inside, note);
+  if (isLocked(w)) {
+    for (const control of box.querySelectorAll("input, select")) control.disabled = true;
+    box.title = "Fixed for this view";
+  }
+  return { box, note };
+}
+
+function multiSelect(w) {
+  const picked = new Set(textsOf(current(w))), choices = choicesOf(w, [...picked]);
+  const said = el("span", { className: "readout" });
+  const count = () => { said.textContent = picked.size ? picked.size + " of " + choices.length : ""; };
+  const rows = choices.map((option) => el("label", {},
+    el("input", { type: "checkbox", checked: picked.has(option), onchange: (e) => {
+      note.textContent = e.target.checked ? noRoom(w, [...picked, option]) : "";
+      if (note.textContent) {
+        e.target.checked = false;
+        return;
+      }
+      if (e.target.checked) picked.add(option); else picked.delete(option);
+      count();
+      set(w.cell, texts(choices.filter((c) => picked.has(c))));
+    } }), el("span", { textContent: option || "(blank)" })));
+  const list = el("div", { className: "choices" }, ...rows);
+  // Something to type into only where there is something to look for.
+  const find = choices.length > 8 ? el("input", { type: "search", placeholder: "Find…",
+    "aria-label": "Find in " + w.label, oninput: () => {
+      const want = find.value.trim().toLowerCase();
+      rows.forEach((row, i) => { row.hidden = !choices[i].toLowerCase().includes(want); });
+    } }) : null;
+  const { box, note } = groupOf(w, said, find, list);
+  count();
+  return box;
+}
+
+// The days somebody means without looking at a calendar, from today in the reader's own time zone.
+// Picking one writes the two days: a link sent today shows the same days when it is opened tomorrow.
+const day = (y, m, d) => {
+  const at = new Date(y, m, d), two = (n) => String(n).padStart(2, "0");
+  return at.getFullYear() + "-" + two(at.getMonth() + 1) + "-" + two(at.getDate());
+};
+function spans(now) {
+  const [y, m, d] = [now.getFullYear(), now.getMonth(), now.getDate()], today = day(y, m, d);
+  return [["Any time", "", ""], ["Today", today, today], ["Last 7 days", day(y, m, d - 6), today],
+          ["Last 30 days", day(y, m, d - 29), today], ["This month", day(y, m, 1), day(y, m + 1, 0)],
+          ["Last month", day(y, m - 1, 1), day(y, m, 0)], ["This year", day(y, 0, 1), day(y, 11, 31)]];
+}
+
+function dateRange(w) {
+  const [from, to] = textsOf(current(w)), quick = spans(new Date());
+  const ends = [from, to].map((value) => el("input", { type: "date", max: "9999-12-31", value: value || "" }));
+  const which = el("select", { "aria-label": w.label + ", in words", onchange: () => {
+    const [, a, b] = quick[which.value] || [];
+    if (a === undefined) return;
+    [ends[0].value, ends[1].value] = [a, b];
+    send();
+  } }, ...quick.map(([words], i) => el("option", { value: String(i), textContent: words })),
+    el("option", { value: "own", textContent: "Between two days" }));
+  const show = () => {
+    const at = quick.findIndex(([, a, b]) => a === ends[0].value && b === ends[1].value);
+    which.value = at < 0 ? "own" : String(at);
+  };
+  // A day half typed has no value, and one typed as far as the year 0002 is before everything: a
+  // range that is backwards waits for the rest of it rather than moving the other end.
+  function send() {
+    show();
+    const [a, b] = ends.map((end) => end.value);
+    const backwards = a && b && a > b;
+    note.textContent = backwards ? "The first day is after the last." : "";
+    if (!backwards) set(w.cell, texts([a, b]));
+  }
+  for (const end of ends) end.onchange = send;
+  const { box, note } = groupOf(w, null, which, el("div", { className: "days" },
+    ...["From", "To"].flatMap((word, i) => {
+      ends[i].id = "control-" + w.cell + "-" + word.toLowerCase();
+      return [el("label", { textContent: word, htmlFor: ends[i].id }), ends[i]];
+    })));
+  show();
+  return box;
+}
+
+// What a control is set to, in words.
+function inWords(w, v) {
+  if (w.widget === "date_range") {
+    const [from, to] = textsOf(v);
+    return from && to ? (from === to ? from : from + " to " + to) : from ? "from " + from : to ? "to " + to : "any time";
+  }
+  if (w.widget !== "multi_select") return valueOf(v);
+  const all = textsOf(v);
+  return all.length > 4 ? all.slice(0, 3).join(", ") + " and " + (all.length - 3) + " more" : all.join(", ") || "none";
+}
+
+// ── clicking a mark ───────────────────────────────────────────────────────────────────
+//
+// A pane may name a control that a click on its marks sets. The click does what moving the control
+// does, so the link, the views and the server see nothing new. A mark stands for `{ name }`, for
+// the days `from` and `to` as well when it is a date, and for `at`, in seconds, when it is a time.
+
+// The control, or null where there is none to set: none named, or fixed for this view.
+function clickSets(spec) {
+  const w = spec.on_click && shownControls.find((c) => c.cell === spec.on_click);
+  return w && !isLocked(w) ? w : null;
+}
+
+const DAY_TEXT = /^\d{4}-\d\d-\d\d/;
+const daysOf = (mark) => (mark.from ? [mark.from, mark.to]
+  : DAY_TEXT.test(mark.name) ? [mark.name.slice(0, 10), mark.name.slice(0, 10)] : null);
+
+// The mark as the control would have it. A moment can be written more than one way, and the way
+// the choice is written is the one that finds its rows.
+const moments = new WeakMap();
+function nameFor(w, mark) {
+  if (!w.options) return mark.name;
+  if (mark.at !== undefined) {
+    if (!moments.has(w.options)) moments.set(w.options, new Map(w.options.map((o) => [momentOf(o), o])));
+    const choice = moments.get(w.options).get(mark.at);
+    if (choice !== undefined) return choice;
+  }
+  return mark.also && !w.options.includes(mark.name) && w.options.includes(mark.also) ? mark.also : mark.name;
+}
+
+// Set the control, or put it back when it is there already. Returns what happened, in words.
+function clicked(spec, mark) {
+  const w = clickSets(spec);
+  if (!w || !mark) return "";
+  const now = current(w), name = nameFor(w, mark), held = textsOf(now), has = held.includes(name);
+  // The server would refuse it, and the page can say so first. A list that was read may stop short
+  // of a name in the data, but the day of a moment is not one.
+  if (w.options && !has && !w.options.includes(name) && (!w.read || mark.at !== undefined)) {
+    return name + " is not a choice of " + w.label + ".";
+  }
+  let want;
+  if (w.widget === "multi_select") {
+    const full = has ? "" : noRoom(w, held.concat(name));
+    if (full) return full;
+    want = texts(has ? held.filter((v) => v !== name) : held.concat(name));
+  } else if (w.widget === "date_range") {
+    if (!daysOf(mark)) return "";
+    want = texts(daysOf(mark));
+  } else {
+    want = { kind: "text", v: name };
+  }
+  if (w.widget !== "multi_select" && sameValue(w, now, want)) want = w.default;
+  set(w.cell, want);
+  rebuildControl(w.cell);
+  return w.label + ": " + inWords(w, want);
+}
+
+// Which of a pane's marks the control is on now, or null when it is on none of them: then none is
+// drawn as though it had been left out.
+function pickedOn(spec, marks) {
+  const w = clickSets(spec);
+  if (!w) return null;
+  const now = current(w), held = textsOf(now);
+  const on = marks.map((mark) => {
+    if (!mark) return false;
+    if (w.widget === "multi_select") return held.includes(nameFor(w, mark));
+    if (w.widget !== "date_range") return nameFor(w, mark) === valueOf(now);
+    const days = daysOf(mark), [from, to] = held;
+    return !!days && !!(from || to) && (!from || days[0] >= from) && (!to || days[1] <= to);
+  });
+  return on.includes(true) ? on : null;
+}
+
+// Every pane that can be clicked, drawn again as the controls are now.
+function showPicked() {
+  for (const pane of panes.values()) {
+    if (!pane.spec.on_click) continue;
+    if (pane.chart) emphasise(pane.chart);
+    else markBars(pane);
+  }
+}
+
+function markBars(pane) {
+  const rows = [...pane.body.querySelectorAll(".bar-row")], can = !!clickSets(pane.spec);
+  const on = pickedOn(pane.spec, rows.map((row) => ({ name: row.dataset.label })));
+  rows.forEach((row, i) => {
+    row.classList.toggle("picks", can);
+    row.classList.toggle("unpicked", !!on && !on[i]);
+    if (!can) {
+      for (const name of ["role", "tabindex", "aria-pressed"]) row.removeAttribute(name);
+      return;
+    }
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
+    row.setAttribute("aria-pressed", String(!!on && on[i]));
+  });
+}
+
+// ── the rows as a file ────────────────────────────────────────────────────────────────
+//
+// What a pane was sent, as CSV: the numbers and not how they are written on the page, and no row
+// that is not here already. A table that shows the first fifty of a thousand says so in the name.
+let offersCsv = false;
+
+// A pane's rows, `[[header], ...rows]`, and how many there are where not all were sent. Null for a
+// pane that is not made of rows.
+function rowsOf(view, spec) {
+  if (view.view === "table" || (view.view === "custom" && view.data === "table")) {
+    const plain = (v) => (!v || v.kind === "null" ? null : v.v);
+    const looks = (view.view === "table" && spec.columns) || {};
+    const on = (list) => list.filter((_, i) => !(looks[view.head[i].name] || {}).hide);
+    return { rows: [on(view.head).map((h) => h.name), ...view.rows.map((r) => on(r).map(plain))],
+             of: typeof view.matched === "number" ? view.matched : view.total_rows, from: view.offset || 0 };
+  }
+  if (view.view === "bar") return { rows: [[spec.label_column, view.value_label], ...view.labels.map((l, i) => [l, view.values[i]])] };
+  if (view.view === "line") return { rows: [[view.x_label, view.y_label], ...view.x.map((x, i) => [x, view.y[i]])] };
+  if (view.view !== "chart") return null;
+  const [type] = Object.keys(view.x), given = view.x[type], opt = spec.chart;
+  const first = (names, other) => (Array.isArray(names) ? names[0] : names) || other;
+  if (view.flow) {
+    return { rows: [["from", "to", first(opt.y, "value")], ...view.flow.links.map(([a, b, v]) => [given[a], given[b], v])] };
+  }
+  const iso = (s) => new Date(s * 1000).toISOString();
+  const at = { days: (d) => iso(d * 86400).slice(0, 10), months: (d) => iso(d * 86400).slice(0, 10),
+               seconds: iso }[type] || ((v) => v);
+  const ranges = type === "edges", x = first(opt.x, "x"), points = view.points || {};
+  const extra = [[points.names, first(opt.name, "name"), (v) => v], [points.group, first(opt.by, "group"), (g) => points.groups[g]],
+                 [points.size, first(opt.size, "size"), (v) => v]].filter(([list]) => list && list.length);
+  const head = (ranges ? [x + " from", x + " to"] : [x]).concat(view.series.map((s) => s.name), extra.map(([, name]) => name));
+  const rows = given.slice(0, ranges ? -1 : undefined).map((v, i) => (ranges ? [v, given[i + 1]] : [at(v)])
+    .concat(view.series.map((s) => s.y[i]), extra.map(([list, , said]) => said(list[i]))));
+  return { rows: [head, ...rows] };
+}
+
+// One value. Text that a spreadsheet would run as a formula is written with an apostrophe before
+// it: the text came from the data, and the person opening the file did not write it.
+function csvCell(v) {
+  if (v === null || v === undefined) return "";
+  let text = String(v);
+  if (typeof v === "string" && /^[=+\-@\t\r]/.test(text) && !/^[+-]?[\d.,]+(e[+-]?\d+)?%?$/i.test(text)) text = "'" + text;
+  return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+}
+
+function csvOf(rows) {
+  const text = rows.map((row) => row.map(csvCell).join(",") + "\r\n").join("");
+  // Excel reads a file as its own old code page unless this is in front. Left out where it would
+  // make no difference, since other programs take it for part of the first name.
+  return /[^\x00-\x7f]/.test(text) ? "\ufeff" + text : text;
+}
+
+function csvName(pane, sent, of, from) {
+  const name = (pane.spec.title || pane.spec.id).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "").slice(0, 80);
+  return (name || "rows") + (from ? "-" + (from + 1) + "-to-" + (from + sent) + "-of-" + of : of > sent ? "-first-" + sent + "-of-" + of : "") + ".csv";
+}
+
+function offerCsv(pane) {
+  const data = offersCsv && pane.view ? rowsOf(pane.view, pane.spec) : null;
+  const some = !!data && data.rows.length > 1;
+  pane.csv.hidden = !some;
+  pane.card.classList.toggle("has-csv", some);
+  if (!some) return;
+  const sent = data.rows.length - 1;
+  pane.csv.title = data.of > sent ? "Save the " + sent + " rows shown, of " + data.of + ", as a CSV file" : "Save these rows as a CSV file";
+  pane.csv.setAttribute("aria-label", pane.csv.title + (pane.spec.title ? ": " + pane.spec.title : ""));
+}
+
+function saveCsv(pane) {
+  const { rows, of, from } = rowsOf(pane.view, pane.spec);
+  const href = URL.createObjectURL(new Blob([csvOf(rows)], { type: "text/csv;charset=utf-8" }));
+  const link = el("a", { href, download: csvName(pane, rows.length - 1, of, from) });
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 10000);
 }
 
 // ── the look ──────────────────────────────────────────────────────────────────────────
@@ -1611,7 +2266,15 @@ function prune(o) {
 function cleanTheme(t) {
   t = t && typeof t === "object" ? t : {};
   return prune({ scheme: oneOf(t.scheme, SCHEMES), density: oneOf(t.density, DENSITIES),
-                 accent: colour(t.accent) });
+                 accent: colour(t.accent), palette: palette(t.palette) });
+}
+// The app's own colours for the series of a chart, or nothing when any of them is no such colour, or
+// is there twice: `#abc` is `#aabbcc`.
+function palette(list) {
+  const inFull = (c) => { const hex = colour(c); return hex && hex.length === 4 ? hex.replace(/[^#]/g, "$&$&") : hex || c; };
+  const good = Array.isArray(list) && list.length > 0 && list.length <= SLOTS.length &&
+    list.every((c, i) => (colour(c) || SLOTS.includes(c)) && list.map(inFull).indexOf(inFull(c)) === i);
+  return good ? list : undefined;
 }
 function cleanLayout(l) {
   l = l && typeof l === "object" ? l : {};
@@ -2171,7 +2834,7 @@ function asManifest() {
     .map(([k, v]) => k + " = " + (typeof v === "string" ? JSON.stringify(v) : v)).join(", ");
   const theme = prune({ scheme: t.scheme && t.scheme !== "auto" ? t.scheme : undefined,
                         density: t.density && t.density !== "comfortable" ? t.density : undefined,
-                        accent: t.accent });
+                        accent: t.accent, palette: t.palette });
   if (Object.keys(theme).length) {
     lines.push("[app.theme]");
     for (const [k, v] of Object.entries(theme)) lines.push(k + " = " + JSON.stringify(v));
@@ -2263,6 +2926,8 @@ function buildPanes(specs) {
   const root = document.getElementById("panes");
   root.textContent = "";
   panes = new Map();
+  hideTip();
+  pinColours(specs);
   for (const spec of specs) {
     const card = document.createElement("div");
     // A custom pane gets the full width unless it says otherwise. Most drawings that are
@@ -2272,7 +2937,9 @@ function buildPanes(specs) {
       spec.pane === "table" ||
       spec.pane === "line" ||
       (spec.pane === "custom" && (!spec.options || spec.options.wide !== false));
-    card.className = "pane" + (wide ? " wide" : "");
+    const chart = spec.pane === "chart" && spec.chart ? CHARTS[spec.chart.kind] : null;
+    card.className = "pane" + (wide ? " wide" : "") + (spec.pane === "chart" ? " charted" : "");
+    if (chart) card.style.setProperty("--usual", String(chart.columns));
     card.dataset.id = spec.id;
     dragSource(card, spec.id);
     if (spec.title) {
@@ -2291,7 +2958,11 @@ function buildPanes(specs) {
     // The spec is kept, not just the elements. A custom renderer's `options` are static and
     // ride the pane rather than every patch, so this is where they live for the life of the
     // page — which is the whole reason a patch does not carry them.
-    panes.set(spec.id, { card, body, age, reads, spec });
+    const pane = { card, body, age, reads, spec, view: null };
+    pane.csv = el("button", { className: "csv", type: "button", hidden: true, textContent: "CSV",
+                              onclick: () => saveCsv(pane) });
+    card.appendChild(pane.csv);
+    panes.set(spec.id, pane);
   }
 }
 
@@ -2389,20 +3060,43 @@ function relabelAll() {
 function paint(update, flash) {
   const pane = panes.get(update.id);
   if (!pane) return;
-  pane.body.textContent = "";
-  const drawn = build(update.view, pane.spec);
-  pane.body.appendChild(drawn);
-  if (update.view.view === "metric" && typeof update.view.number === "number") {
-    const before = rememberMetric(pane.spec, update.view);
-    // Under the label, above any target line.
-    if (before) drawn.insertBefore(changeLine(pane.spec, update.view, before), drawn.querySelector(".metric-target"));
-  }
+  // A drawing that throws takes out its own pane and nothing else, whoever wrote it. The frame
+  // this came in has more to say after its panes, and a page that never reached it would wait for
+  // an answer it already has, with every control dead.
+  pane.view = update.view;
+  try { paintView(pane, update.view); offerCsv(pane); } catch (e) { couldNotDraw(pane, e); }
   if (flash) {
     pane.card.classList.remove("flash");
     void pane.card.offsetWidth;
     pane.card.classList.add("flash");
     setTimeout(() => pane.card.classList.remove("flash"), 420);
   }
+}
+
+function paintView(pane, view) {
+  // A chart is changed in place, so that what a reader is doing with it survives a refresh.
+  if (view.view === "chart") {
+    paintChart(pane, view);
+    return;
+  }
+  // So is a table, for the word somebody is typing into its search.
+  if (view.view === "table") return paintTable(pane, view);
+  if (pane.chart) focusOn(pane.chart, null);
+  pane.body.textContent = "";
+  const drawn = build(view, pane.spec);
+  pane.body.appendChild(drawn);
+  if (pane.spec.on_click && view.view === "bar") markBars(pane);
+  if (view.view === "metric" && typeof view.number === "number") {
+    const before = rememberMetric(pane.spec, view);
+    // Under the label, above any target line.
+    if (before) drawn.insertBefore(changeLine(pane.spec, view, before), drawn.querySelector(".metric-target"));
+  }
+}
+
+function couldNotDraw(pane, e) {
+  console.error(e);
+  pane.body.replaceChildren(el("div", { className: "err" }, el("code", { textContent: pane.spec.cell }),
+    ": this pane could not be drawn (" + (e && e.message ? e.message : String(e)) + ")"));
 }
 
 function build(view, spec) {
@@ -2424,8 +3118,7 @@ function build(view, spec) {
       p.textContent = view.text;
       return p;
     }
-    case "table": return buildTable(view);
-    case "bar": return buildBars(view);
+    case "bar": return buildBars(view, spec);
     case "line": return buildLine(view);
     case "custom": return buildCustom(view, spec);
     case "error": {
@@ -2507,57 +3200,13 @@ function buildTarget(t) {
   return row;
 }
 
-function buildTable(view) {
-  const wrap = document.createElement("div");
-  wrap.className = "scroll";
-  const table = document.createElement("table");
-  const numeric = view.head.map((h) => h.type === "int" || h.type === "float");
-  // A decimal column with any fraction in it writes every value to two places, so `816`
-  // and `771.40` line up as `816.00` and `771.40` rather than reading as different kinds of
-  // number.
-  const fixed = view.head.map((h, i) => h.type === "float" && view.rows.some((r) => {
-    const c = r[i];
-    return c && c.kind === "float" && typeof c.v === "number" && !Number.isInteger(c.v);
-  }));
-
-  const thead = document.createElement("thead");
-  const hr = document.createElement("tr");
-  view.head.forEach((h, i) => {
-    const th = document.createElement("th");
-    th.textContent = h.name;
-    if (numeric[i]) th.className = "num";
-    hr.appendChild(th);
-  });
-  thead.appendChild(hr);
-  table.appendChild(thead);
-
-  const tbody = document.createElement("tbody");
-  for (const row of view.rows) {
-    const tr = document.createElement("tr");
-    row.forEach((cell, i) => {
-      const td = document.createElement("td");
-      td.textContent = numeric[i] ? shown(cell, view.head[i].name, fixed[i]) : valueOf(cell);
-      if (numeric[i]) td.className = "num";
-      tr.appendChild(td);
-    });
-    tbody.appendChild(tr);
-  }
-  table.appendChild(tbody);
-  wrap.appendChild(table);
-
-  if (view.total_rows > view.rows.length) {
-    const note = document.createElement("div");
-    note.className = "truncated";
-    note.textContent =
-      "showing " + view.rows.length + " of " + grouped(String(view.total_rows)) + " rows";
-    wrap.appendChild(note);
-  }
-  return wrap;
-}
-
-function buildBars(view) {
+function buildBars(view, spec) {
   const box = document.createElement("div");
-  const max = Math.max(1, ...view.values.map((v) => Math.abs(v)));
+  // From the lowest value to the highest, and past zero whichever side they are on: the length of
+  // a bar is its number, so -5 hangs to the left of the place that 5 starts from.
+  const lo = Math.min(0, ...view.values), hi = Math.max(0, ...view.values);
+  const along = (v) => (hi === lo ? 0 : 100 * (v - lo) / (hi - lo));
+  let longest = 0;
   view.labels.forEach((label, i) => {
     const row = document.createElement("div");
     row.className = "bar-row";
@@ -2567,21 +3216,41 @@ function buildBars(view) {
     track.className = "bar-track";
     const fill = document.createElement("div");
     fill.className = "bar-fill";
-    fill.style.width = (100 * Math.abs(view.values[i]) / max).toFixed(2) + "%";
+    const value = view.values[i];
+    fill.style.width = Math.abs(along(value) - along(0)).toFixed(2) + "%";
+    if (lo < 0) fill.style.marginLeft = along(Math.min(0, value)).toFixed(2) + "%";
     track.appendChild(fill);
+    if (lo < 0) {
+      const zero = document.createElement("div");
+      zero.className = "bar-zero";
+      zero.style.left = along(0).toFixed(2) + "%";
+      track.classList.add("signed");
+      track.appendChild(zero);
+    }
     const v = document.createElement("div");
     v.className = "bar-value";
-    v.textContent = idLike(view.value_label) ? format(view.values[i]) : grouped(format(view.values[i]));
+    v.textContent = idLike(view.value_label) ? format(value) : grouped(format(value));
+    longest = Math.max(longest, v.textContent.length);
     row.append(l, track, v);
+    row.dataset.label = label;
+    if (spec.on_click) {
+      row.onclick = () => clicked(spec, { name: label });
+      row.onkeydown = (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        clicked(spec, { name: label });
+      };
+    }
     box.appendChild(row);
   });
+  // One width for every number, so that every track is as long as the next and two bars compare.
+  box.style.setProperty("--numbers", longest + "ch");
   return box;
 }
 
-// An SVG polyline, drawn by hand. A charting library would be a bigger dependency than the
-// engine it is drawing, and this file has exactly two chart shapes on purpose.
+// An SVG polyline, drawn by hand, for a `line` pane: a shape with no axes and no words. A pane
+// that needs those is a `chart`, and is drawn by the files after this one.
 function buildLine(view) {
-  const NS = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(NS, "svg");
   svg.setAttribute("viewBox", "0 0 640 190");
   svg.setAttribute("preserveAspectRatio", "none");
@@ -2613,6 +3282,7 @@ function valueOf(v) {
   if (v.kind === "null") return "—";
   if (v.kind === "float") return format(v.v);
   if (v.kind === "bool") return v.v ? "yes" : "no";
+  if (v.kind === "list") return textsOf(v).join(", ");
   return String(v.v);
 }
 
@@ -2812,31 +3482,3 @@ function sinceWhen(at) {
   return then.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-// A bare address opens on the view this viewer chose to open with, if they chose one — put in
-// the state *before* the socket opens, so the server's first pass is that view and the page is
-// not drawn once at the defaults and again a moment later. A link that carries state wins: it
-// is somebody showing them something. Here, at the end, because it uses the views code above.
-const openedBare = Object.keys(saved).length === 0 && !EMBED;
-if (openedBare) {
-  const start = readViews().start;
-  if (start && !start.dormant && fitsResume(start.set)) {
-    saved = Object.assign({}, start.set);
-    openedWith = { name: start.name, owner: start.owner };
-    writeSaved();
-  }
-}
-
-// An engine in this tab needs no front door: there is no server to be refused by, and the
-// data is already in the page. A served app asks the front door first — with none configured
-// `frontDoor` returns immediately and this is the same single `connect()` it always was, and
-// with one the page may navigate away to the provider and come back here with a code.
-if (window.DAGPANE_LOCAL) {
-  connectLocal(window.DAGPANE_LOCAL);
-} else {
-  frontDoor().then((door) => {
-    if (door.open) connect(door.token);
-  });
-}
-</script>
-</body>
-</html>

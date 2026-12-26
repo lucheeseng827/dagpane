@@ -1,0 +1,16 @@
+{{- if and .Values.podDisruptionBudget.enabled (gt (int (include "dagpane.minReplicas" .)) 1) }}
+# maxUnavailable and not minAvailable: it stays right when the number of replicas changes, and
+# it can never block a node drain for good.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "dagpane.fullname" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "dagpane.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: app
+{{- end }}

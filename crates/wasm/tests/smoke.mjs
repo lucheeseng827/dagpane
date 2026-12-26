@@ -137,6 +137,64 @@ check(
   { before, after },
 );
 
+console.log("the answers of every other machine");
+// `same.rs` holds the same apps to the same files on x86-64 and on arm64. Compared as text and not
+// parsed: a double read back from its text is the same double however it was spelt, `-0.0` is
+// written `0` by `JSON.stringify`, and an integer past 2^53 is another integer.
+const same = (name) => readFile(new URL("./same/" + name, import.meta.url), "utf8");
+const [manifest, rows] = await Promise.all(["app.toml", "rows.csv"].map(same));
+const text = (fn, request) => {
+  const { memory, dp_alloc, dp_free } = app.exports;
+  const sent = new TextEncoder().encode(request);
+  const at = dp_alloc(sent.length);
+  new Uint8Array(memory.buffer).set(sent, at);
+  const reply = fn(at, sent.length);
+  dp_free(at, sent.length);
+  const length = new DataView(memory.buffer).getUint32(reply, true);
+  const body = new TextDecoder().decode(new Uint8Array(memory.buffer, reply + 4, length));
+  dp_free(reply, 4 + length);
+  return body;
+};
+/** Where two texts part, for a failure somebody has to read. */
+const parting = (said, expected) => {
+  let at = 0;
+  while (at < said.length && said[at] === expected[at]) at += 1;
+  const near = (text) => text.slice(Math.max(0, at - 60), at + 40);
+  return { said: near(said), expected: near(expected) };
+};
+for (const [who, ...files] of [
+  ["an app", "app.toml", "rows.csv", "init.json", "patch.json"],
+  ["an app of every chart", "charts.toml", "charts.csv", "charts.init.json", "charts.patch.json"],
+]) {
+  const [manifest, rows, init, moved] = await Promise.all(files.map(same));
+  for (const [what, said, expected] of [
+    [
+      "opens with the bytes a server sends",
+      text(app.exports.dp_open, JSON.stringify({ manifest, sources: { rows } })),
+      init.trimEnd(),
+    ],
+    [
+      "answers an interaction with them",
+      text(
+        app.exports.dp_send,
+        '{"type":"set","seq":1,"values":{"rate":{"kind":"float","v":0.7}}}',
+      ),
+      moved.trimEnd(),
+    ],
+  ]) {
+    check(`${who} ${what}`, said === expected, parting(said, expected));
+  }
+}
+// Compiled by a server where a `usize` is 64 bits, and here where it is 32.
+const wide = await open(bytes, {
+  manifest: manifest.replace("table = {}", "table = { max_rows = 5000000000 }"),
+  sources: { rows },
+}).catch((e) => ({ init: { views: [], refused: e.message } }));
+check(
+  "a table asked for more rows than 32 bits count shows all it has",
+  wide.init.views[0]?.view.rows.length === 12,
+  wide.init.refused,
+);
 
 // ── phase two: the exported bundle ─────────────────────────────────────────────────────
 //

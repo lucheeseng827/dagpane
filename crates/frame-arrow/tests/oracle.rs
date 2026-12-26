@@ -410,6 +410,92 @@ fn a_big_integer_filters_the_same_on_both_backends() {
     }
 }
 
+/// A list on the right-hand side is the other way a comparison could be done in one backend and
+/// not in the other: with nulls, a big integer beside its neighbour, text and days.
+#[test]
+fn a_list_and_a_range_keep_the_same_rows_on_both_backends() {
+    use dagpane_core::frame::frame_digest;
+    use dagpane_core::transform::{self, Comparison, Filter};
+
+    const TWO_53: i64 = 1 << 53;
+    let text = |v: &[&str]| v.iter().map(|t| Value::text(*t)).collect::<Vec<_>>();
+    let columns = vec![
+        Column::int(
+            "n",
+            vec![Some(TWO_53), Some(TWO_53 + 1), None, Some(-3), Some(0)],
+        ),
+        Column::float(
+            "x",
+            vec![Some(0.5), None, Some(-0.0), Some(f64::NAN), Some(7.0)],
+        ),
+        Column::text(
+            "at",
+            ["2026-03-31T18:20:00Z", "2026-04-01", "", "2026-03-31"]
+                .into_iter()
+                .map(|t| Some(t.to_string()))
+                .chain([None])
+                .collect(),
+        ),
+    ];
+    let table = Table::new(columns.clone()).unwrap();
+    let arrow = ArrowFrame::from_columns(&columns);
+    for (column, op, list, kept) in [
+        (
+            "n",
+            Comparison::In,
+            vec![Value::int(TWO_53 + 1), Value::int(-3)],
+            2,
+        ),
+        ("n", Comparison::In, vec![], 0),
+        (
+            "n",
+            Comparison::Between,
+            vec![Value::int(TWO_53 + 1), Value::Null],
+            1,
+        ),
+        (
+            "n",
+            Comparison::Between,
+            vec![Value::int(-3), Value::int(0)],
+            2,
+        ),
+        (
+            "x",
+            Comparison::In,
+            vec![Value::float(0.0), Value::int(7)],
+            2,
+        ),
+        (
+            "x",
+            Comparison::Between,
+            vec![Value::int(0), Value::int(1)],
+            2,
+        ),
+        ("at", Comparison::In, text(&["2026-03-31", ""]), 2),
+        (
+            "at",
+            Comparison::Between,
+            text(&["2026-03-31", "2026-03-31"]),
+            2,
+        ),
+        ("at", Comparison::Between, text(&["", ""]), 5),
+    ] {
+        let spec = Filter {
+            column: column.into(),
+            op,
+            value: Value::List { v: list },
+        };
+        let from_table = transform::filter(&table, &spec).unwrap();
+        let from_arrow = transform::filter(&arrow, &spec).unwrap();
+        assert_eq!(from_table.rows(), kept, "{spec:?}");
+        assert_eq!(
+            frame_digest(&*from_table),
+            frame_digest(&*from_arrow),
+            "{spec:?}"
+        );
+    }
+}
+
 /// A projection that keeps **only** a derived column must not lose its rows — on either
 /// backend, and identically.
 ///
@@ -454,5 +540,32 @@ fn a_projection_of_only_the_derived_column_agrees_across_backends() {
             backend,
             "{backend}: the chain changed backend"
         );
+    }
+}
+
+/// The Arrow frame has no comparison of its own, and gets the one every frame is given. It has to
+/// put a NaN where the in-tree table does, or a sort would answer by how the rows happen to be held.
+#[test]
+fn a_nan_sorts_where_the_table_puts_it() {
+    use dagpane_core::frame::frame_digest;
+    use dagpane_core::transform;
+
+    let columns = vec![dagpane_core::value::Column::float(
+        "x",
+        (0..200u32)
+            .map(|row| match row % 5 {
+                0 => Some(f64::NAN),
+                1 => Some(-f64::NAN),
+                2 => None,
+                _ => Some(f64::from(row * 37 % 50)),
+            })
+            .collect(),
+    )];
+    let table = Table::new(columns.clone()).unwrap();
+    for descending in [false, true] {
+        let ours = transform::sort(&ArrowFrame::from_columns(&columns), "x", descending).unwrap();
+        let theirs = transform::sort(&table, "x", descending).unwrap();
+        assert_eq!(ours.backend(), "arrow");
+        assert_eq!(frame_digest(&*ours), frame_digest(&*theirs));
     }
 }

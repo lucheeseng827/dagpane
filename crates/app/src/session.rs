@@ -15,10 +15,11 @@ use std::sync::Arc;
 
 use dagpane_core::digest::{Digest, Hasher};
 use dagpane_core::placement::Frontier;
-use dagpane_core::{Placement, Session, SessionError, Trace, Value};
+use dagpane_core::{Outcome, Placement, Session, SessionError, Trace, Value};
 
 use crate::resume::Dropped;
-use crate::view::{render, View};
+use crate::table::{Browse, MOST_SEARCHED};
+use crate::view::{render_for, PaneKind, View};
 use crate::wire::{PaneUpdate, PassStats, ServerMessage};
 use crate::App;
 
@@ -88,6 +89,10 @@ pub struct AppSession {
     /// The inputs this session was opened with their values fixed — an embed's locks — and
     /// the values, which it will not change: see [`AppSession::resume_locked`].
     locked: BTreeMap<String, Value>,
+    /// How this viewer is looking at each table pane they have sorted, searched or paged.
+    browsing: HashMap<String, Browse>,
+    /// Whether the next pass is for a control the viewer moved, rather than for new data.
+    filtered: bool,
 }
 
 impl AppSession {
@@ -203,6 +208,8 @@ impl AppSession {
             session,
             on_screen: HashMap::new(),
             locked: BTreeMap::new(),
+            browsing: HashMap::new(),
+            filtered: false,
         };
 
         for (name, value) in locks {
@@ -304,6 +311,39 @@ impl AppSession {
         &self.locked
     }
 
+    /// The controls as this viewer is sent them. A locked session's hold only the choices the
+    /// manifest wrote — see [`crate::Widget::without_read_options`].
+    pub fn widgets(&self) -> Vec<crate::Widget> {
+        if self.locked.is_empty() {
+            return self.app.widgets.clone();
+        }
+        self.app
+            .widgets
+            .iter()
+            .map(crate::Widget::without_read_options)
+            .collect()
+    }
+
+    /// The choices of every control whose choices are not what `app` offered: what a page last
+    /// told about `app` has to be told now. Empty for a locked session, which is never told any.
+    pub fn options_moved_since(&self, app: &App) -> BTreeMap<String, Vec<String>> {
+        use crate::WidgetKind::{MultiSelect, Select};
+        if !self.locked.is_empty() || std::ptr::eq(&*self.app, app) {
+            return BTreeMap::new();
+        }
+        self.app
+            .widgets
+            .iter()
+            .filter(|w| w.options_from().is_some() && app.widget(&w.cell) != Some(*w))
+            .filter_map(|w| match &w.kind {
+                Select { options, .. } | MultiSelect { options, .. } => {
+                    Some((w.cell.clone(), options.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Whether this session owns the pane — that is, whether the cut placed its cell here.
     ///
     /// The only rule about pane ownership there is. No `Pane` field says which side a pane is
@@ -346,7 +386,7 @@ impl AppSession {
         let mut out = Vec::with_capacity(mine.len());
         for pane in &mine {
             let view = match self.session.get(&pane.cell) {
-                Ok(outcome) => render(pane, outcome),
+                Ok(outcome) => render_for(pane, outcome, &self.looking_at(&pane.id)),
                 // `manifest::compile` rejects a pane naming no cell, but `App`'s fields are
                 // public, so a caller building one by hand can still get here. A pane that
                 // cannot resolve says so in its own place on the page; it does not panic and
@@ -380,6 +420,7 @@ impl AppSession {
                 .set(name, value.clone())
                 .map_err(|e| e.to_string())?;
         }
+        self.filtered = true;
         Ok(())
     }
 
@@ -444,28 +485,83 @@ impl AppSession {
             .map(|id| self.session.graph().name(id).to_string())
             .collect();
 
+        let filtered = std::mem::take(&mut self.filtered);
         let mut out = Vec::new();
         for pane in &self.my_panes() {
             if !changed.contains(&pane.cell) {
                 continue;
             }
-            let view = match self.session.get(&pane.cell) {
-                Ok(outcome) => render(pane, outcome),
-                Err(e) => missing_cell(pane, &e),
-            };
-            let digest = view_digest(&view);
-            if self.on_screen.get(&pane.id) == Some(&digest) {
-                // The cell moved and the pane did not. Sending it would be a lie about how
-                // much this interaction cost.
-                continue;
+            // Other rows, so the page of them the viewer was on is no place in particular. New data
+            // under the same filters leaves them where they are, and so does a control that this
+            // table does not follow.
+            if let Some(how) = self.browsing.get_mut(&pane.id).filter(|_| filtered) {
+                how.offset = 0;
             }
-            self.on_screen.insert(pane.id.clone(), digest);
-            out.push(PaneUpdate {
-                id: pane.id.clone(),
-                view,
-            });
+            // The cell moved and the pane did not: sending it would be a lie about how much this
+            // interaction cost.
+            out.extend(self.repainted(pane));
         }
         out
+    }
+
+    /// This pane as it is now, recorded as sent, or `None` when that is what the viewer has.
+    fn repainted(&mut self, pane: &crate::view::Pane) -> Option<PaneUpdate> {
+        let view = match self.session.get(&pane.cell) {
+            Ok(outcome) => render_for(pane, outcome, &self.looking_at(&pane.id)),
+            Err(e) => missing_cell(pane, &e),
+        };
+        let digest = view_digest(&view);
+        if self.on_screen.get(&pane.id) == Some(&digest) {
+            return None;
+        }
+        self.on_screen.insert(pane.id.clone(), digest);
+        Some(PaneUpdate {
+            id: pane.id.clone(),
+            view,
+        })
+    }
+
+    fn looking_at(&self, pane: &str) -> Browse {
+        self.browsing.get(pane).cloned().unwrap_or_default()
+    }
+
+    /// Look at one table pane another way, and send it if that changes what is on it. No cell runs.
+    ///
+    /// # Errors
+    ///
+    /// A message, and nothing changes, when the pane is not a table that says `browse = true`, or
+    /// has no such column to sort by.
+    pub fn browse(&mut self, pane: &str, how: Browse) -> Result<Vec<PaneUpdate>, String> {
+        let found = self.my_panes().into_iter().find(|p| p.id == pane);
+        let Some((
+            found,
+            PaneKind::Table {
+                browse: true,
+                columns,
+                ..
+            },
+        )) = found.as_ref().map(|p| (p, &p.kind))
+        else {
+            return Err(format!("`{pane}` is not a table that can be browsed"));
+        };
+        if how.search.chars().count() > MOST_SEARCHED {
+            return Err(format!(
+                "a search is at most {MOST_SEARCHED} characters long"
+            ));
+        }
+        if let Some(column) = &how.sort {
+            let there = match self.session.get(&found.cell) {
+                Ok(Outcome::Value { value }) => value
+                    .as_frame()
+                    .is_none_or(|t| t.column_index(column).is_some()),
+                _ => true,
+            };
+            if !there || columns.get(column).is_some_and(|look| look.hide) {
+                return Err(format!("`{pane}` has no column `{column}` to sort by"));
+            }
+        }
+        self.browsing.insert(pane.to_string(), how);
+        Ok(self.repainted(found).into_iter().collect())
     }
 
     // ── the cut ────────────────────────────────────────────────────────────────────────
@@ -573,13 +669,14 @@ impl AppSession {
             frontier,
             title: self.app.title.clone(),
             subtitle: self.app.subtitle.clone(),
-            widgets: self.app.widgets.clone(),
+            widgets: self.widgets(),
             panes: self.app.panes.clone(),
             views,
             renderers: self.app.renderers.iter().map(|r| r.path.clone()).collect(),
-            theme: self.app.theme.clone(),
+            theme: self.app.theme.clone().map(Box::new),
             arrangement: self.app.arrangement.clone().map(Box::new),
             presets: (!self.app.presets.is_empty()).then(|| Box::new(self.app.presets.clone())),
+            download: self.app.download,
             stats,
             dropped,
             locked: self.locked.clone(),

@@ -1,0 +1,11 @@
+{{- if .Values.auth.jwks }}
+# The provider's public keys. A ConfigMap and not a Secret, because nothing in it is one.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "dagpane.fullname" . }}-auth
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+data:
+  jwks.json: {{ .Values.auth.jwks | toJson }}
+{{- end }}

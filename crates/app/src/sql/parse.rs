@@ -25,6 +25,8 @@ pub(super) struct Select {
     pub join: Option<JoinClause>,
     pub filter: Option<Sql>,
     pub group_by: Vec<Ref>,
+    /// The condition on the groups, and where it was written.
+    pub having: Option<(Sql, usize)>,
     pub order_by: Option<(Ref, bool)>,
     pub limit: Option<usize>,
 }
@@ -293,9 +295,8 @@ fn number(sql: &str, from: usize) -> Result<(Value, usize), SqlError> {
 // ── parsing ────────────────────────────────────────────────────────────────────────────
 
 /// Keywords this dialect knows about only in order to refuse them well. A reader who wrote
-/// `having` wants to be told `having` is not supported, not that `having` is an unexpected
-/// word.
-const REFUSED: [(&str, &str); 14] = [
+/// `distinct` wants to be told `distinct` is not supported, not that it is an unexpected word.
+const REFUSED: [(&str, &str); 13] = [
     (
         "with",
         "a `with` clause is not supported; write each step as its own cell, which is what a CTE is",
@@ -303,10 +304,6 @@ const REFUSED: [(&str, &str); 14] = [
     (
         "union",
         "`union` is not supported; there is no way to stack two tables in this dialect",
-    ),
-    (
-        "having",
-        "`having` is not supported; filter the grouped cell in a second cell instead",
     ),
     (
         "distinct",
@@ -498,6 +495,14 @@ impl Parser<'_> {
             }
         }
 
+        let having = if self.at_word("having") {
+            let at = self.offset();
+            self.at += 1;
+            Some((self.expression()?, at))
+        } else {
+            None
+        };
+
         let order_by = if self.eat_word("order") {
             self.expect_word("by")?;
             let column = self.reference()?;
@@ -524,7 +529,9 @@ impl Parser<'_> {
             match self.peek().cloned() {
                 Some(Tok::Lit(Value::Int { v })) if v >= 0 => {
                     self.at += 1;
-                    Some(v as usize)
+                    // Not `as`: a page compiles this statement too, where a `usize` is 32 bits,
+                    // and a limit past them would come out as the remainder.
+                    Some(usize::try_from(v).unwrap_or(usize::MAX))
                 }
                 _ => return Err(syntax(at, "`limit` takes a whole number of rows")),
             }
@@ -547,6 +554,7 @@ impl Parser<'_> {
             join,
             filter,
             group_by,
+            having,
             order_by,
             limit,
         })
@@ -696,10 +704,11 @@ fn aggregate(name: &str, args: usize) -> Option<Agg> {
         "count" => Agg::Count,
         "min" => Agg::Min,
         "max" => Agg::Max,
+        "list" => Agg::List,
         _ => return None,
     };
     match (agg, args) {
-        (Agg::Min | Agg::Max, 1) | (Agg::Sum | Agg::Mean | Agg::Count, _) => Some(agg),
+        (Agg::Min | Agg::Max, 1) | (Agg::Sum | Agg::Mean | Agg::Count | Agg::List, _) => Some(agg),
         _ => None,
     }
 }
@@ -941,9 +950,12 @@ impl Parser<'_> {
             ));
         }
         if let Some(func) = aggregate(name, args.len()) {
+            let (Some(arg), true) = (args.pop(), args.is_empty()) else {
+                return Err(unsupported(at, format!("`{name}` takes one argument")));
+            };
             return Ok(Sql::Agg {
                 func,
-                arg: Some(Box::new(args.pop().expect("one argument"))),
+                arg: Some(Box::new(arg)),
                 at,
             });
         }

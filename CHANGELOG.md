@@ -18,14 +18,414 @@ the bench that produced it, and `BENCHMARKS.md` holds the machine and the comman
 them is aggregated into a claim about how fast this runtime is; that claim is not made
 anywhere and no number here supports it.
 
-## [Unreleased]
+## [0.5.0] — 2026-12-26
+
+The data you already have, and a cluster to show it from.
+
+A dashboard could start from a CSV or a Parquet file, and from anything else only in a binary
+somebody had built with the feature on. Now a source reads JSON and compressed text too, a managed
+Postgres, MySQL or MariaDB over TLS with its password outside the manifest, an API page by page or with a `POST`, a bucket on S3, Google Cloud or Azure as the role its pod runs as, a
+folder of files, and the change feeds that Debezium and AWS DMS write, as the tables they describe. The image has the
+network sources in it, runs on arm64 as well as amd64 and is not root; there is a Helm chart, a
+compose file, and `/metrics` with alerts and a Grafana dashboard to go with it. And with several
+replicas, one `dagpane worker` can read each source for all of them, whether or not anybody is
+looking.
+
+The page draws more, too. A `chart` pane is any of twenty charts, from a line to a sankey, in one line
+of TOML and with no JavaScript. It is finished as it is, and one more word at a time changes how it looks.
+And it can be explored: click a bar to filter the rest of the page by it, pick several values or a range of
+days, sort and search a table over every row it has, and save what a pane shows as CSV.
+
+**Upgrading from 0.4.1:** a manifest that uses none of the new keys still compiles to the same app.
+What behaves differently:
+
+- **A `sql` statement is stopped after 30 seconds**, by the database. A query that needs longer
+  says so: `timeout_secs = 300`. It also runs in a read-only transaction, so one that writes is
+  refused whatever its role may do.
+- **Directories whose names start with `_` or `.` are not read** under a bucket prefix, whether or
+  not `match` fits the file: `_temporary/` holds the files of a write that has not finished. A
+  prefix that names such a directory itself still reads it, and `_day=1/` is a partition, not one
+  of these.
+- **An `http` source whose answer is JSON needs `format = "json"`.** Without a `format` the answer
+  was read as CSV, and a page of JSON on one line made a table with no rows in it, which `dagpane
+  check` called ok. It is refused now, compressed or not, one document or several, with the line to
+  add. `format = "csv"` is still taken at its word.
+- **A SQL cell's `where` with an `or`, a `not` or two columns in it treats a missing value as SQL does.**
+  `where region = 'eu' or amount > 5` keeps a row of 6 with no region, which it dropped. If your data has
+  missing values and a cell has such a `where`, its numbers may change, to the right ones.
+- **A `.tsv` file has tabs between its fields.** Read with `format = "csv"` it was split on commas. If one
+  of yours really has commas, say `separator = ","`.
+- **`timeout_secs = 0` on an `http` source is refused**, as it is on a `sql` one. It made every
+  request time out.
+- **`select = "all"` refuses a prefix that is a Delta Lake or Iceberg table.** Its data files
+  include rows the table has since deleted, which were being counted.
+- **`select = "all"` reads CSV objects whose columns differ as one table.** That was refused. A
+  column one object lacks is null in its rows, and a column's type is decided over all of them.
+- **`max_rows` holds for CSV read from a bucket**, one object or all of them, where it was ignored.
+  On a CSV `file` it and `max_bytes` were refused, as it was on a CSV `http` body; now they are
+  limits there too.
+- **`dagpane host --budget-mb` counts the objects a `select = "all"` source keeps**, so an app
+  near the budget may be evicted, or refused, where it was not.
+- **The image runs as user 65532 and not as root**, so a mounted file has to be readable by it: run
+  with `--user "$(id -u):$(id -g)"` for files only you can read. **It can also make network
+  requests**, for a source that a manifest names; `docker build --build-arg FEATURES=` builds one
+  that cannot.
+- **A 0.4.1 binary refuses a manifest that uses a new key**, by name. Upgrade every replica before
+  you publish such a manifest, and take the keys out before you roll the binary back.
+- **A page that was opened on 0.4.1 has to be reloaded to draw a `chart` pane.** It reconnects by itself
+  after the upgrade, as before, and says `this client cannot draw a chart pane` in that one place until
+  somebody reloads it. Think of the screen on the wall.
+
+### Changed
+
+- **Text objects under `select = "all"` are one table.** Every object is looked at before any is
+  kept, so `7` in one file and `7b` in the next make a text column, and a file from before a column
+  was added reads with nulls in it. They are still of one format: a CSV beside a JSON object is
+  refused. Parquet objects carry their own types and must still agree on them.
+
+- **A bucket source asks its store for less.** The listing a version was taken from is the one the
+  load reads, so a tick that finds nothing new is one listing: a `LIST` for each page the store cuts
+  it into, which on S3 is a thousand objects. Under `select = "all"` the objects are kept as they
+  were fetched, so one new object under a prefix of many is one `GET`; what has to be fetched is
+  fetched up to eight at a time. A prefix of several pages is listed once more before the objects
+  kept are used. What is kept is at most `max_bytes` and is counted in the host's budget
+  (`Source::held_bytes`; ADR-0010, amended). `crates/connect/tests/bucket_refresh.rs` counts the
+  requests.
+
+- **The container image can reach the data.** `http`, `sql` and `bucket` are compiled into it. A
+  plain `cargo build` and `cargo install` are as they were, with no HTTP client and no database
+  driver. The image is built for `linux/amd64` and `linux/arm64`, each on its own architecture, and
+  any other platform fails the build rather than producing an image that cannot start. ADR-0016.
+
+- **A CSV that is not UTF-8 is `unreadable`**, not `unreachable`: reading it again will not help,
+  and the page now says so. A byte-order mark at the start of a CSV is no longer part of its first
+  column's name.
+
+- **`dagpane export` refuses a Parquet source by name**, where it failed on the bytes. A compressed
+  source is carried decompressed, since the page has no decompressor.
+
+- **For a program that embeds the crates:** `SourceSpec`, `FileSpec`, `HttpSpec`, `BucketSpec` and
+  `SqlSpec` have new public fields, and `SqlSpec::dsn` is an `Option`. `FileFormat` has a `Json`
+  variant, `HostError` an `Unpublished`, `lifecycle::State` a `Starting` and, with the feature
+  `snapshots`, `Sources` a `Published`. So a literal or an exhaustive match on one of them needs an
+  arm or a field more. `Frame` gains `text_at`, and `Source` gains `held_bytes`, `upstream` and
+  `is_copy`, each with a default.
+
+- **`WidgetKind` gains `MultiSelect` and `DateRange`, `Comparison` gains `In` and `Between`: Breaking** for
+  an exhaustive `match` on either. `WidgetKind::Select` holds `from` beside its `options`, and `PaneSpec`,
+  `Pane`, `AppMeta`, `App` and `HttpSpec` have a public field more, for a literal of one.
+
+- **`PaneKind` and `View` gain `Chart`, and `ManifestError` gains `Pane`: Breaking** for an exhaustive
+  `match` on any of the three. `PaneSpec` has a public `chart` field: **Breaking** for a literal of it
+  that does not end in `..Default::default()`. A front end of your own meets a view whose tag is
+  `chart` only in an app that has such a pane.
+
+- **More of the same kind, Breaking** for a literal or an exhaustive `match`: `PaneKind::Table`, `View::Table`,
+  `TableSpec`, `FileSpec`, `HttpSpec` and `BucketSpec` have public fields more, `Agg` has a `List`,
+  `ClientMessage` a `Browse`, and a step's `filter` is a comparison or a condition. A table that uses none
+  of the new keys has the same bytes on the wire.
+
+### Added
+
+- **Twenty charts: `chart = { kind = "line", x = "day", y = "revenue", by = "region" }`.** A cell makes a
+  small table, and a `chart` pane draws it. Changing the one word `kind` changes the picture.
+
+  - **Along time or side by side:** `line`, `area`, `column`, `bar`, and `combo` for columns with a line
+    over them. `stack = true` piles an area, a column or a bar up, and `stack = "percent"` draws shares.
+  - **Parts of a whole, and progress:** `pie`, `donut`, `treemap`, `radial`, `gauge`.
+  - **How numbers are spread and what goes together:** `histogram`, `scatter` (with a `size`, a bubble
+    chart), `heatmap`, `calendar`, `radar`.
+  - **From one thing to the next:** `waterfall`, `funnel`, `sankey`.
+
+  Several series come from a column that names them (`by`) or from several columns
+  (`y = ["cpu", "memory"]`). Dates are spaced by time. What an author can add:
+
+  - `curve`, `fill`, `dots`, `glow`, `highlight` and `labels` change how a chart looks, `provisional` says
+    that its last row is not finished, and `series.<name>` gives one series a colour, a label and a look
+    of its own.
+  - `marks` draws goals, moments and bands; `order` and `top` say what comes first and what is added up as
+    "Other (n)"; numbers are written as a `metric` writes them.
+  - Eight named colours, each with a light and a dark value, chosen so that neighbours can be told apart by
+    colour-blind readers, or any hex. `[app.theme] palette` sets the app's own. A region keeps its colour
+    in every chart on the page.
+  - `brush = true` puts a strip under a line, an area, a column or a combo, to zoom into a stretch of it.
+    A chart arrives with a short movement the first time it is seen; `animate = false` turns that off, and
+    so does a system that asks for less motion.
+
+  And what every reader gets, with nothing to turn on: a tooltip, a legend that picks one series out,
+  arrow keys that a screen reader speaks, a button that shows the same numbers as a table, a light and a
+  dark page, a phone, and paper.
+
+  A chart does not draw what is not true. A missing number is a gap and not a zero, a column starts at
+  zero, and no key turns that off. Rows that are not drawn are counted in a sentence under the chart, and
+  a line of more than 1,000 points is thinned with every peak kept. Two rows for one place, or a waterfall
+  that does not add up, are an error on the pane and not a guess. `dagpane check` refuses a column that is
+  not there, a key that does nothing to the kind, and `x` and `y` the wrong way round, and says what to
+  write.
+
+  [docs/CHARTS.md](docs/CHARTS.md) is the guide, `examples/apps/24-chart-gallery.toml` is all twenty to
+  copy from, and ADR-0017 says where the list ends and a `custom` renderer begins. `bar` and `line` panes
+  are as they were: the same keys and the same bytes on the wire.
+
+- **Better filters.** `multi_select` picks several values, for a filter with `op = "in"`; `date_range`
+  picks two days, or one of a few ready periods, for `op = "between"`, which counts the whole of the last
+  day. The choices of a `select` or a `multi_select` can be read from a column of a source,
+  `options_from = { source = "sales", column = "region" }`, and an open page follows them as the data is
+  refreshed. An embed with a locked value is not sent choices read from the data, since they would name
+  what it is locked away from. `dagpane explain --set regions=north,south --set days=2026-01-01..2026-01-31`
+  says what a pick costs.
+
+- **`on_click = "regions"` on a pane.** Clicking a bar, a slice or a point sets that control, and every
+  pane that follows it follows; clicking again takes it back. It works from the keyboard, and a mark that
+  is not picked is drawn faint. `dagpane check` refuses a chart whose marks stand for no one value, and a
+  control that could not hold one.
+
+- **A table a viewer can look through: `table = { max_rows = 25, browse = true }`.** Press a header to sort,
+  type to search, turn the pages. The server answers over every row the cell holds and sends one page; no
+  cell runs, and one viewer's order is nobody else's. It is off unless asked for, because with it a viewer
+  can reach every row of the cell and not the first `max_rows`.
+
+- **What a table's column looks like, one line each**, under `[pane.table.columns]`: `color` fills a cell by
+  its value, `bar` draws one behind the number, `trend` draws a small line, `link` makes an address from the
+  row, and `hide` leaves a column out. The aggregate `list` makes the numbers of a trend.
+  [Tables](docs/CUSTOMISING.md#5a-tables) has them all.
+
+- **A filter can be a condition:** `filter = "region == 'eu' or amount >= $floor"`, with `and`, `or`, `not`,
+  brackets and two columns. A SQL cell can say `having`.
+
+- **A CSV button on every pane that shows rows.** It saves the rows the page was sent, under the filters as
+  they are. `[app] download = false` takes it away, and an embed has it only with `download = true`. Text
+  that a spreadsheet would run as a formula is written so that it is not.
+
+- **The page is larger: 257 KB where it was 135**, and 73 KB where it was 41 when a proxy in front
+  compresses it (gzip -9). Every app sends the charts, with one in it or not. The page's own comments are no
+  longer sent. The module that `dagpane export` puts beside it is 2.42 MiB, or 642 KiB compressed
+  ([BENCHMARKS.md](BENCHMARKS.md#what-the-page-weighs)).
+
+- **`dagpane worker`, and `--snapshots`.** A worker reads the `http`, `sql` and `bucket` sources of
+  the manifests it is given, each on its own `refresh_secs`, and writes the rows to a store: a
+  prefix of a bucket on S3, Google Cloud Storage or Azure, or a directory. `dagpane serve` and `dagpane host` read them from there,
+  and never from the origin, so they need none of its credentials:
+
+  ```sh
+  dagpane worker sales.toml --snapshots s3://acme-dash/prod
+  dagpane serve  sales.toml --snapshots s3://acme-dash/prod --origin https://sales.example.com
+  ```
+
+  - Run as many workers as you like. They share the sources out between them with no leader and no
+    lock, and take over from one that stops within about 15 seconds, or that is killed within a
+    minute or so. Two that read one source for a moment cost a read, and never a wrong row.
+  - A source that fails keeps its last rows on the page, which says since when and why, and a
+    replica that starts meanwhile has them too.
+  - `serve` waits up to `--snapshots-wait-seconds` (120) for a first snapshot, says what it waits
+    for, and then exits with 1; `/readyz` is 503 all the while, so a query that never worked stops a
+    rollout. `host` answers 503 for that app alone, with a page that tries again.
+  - `--once` reads every source once and exits, 1 if any failed, for a scheduler you already have. A
+    replica looks for newer rows only of a source with a `refresh_secs`, so give each one even then.
+  - It is no general scheduler: it runs no transformations, and writes to its own store and never to
+    a table of yours. Files are read by whoever serves them, and each replica still holds its rows
+    in memory. Give each environment a prefix of its own.
+
+  Without `--snapshots`, `serve` and `host` read their sources as they did. ADR-0014.
+
+- **JSON sources.** `format = "json"`, or a `.json`, `.ndjson` or `.jsonl` name, in `file`, `http`
+  and `bucket`: an array of objects, one object a line, objects back to back, or one object.
+  `records = "data.items"` says where the rows are when they are inside a document. A nested object
+  becomes dotted columns (`customer.city`), an array stays its JSON text, and a column's type is
+  decided over every row from the text of its numbers: a twenty-digit id makes its column text, and
+  keeps its digits. Held to a million rows and 256 MiB unless the source says otherwise.
+
+- **A folder of files as one table**: `file = { path = "data/orders/", select = "all", match = "*.csv" }`, or the
+  newest of them, or the `last = 30`.
+
+- **CSV that is not separated by commas.** `separator = ";"`, `"tab"` or any one character, and `decimal = ","`,
+  on `file`, `http` and `bucket`.
+
+- **Google Cloud Storage and Azure Blob**, as `gs://bucket/prefix/` and
+  `abfss://container@account.dfs.core.windows.net/prefix/`, for a source and for `--snapshots`.
+  `credentials = "ambient"` signs in with GKE's or AKS's workload identity, a credentials file or a managed
+  identity. Tested against Azure's emulator and against stand-ins written from both clouds' documentation,
+  **and not yet against a real Google or Azure account**.
+
+- **An API that is asked with a `POST`**: `body = { … }` on an `http` source, with the pages' parameter set in it.
+  **And one that gives a program a token**: `oauth = { token_url = "…", client_id = "…", client_secret_env =
+  "NAME" }` fetches one with a client's credentials and renews it. It does not sign a person in.
+  Both are tested against a stand-in, **and not yet against a real provider**.
+
+- **gzip and zstd**, for CSV and JSON, told by the first bytes and not by the name, in every source
+  that reads text. The limits bound what a file decompresses to. Feature `compressed`, on in the
+  binary.
+
+- **A change feed is read as the table it describes.** `changes = { preset = "debezium-postgres",
+  key = ["id"] }` on a source: the app sees the row of each key's latest change, unless that was a
+  delete. `debezium-mysql` and `dms` are presets too, and any other feed is spelled out with `op`,
+  its lists and `order_by`, or with `deleted`. A truncate, an operation nobody listed, a missing
+  version and a key a float has rounded are refused rather than guessed at. So is a feed in a bucket
+  with no `select`, which would be its newest object alone: write `select = "all"`, or
+  `select = "newest"` if each object holds the whole feed. dagpane captures nothing: it reads what
+  another tool wrote, the whole of it at each change. ADR-0015.
+
+- **Partitions as columns.** `partitions = ["dt", "region"]` on a bucket source makes a column of
+  each `key=value` directory it names. They are never guessed; `__HIVE_DEFAULT_PARTITION__` is a
+  null.
+
+- **`last = 30`, with `select = "all"`**, reads only the newest thirty objects: a window over a
+  prefix that only grows.
+
+- **`credentials = "ambient"`** signs a bucket's requests as whatever the process runs as: the AWS
+  variables, a Kubernetes service account's role, the container's or the instance's. The first of
+  them that is set up is the one used, and if it fails the source fails; it never falls through to
+  another identity.
+
+- **A managed Postgres.** `dsn_env` names the variable that holds the connection string, so the
+  password is not in the manifest. A process keeps the environment it was started with: restart it
+  when the password is rotated. `sslmode=require`, `verify-ca` and `verify-full` all encrypt and
+  verify the certificate and the host name, against the public authorities and the `ca_file` you
+  name; there is no encrypted mode that does not verify. `max_rows` stops a read at the first row
+  past it.
+
+- **MySQL and MariaDB.** `sql` reads them as it reads Postgres, with a connection string that begins
+  `mysql://` or `mariadb://`: one `select` in a read-only transaction, stopped by the database at
+  `timeout_secs`, over a verified connection with `ssl-mode=REQUIRED`. It adds no dependency. Tested against
+  MySQL 8.0 and 8.4 and MariaDB 10.11 and 11.4.
+
+- **A database's dates, decimals and uuids need no cast.** On Postgres and MySQL a `numeric` is a float, a date or
+  a time is text, a `timestamptz` in UTC, and a `uuid` or an enum is text. A number too large for a float to
+  hold to the unit is refused and not rounded.
+
+- **`pages`, for an API that answers a page at a time.** `pages = { next = "links.next" }` on an `http`
+  source, or `cursor`, `link`, `number` or `offset`, whichever the API does. All of its pages are one table,
+  or the read is refused: a page that fails leaves the app the rows it had, and past 100 pages, or `max`, it
+  says so. Each page is asked of the host in the manifest, whatever an answer says.
+
+- **`header_env = { name = "X-Api-Key", env = "ORDERS_KEY" }`** sends one header of an `http`
+  source from the environment.
+
+- **`GET /metrics`, in the Prometheus text format**, on the probe listener of `dagpane serve`,
+  `dagpane host` and `dagpane worker`, never on the app's port. Connections by how they ended,
+  refusals by why, passes and how long they took, cells by outcome, and for each source whether it
+  is failing, how many rows it has, when they were read and whether anything is checking it. A
+  worker adds how many sources it holds, how many workers there are, what it published and how long
+  its reads took. A label is an app, a source or a word from a closed list, and never anything a
+  viewer sent. Nothing is pushed anywhere. ADR-0016.
+
+- **`monitoring/`**: Prometheus alerts with their tests, and a Grafana dashboard.
+
+- **`deploy/`**: a Helm chart that runs `serve` or `host` on Kubernetes, with a worker if you ask
+  for one, as a Deployment or a CronJob; and a compose file for one machine, with a worker. Values
+  that contradict each other, or that would deploy something that cannot work, stop the render with
+  a sentence.
+
+- **`dagpane new --from`** starts from anything a `file` source reads, and takes `--records`. The dropdown it
+  writes reads its choices from the data.
+
+- **Four example apps.** `examples/apps/22-orders-feed.toml` reads a change feed as the table it leaves,
+  `23-support-tickets.toml` the answer of an API, with its rows inside it, and `25-click-through.toml` is
+  a page whose every chart is a filter, and `26-account-book.toml` a table to sort, search and page.
+
+### Security
+
+- **A parse error quotes no line of a `[[source]]`.** It gives the line's number and what was
+  wrong. The line was printed as it was written, to the terminal and to a build's log, so a misspelt
+  key beside a password showed the password.
+
+- **What a source's address holds is not repeated.** A URL's fragment, where a redirect points, and
+  the pieces of a connection string that did not parse are left out of errors, logs and the page, as
+  a URL's query already was. A build without `http` refuses a URL without quoting it, query and all.
+  A Postgres password with an unescaped `@` in it, whose second half used to be looked up as a host,
+  is refused with what to write instead: `%40`. That holds for a password given as an option of the
+  URL as well, however its name is escaped.
+
+- **The page's half of a split app says nothing about where rows come from.** It holds a source's
+  name, columns, order, window and interval. It was the whole manifest, so a `dsn` was in it with
+  its password. No `dagpane` command sends a page its half yet; a program that serves one itself,
+  with `AppSession::open_side`, did. ADR-0008, amended.
+
+- **The header of `header_env` stays behind at a redirect**, as a `bearer_env` token does.
+
+- **The container is not root**, by number, as Kubernetes' `runAsNonRoot` asks.
 
 ### Fixed
+
+- **A `bar` pane draws small numbers and negative ones as they are.** Where every value was under 1,
+  the bars were measured against 1, so shares such as `0.04` were slivers. And -5 was drawn just like
+  5. The numbers beside the bars were right all along, and nothing the server sends has changed.
+
+- **A SQL cell with `sum()` or `avg()` of nothing says so.** Loading the app panicked. And of
+  `sum(a, b)` only `b` was added up; that is refused too.
+
+- **An app with no controls uses the whole width of the page.** Its panes were squeezed into the
+  narrow column where the controls would have been.
+
+- **A page in the dark scheme prints in dark ink on white.** It printed in light ink.
+
+- **A drawing of the page's own that fails takes out its own card.** It left every control on the page
+  waiting for good, as a renderer script that failed already did not.
+
+- **`dagpane host` on a directory it may not list says so.** It said that the directory held no app,
+  and with an image that is not root that is the answer for every mount only root can read. It also
+  names each manifest that it cannot open.
+
+- **A log that cannot be written stops nothing.** Where stdout or stderr was closed, the first line
+  that a refresh had to say ended the refreshes of that app for good, and its pages went on showing
+  the old rows as if they were new. Where it was open and nobody read it, as when a log driver
+  stalls, the server stopped answering altogether once the pipe was full. Now a line waits a quarter
+  of a second at most, and lines that are lost are counted and reported. A program that embeds
+  `dagpane-serve` can say its own the same way: `print_line`, `warn_line`, `record_line` for one
+  that other lines must not have lost, and `last_line` for one that it exits after.
+
+- **Nor does a panic, or the reason a server gives for stopping.** While nobody read stderr, a
+  thread that panicked waited there: the request it had was never answered, and the refresh it was
+  making never ended, with nothing on the page or in `/healthz` to say so. Now the one is a `500` and
+  the other a refresh that failed. A `serve` that could not start, or gave up waiting for a worker,
+  never exited, so nothing restarted it. It exits 1, within about five seconds. One that had
+  something to warn of as it started, such as an address open to anybody, waited there too, and now
+  starts. A program that embeds `dagpane-serve` has the same from `log_panics`.
+
+- **Three commands no longer end because whoever read their output has left.** `worker --once` exited
+  101 with everything read and published, a `serve --snapshots` that was waiting for a worker ended
+  when its rows came, and `run --watch` stopped at the next save that it had something to say of.
+
+- **One `NaN` in a column that is sorted no longer breaks the page.** A CSV with `NaN` among its
+  numbers and a `sort` by that column could make `explain` panic, and `serve` drop the
+  connection as the page opened. `NaN` now comes after every number, as in Postgres, and before
+  them in descending order. Nulls stay last in both.
+
+- **One answer on x86-64, on arm64 and in the browser.** The smallest or largest of `0.0` and
+  `-0.0` keeps whichever comes first in the data. A row whose number was computed as not-a-number
+  sorts last, where x86-64 and arm64 put it at opposite ends. A `limit`, `row` or `max_rows` past
+  4,294,967,295 is taken by the WebAssembly build as it is by the others. And a `join` that is
+  refused because a key repeats names the first key that does, not a different one at each run.
 
 - **`dagpane host` prints every eviction.** An app put away because `--budget-mb` was full, or
   because its manifest was redeployed, left without a line; only the idle sweep printed one, though
   `OPERATIONS.md` said all of them did. For a program that embeds `dagpane-host`, `Host::on_evict`
   takes the function to tell.
+
+- **A bucket listing is whole or it is an error.** A page that was not a listing — an error or an
+  empty body sent as `200` — read as "no more objects", and `select = "all"` showed part of a
+  prefix as the whole of it. Continuation tokens that lead round in a circle are refused instead of
+  being followed for good, and an object that a compaction moved between two pages is not read
+  twice.
+
+- **A bucket's keys are decoded only when the store says it encoded them**, so `a+b.csv` and
+  `50%.csv` are found in stores that ignore the parameter asking for it. An `endpoint` that names
+  its scheme's own port (`https://…:443`) is signed as it is sent.
+
+- **An object deleted between the listing and its read is tried again** at the next refresh. It was
+  reported as one that could not be read.
+
+- **A `sql` query that ends in a comment has a version**, so it can be on a schedule. A query with
+  a parameter nothing fills (`$1`) is reported as a mistake in the manifest, with what to write
+  instead, and not as an answer that could not be read.
+
+- **An `http` body of exactly `max_bytes` is read.** It was refused as over the limit.
+
+- **`--bind`, `--host` and `--admin-bind` take an IPv6 address without brackets**: `::1` as well as
+  `[::1]`. The first was refused.
+
+- **An `sslmode` written with escapes is read as the driver reads it**, so `sslmode=%76erify-full`
+  in a URL is `verify-full`. It was refused.
 
 ## [0.4.1] — 2026-12-22
 

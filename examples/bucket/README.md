@@ -5,14 +5,42 @@ sync.sh     pull an app directory out of object storage. One job, no serving.
 serve.sh    sync -> compile -> if it changed AND it compiles, swap the snapshot and restart.
 ```
 
+## Only the data is in the bucket? Then you do not need this
+
+A `bucket` source reads objects from S3, or a store that speaks its API, with no script beside
+it:
+
+```toml
+[[source]]
+name = "orders"
+refresh_secs = 300
+
+[source.bucket]
+uri = "s3://my-bucket/exports/orders/"
+match = "*.csv"
+region = "eu-west-1"
+credentials = "ambient"
+```
+
+The running server lists the prefix every five minutes while anybody is viewing the app, and
+reads only when it changed. The published container image can do this from 0.5.0; a binary you
+build needs `--features bucket`. [`docs/DATA-SOURCES.md`](../../docs/DATA-SOURCES.md) has the
+rest: many objects as one table, a marker to wait for, and the access it needs. With several
+replicas, each lists the prefix for itself; a `dagpane worker` beside them does it once for all, with
+nobody viewing too, and is then the only one that needs to read the bucket
+([`OPERATIONS.md`](../../OPERATIONS.md#pulling-each-source-once-dagpane-worker)).
+
+The loop on this page is for a bucket that holds the **manifest as well**, so that whoever
+writes the bucket can change the dashboard; for a store dagpane cannot sign in to;
+and for keeping the last good snapshots to go back to.
+
 ## The constraint this is built around
 
-dagpane can follow new rows on its own: a source that names `refresh_secs` is re-read by the
-running server while anybody is viewing the app, and every viewer moves onto the one new copy.
-A bucket snapshot is more than new rows. It carries the manifest beside the data, its columns
-can change, and a refresh is refused anything but new rows in the shape the app was checked
-against — so a snapshot is a **deploy**, and there is no hot reload of an app. That is not an
-oversight: it is what keeps `check` the gate in front of everything a viewer can be shown.
+A refresh brings new rows to a running app. A bucket snapshot is more than new rows. It carries
+the manifest beside the data, its columns can change, and a refresh is refused anything but new
+rows in the shape the app was checked against — so a snapshot is a **deploy**, and there is no
+hot reload of an app. That is not an oversight: it is what keeps `check` the gate in front of
+everything a viewer can be shown.
 
 So "the dashboard follows the bucket" means exactly one thing:
 
@@ -120,24 +148,24 @@ The gate is only worth what it actually rules out, so:
 | a filter naming an input that no longer exists | `check` | refused |
 | a pane naming a cell that no longer exists | `check` | refused |
 | a cycle, a duplicate cell or pane id | `check` | refused |
-| a CSV that arrived as a header with no rows | `MIN_ROWS` | refused, if you set it |
-| **a column the upstream job stopped producing** | **neither** | promoted, then fails at run time — see below |
+| a column a step or a `chart` pane names, gone or of a type it cannot use | `check` | refused |
+| a CSV that arrived as a header with no rows | `MIN_ROWS` | refused, if you set it; and by `check` when a `chart` pane draws numbers from it, since a column with no values is text |
+| a column only a `table`, `metric`, `bar` or `line` pane names, gone | neither | promoted; that pane says which column it is missing, and the rest of the page works |
+| **numbers that are wrong and well formed** | **neither** | promoted |
 
-That last row is the one to understand. `check` compiles the manifest and loads the sources;
-it does not look inside a column. A CSV that still parses but has lost a column the app
-filters on compiles cleanly and fails when the cell runs:
+`check` reads every source and follows its columns through the steps, so a file that still
+parses and has lost a column a step uses is named before it is promoted:
 
+```console
+$ dagpane check app.toml        # after the upstream job dropped `spend`
+dagpane: app.toml: cell `scoped`, step `filter`: no column `spend`; the table here has `day`, `channel`, `campaign`, `impressions`, `clicks`, `signups`
 ```
-failed   scoped   no column `spend`; the table has `day`, `channel`, `campaign`, `impressions`, `clicks`, `signups`
-failed   by_channel   upstream cell `scoped` failed: no column `spend`; the table has ...
-```
 
-That is errors-as-values working as designed (ADR-0004): the failing cell holds its error, the
-cells below it name the cell that actually failed, and **the rest of the page keeps working**.
-One dropped column takes out the panes that depend on it, not the dashboard and not the
-control that would let you look at something else. It is a good failure — but it is a run-time
-one, so if you need it caught before promotion, assert the schema in the job that writes to
-the bucket, where the producer is.
+A column that no step and no chart names is not missed. To hold the job that writes the bucket to more than the
+app happens to read, declare the columns with `[[source.column]]`
+([`docs/CUSTOMISING.md`](../../docs/CUSTOMISING.md) §3h): a snapshot without one of them, or
+with one of another type, is then refused too. What a value should be is for the job that writes
+it to say.
 
 ## Running it for real
 
@@ -173,13 +201,8 @@ aws s3 sync s3://my-bucket/panels/sales /shared --delete
 # the dagpane container — no shell needed, and no auth, so keep it off the public network;
 # --origin is what the viewer's browser sends: https://<the name they type>, behind a proxy
 docker run --rm -p 8787:8787 -v /shared:/app:ro \
-  mancube/dagpane:0.2.0 serve /app/app.toml --origin http://localhost:8787
+  mancube/dagpane:0.5.0 serve /app/app.toml --origin http://localhost:8787
 ```
-
-That is 0.2.0, the first published image with `serve`. Do not use `mancube/dagpane:0.1.1`
-here: it has no `serve`, and its `run --host 0.0.0.0` allows only the origin
-`http(s)://0.0.0.0:8787`, so a browser at `localhost` or at a real hostname gets the page
-with dead controls.
 
 Run `dagpane check /app/app.toml` as the init container's last step to keep the gate: a
 non-zero exit there stops the rollout, and the previously running pods carry on serving.

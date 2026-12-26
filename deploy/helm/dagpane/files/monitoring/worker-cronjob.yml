@@ -1,0 +1,51 @@
+# Alerts for `dagpane worker --once` run by a Kubernetes CronJob, in place of worker.yml.
+#
+# Such a worker is gone before Prometheus could ask it anything, so these are about the CronJob,
+# and the metrics are kube-state-metrics': WITHOUT IT RUNNING AND SCRAPED THERE IS NOTHING TO
+# READ, and the second alert says so. Put the namespace and the name of your CronJob in place of
+# `default` and `dagpane-worker`, wherever they are. The Helm chart does that when
+# `worker.schedule` and `metrics.prometheusRule.enabled` are set.
+#
+# A second CronJob needs a copy of this file: absent() over two of them is quiet for as long as
+# either is there.
+
+groups:
+  - name: dagpane-worker-cronjob
+    rules:
+      # The last run that was started is not one that succeeded. True while a run is under way, so
+      # `for` has to be longer than any run may take, retries included.
+      - alert: DagpaneWorkerJobFailing
+        expr: |
+          max by (namespace, cronjob) (
+            kube_cronjob_status_last_schedule_time{namespace="default", cronjob="dagpane-worker"}
+          )
+          unless
+          (
+            max by (namespace, cronjob) (
+              kube_cronjob_status_last_successful_time{namespace="default", cronjob="dagpane-worker"}
+            )
+            >=
+            max by (namespace, cronjob) (
+              kube_cronjob_status_last_schedule_time{namespace="default", cronjob="dagpane-worker"}
+            )
+          )
+        for: 70m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The dagpane worker {{ $labels.cronjob }} did not finish its last run'
+          description: >-
+            The CronJob {{ $labels.cronjob }} started a run that has not succeeded. It exits with
+            an error when any of its sources could not be read: those keep the rows they had, and
+            the others are up to date. The log of the failed pod names the source and the reason.
+
+      - alert: DagpaneWorkerJobUnwatched
+        expr: absent(kube_cronjob_info{namespace="default", cronjob="dagpane-worker"})
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'Prometheus knows of no CronJob {{ $labels.cronjob }}'
+          description: >-
+            Either it was deleted, and nothing pulls the sources, or kube-state-metrics is not
+            running or not scraped, and nobody would be told if a run failed.

@@ -1,0 +1,217 @@
+# Alerts for dagpane, on what its admin port answers at /metrics.
+#
+# Load this file as a Prometheus `rule_files` entry, or let the Helm chart install it
+# (`metrics.prometheusRule.enabled`): the chart carries a copy, and scripts/monitoring-check.sh
+# fails when the two differ. alerts.test.yml beside it holds a promtool test for every alert:
+# the input that fires it, and one that must not.
+#
+# These suit every deployment. Whether there should be a worker is not something a metric can
+# say, so the alerts for that are files of their own: worker.yml for one that stays up, and
+# worker-cronjob.yml for one that runs on a schedule.
+#
+# Two choices run through all of them.
+#
+# Every rule folds the processes of one job into one alert, but for the one that is about a
+# single process. Ten replicas over one database that stopped answering are one problem, and ten
+# pages about it hide the eleventh, about something else. The worker that pulls for them fails
+# with them, and is the same problem. `namespace` and `job` stay, so two deployments never share
+# an alert; where there is no `namespace` label (a plain scrape config) it is simply absent.
+#
+# None of them fires on the age of the rows. A table that is published once a week is a week
+# old and healthy, so age is a panel on the dashboard and not a page at night. What can be
+# wrong whatever the data does is that nobody managed to look, and that is what these watch.
+
+groups:
+  - name: dagpane
+    rules:
+      # `up` cannot say which role a dead target had, and in Kubernetes a deleted pod's `up`
+      # goes away with it. So this asks what was running in the last day and is not now. The
+      # price is that a deployment removed on purpose alerts until the day is over: silence it.
+      # Where worker.yml is loaded too, a missing worker is that alert's, and one page is enough.
+      - alert: DagpaneDown
+        expr: |
+          count by (namespace, job, role) (last_over_time(dagpane_build_info[1d]))
+          unless
+          count by (namespace, job, role) (dagpane_build_info)
+          unless on (namespace, job, role)
+          ALERTS{alertname="DagpaneWorkerAbsent"}
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: 'No dagpane {{ $labels.role }} of {{ $labels.job }} is answering'
+          description: >-
+            Prometheus reached a dagpane process with role {{ $labels.role }} within the last day
+            and has reached none for five minutes. With serve or host gone, nobody can open a
+            dashboard. With the worker gone, every page keeps the last rows it was given and
+            nothing pulls new ones. Look at why the process does not start: a manifest that does
+            not compile and a source that cannot be read are both printed on its way out.
+
+      - alert: DagpaneReplicaNotReady
+        expr: dagpane_ready == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'dagpane replica {{ $labels.instance }} has not been ready for five minutes'
+          description: >-
+            The process answers its admin port and says it is not ready. A worker says so until
+            every source of its manifests has a snapshot in the store, so after a deploy this is
+            usually a query that does not work: the worker before it is still running, and the
+            new one's log and its dagpane_source_failing name the source. A replica says so while
+            it waits for the first snapshots, and for the few seconds of a drain. /healthz on the
+            same port has the details.
+
+      # Only where a schedule is running. A replica whose last viewer left while the source was
+      # failing goes on saying so, and nobody checks again until somebody opens the page: that
+      # would page about a database that recovered hours ago. A worker always has a schedule for
+      # the sources it holds, so with one a source is watched whether anybody is looking or not.
+      - alert: DagpaneSourceFailing
+        expr: |
+          max by (namespace, job, app, source) (
+            dagpane_source_failing == 1 and dagpane_source_scheduled == 1
+          )
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'dagpane cannot refresh source {{ $labels.source }} of {{ $labels.app }}'
+          description: >-
+            Every check of this source has failed for ten minutes. The pages over it still show
+            the last rows that were read, dimmed and marked as failing.
+            dagpane_source_failures_total by reason says what kind of failure it is, and the
+            process that pulls it, the worker where there is one, prints the whole error to its
+            log.
+
+      # A failing source is DagpaneSourceFailing's. This is the other way to stop: a schedule
+      # that runs, reports no failure, and gets nothing done. It asks for
+      # dagpane_source_scheduled because a serve replica nobody is viewing keeps no schedule,
+      # and a source that is not being checked on purpose is not late.
+      #
+      # Three intervals, and never less than five minutes: time() runs on between two scrapes,
+      # so against a source checked every second the scrape interval alone would look late. And a
+      # replica that reads snapshots reports the worker's last check, which the worker writes
+      # down once a minute and not at every check.
+      - alert: DagpaneSourceChecksStopped
+        expr: |
+          max by (namespace, job, app, source) (
+            (
+              time() - dagpane_source_last_check_timestamp_seconds
+              > clamp_min(3 * dagpane_source_refresh_interval_seconds, 300)
+            )
+            and dagpane_source_scheduled == 1
+            unless dagpane_source_failing == 1
+          )
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'dagpane has stopped checking source {{ $labels.source }} of {{ $labels.app }}'
+          description: >-
+            The last check that succeeded was {{ $value | humanizeDuration }} ago, more than
+            three times this source's refresh interval, while its schedule is running and no
+            failure is reported. Where a worker pulls this source, it is the worker that stopped:
+            look there. A read that never returns looks like this too, and without a worker one
+            slow source holds up the others of its app. Restarting the process that pulls it reads
+            the source again.
+
+      # Held by nobody: more sources are known to the workers than the workers hold between
+      # them. The others take the sources of a worker that died within a minute, so five minutes
+      # is well past an ordinary handover.
+      - alert: DagpaneSourceUnheld
+        expr: |
+          max by (namespace, job) (
+            sum by (namespace, job, instance) (dagpane_worker_sources)
+          )
+          - sum by (namespace, job) (dagpane_worker_sources{state="held"})
+          > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: '{{ $value }} source(s) of {{ $labels.job }} are held by no worker'
+          description: >-
+            The workers that are alive know of sources that none of them is pulling, so the
+            pages over those sources keep their last rows. Workers that cannot read or write
+            the snapshot store cannot take a source over: look at
+            dagpane_worker_store_errors_total and at the workers' logs.
+
+      - alert: DagpaneStoreErrors
+        expr: |
+          sum by (namespace, job, op) (increase(dagpane_worker_store_errors_total[15m])) > 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'dagpane workers cannot {{ $labels.op }} their snapshot store'
+          description: >-
+            More than three snapshot store requests of kind {{ $labels.op }} failed in fifteen
+            minutes. One failed request is retried and is not a problem; this many is a store
+            that is down, full or refusing the workers' credentials. What is pulled meanwhile
+            does not reach the serve replicas.
+
+      # One page whose socket is refused tries again about twice a minute, so a hundred in ten
+      # minutes is several people looking at a dead page, or one client that is not a browser.
+      # Not `unauthenticated`: every sign-in begins with one, so a hundred is people arriving. And
+      # not `unpublished`, which has an alert of its own below.
+      - alert: DagpaneConnectionsRefused
+        expr: |
+          sum by (namespace, job, reason) (
+            increase(dagpane_requests_refused_total{reason!~"unauthenticated|unpublished"}[10m])
+          ) > 100
+        labels:
+          severity: warning
+        annotations:
+          summary: 'dagpane is refusing connections to {{ $labels.job }}: {{ $labels.reason }}'
+          description: >-
+            {{ $value | printf "%.0f" }} requests were refused in ten minutes. If this began with
+            a deploy or a change of name, the address people type is probably not one the server
+            was given (--origin under serve, --domain under host). If nothing changed, look at who
+            is asking: a load balancer that checks the app's port under a name of its own, and
+            anything that crawls a public address, count here too.
+
+      # An app under host whose rows no worker has published. Whoever opens it sees a page that says
+      # so and tries again every five seconds, and is counted here each time, so this is one alert
+      # of its own and not a hundred refusals of the one above.
+      - alert: DagpaneAppUnpublished
+        expr: |
+          sum by (namespace, job) (
+            increase(dagpane_requests_refused_total{reason="unpublished"}[5m])
+          ) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: 'An app of {{ $labels.job }} is waiting for rows no worker has published'
+          description: >-
+            For ten minutes somebody has been shown a page saying that a source of this app is not
+            published yet. The process's log names the app, the source and why. Usually no
+            `dagpane worker` runs with that app's manifest and the same store, or the worker
+            cannot read the source: its own log says which.
+
+      # Under host a manifest that does not compile leaves the replica ready, on purpose: the
+      # other apps are fine. That also means nothing else reports it.
+      - alert: DagpaneAppNotCompiling
+        expr: |
+          sum by (namespace, job) (increase(dagpane_apps_compiled_total{outcome="failed"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'An app of {{ $labels.job }} does not compile'
+          description: >-
+            Somebody opened an app whose manifest dagpane host could not compile, and was shown
+            an error. The process's log names the app and the reason, and `dagpane check` on the
+            manifest prints the same.
+
+      # The other alerts read labels, and past the cap a source has none of its own.
+      - alert: DagpaneMetricsLabelsDropped
+        expr: max by (namespace, job) (dagpane_metrics_labels_dropped_total) > 0
+        for: 15m
+        labels:
+          severity: info
+        annotations:
+          summary: '{{ $labels.job }} has more sources than dagpane labels in its metrics'
+          description: >-
+            The first 500 pairs of app and source have series of their own and the rest are
+            counted together as app="other", source="other", so an alert cannot say which of
+            those is at fault. Splitting the apps over two deployments brings the labels back.

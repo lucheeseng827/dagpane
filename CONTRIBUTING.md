@@ -3,18 +3,23 @@
 ## The short version
 
 ```console
-$ cargo test --workspace                       # default features: 878 tests on this checkout
+$ cargo test --workspace                       # default features: 1,413 tests on this checkout
 $ cargo test -p dagpane-core                   # the whole reactive semantics, no browser
 $ cargo test -p dagpane-serve --test socket    # the real wire, over a real socket
 $ cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-$ cargo test -p dagpane-connect --features http,sql,bucket,parquet   # + the sources' feature-gated tests
+$ cargo test -p dagpane-connect --features http,sql,bucket,parquet,snapshots   # + the feature-gated tests
+$ cargo test -p dagpane-serve -p dagpane-host --features snapshots   # the worker, and serving what it published
 ```
 
-All five have to pass. The second is the one that decides whether a change is correct — it
+All six have to pass. The second is the one that decides whether a change is correct — it
 is a complete test of the engine on a machine with no network, no browser and no async
 runtime, and it is that way on purpose. The third is the one people forget, and it is the
 only place the client's JSON, the widget checks and the patch diff are exercised together
 against something listening on a port.
+
+The last needs its `--features`. `snapshots` is on in the `dagpane` binary, so `--workspace` has it
+too, and off in every crate below. `cargo test -p dagpane-serve` alone passes without having compiled
+one test of the worker, and says nothing about it.
 
 ## If you touch the engine
 
@@ -68,21 +73,36 @@ a test.
   so does the rule `host` carries — the graph is shared, the session is not. A runtime in
   `host` would make `crates/host/tests/isolation.rs` the kind of test that needs a socket,
   which is exactly the kind that then gets skipped.
-* **Nothing in a default build depends on an HTTP client or a database driver.** This used to
-  read *nowhere in the workspace*, and it was worth what it cost — a data-app runtime that can
-  phone home is not one anybody self-hosts. Real sources made "nowhere" impossible, so it
-  became a shape instead of an absence: `crates/connect` is the one crate either may appear
-  in, both are `optional`, and both features are off. CI checks all three and then checks the
-  thing a manifest rule cannot — what `cargo tree` on a default `dagpane-cli` actually
-  resolves — because some other crate's default feature can satisfy every manifest and still
-  turn the client on. Dev-dependencies are exempt: `crates/serve` uses a WebSocket *client* to
-  test its own wire.
+* **Nothing in a default build depends on an HTTP client or a database driver.** This used
+  to read *nowhere in the workspace*, and it was worth what it cost — a data-app runtime
+  that can phone home is not one anybody self-hosts. Real sources made "nowhere" impossible,
+  so it became a shape instead of an absence: `crates/connect` is the one crate either may
+  appear in, each is `optional`, and the features that bring them (`http`, `sql`, `bucket`)
+  are off. CI checks all three and then checks the thing a manifest rule cannot — what
+  `cargo tree` on a default `dagpane-cli` actually resolves — because some other crate's
+  default feature can satisfy every manifest and still turn the client on. Dev-dependencies
+  are exempt: `crates/serve` uses a WebSocket *client* to test its own wire. The container
+  image asks for the three by name, in the `Dockerfile` and in no manifest (ADR-0016).
+* **What a worker does is decided apart from doing it.** In `crates/serve/src/worker`, `rules.rs`
+  and `engine.rs` have no store, no thread and no clock of their own: they are handed the time and
+  what the store said. That is what lets a test kill a worker, stop a clock or lose a write, and
+  pass an hour without waiting for one. The arithmetic in `rules.rs` that says whose a source is,
+  and the key of a source in `crates/app/src/source.rs`, are the same in every release, because
+  two releases share a store during a rollout. A test pins each (ADR-0014).
+* **A metric's label is an app, a source, or a word from a list closed in
+  `crates/serve/src/metrics.rs`.** Never a viewer, a `Host`, an address, a path, a digest or an
+  error's text: the page is kept for years by a system that people who may not open the app can
+  read. The same goes for errors and logs about a source: a credential, a connection string's
+  password or a URL's query never reaches one.
 * **The bundled client fetches nothing it was not told to and pastes no markup.** No
   `script src=`, no `@import`, no `importScripts`, no CDN host, no `insertAdjacentHTML`, no
   `document.write` — and a unit test in `crates/serve/src/lib.rs` lists the two `fetch`es
   and the two `import`s the page is allowed, enumerates every `http`-prefixed string in the
-  file, and asserts there are exactly the ones that belong there, so a new one fails it. CI
-  repeats a subset of that as a grep, because a grep fails before a compile does.
+  page, and asserts there are exactly the ones that belong there, so a new one fails it. CI
+  repeats a subset of that as a grep, because a grep fails before a compile does. The page is
+  `client.html`, `charts/*.js` and `boot.html` joined, and the rule is the same in all of them.
+  Comment as much as it takes: one with a line to itself is not sent (`crates/serve/src/page.rs`).
+  So no line of a string or a template may start with `//`, `/*` or `<!--`.
 * **Every crate but `crates/wasm` carries `#![forbid(unsafe_code)]`** — eight of nine — and
   in that crate only `abi.rs` uses `unsafe`: the WebAssembly boundary, where a pointer and a
   length from the page become a slice. It is compiled only for `wasm32` and states the
@@ -102,10 +122,11 @@ either the change is wrong, or the documents are now wrong and have to be rewrit
 same commit. A number in a document that no longer matches the binary is worse than no
 number, because a reader can check it in one command.
 
-No new number goes into a document unless a command in this repository prints it. There is
-no benchmark here, no figure measured in seconds, and no claim about apps per core, memory
-under N viewers or latency against anything else. `COMPETITORS.md` §4 keeps the standing
-list of sentences this project does not write; read it before writing a comparison.
+No new number goes into a document unless a command in this repository prints it. A figure
+measured in seconds or bytes goes in `BENCHMARKS.md`, with its date, its machine and its command,
+and stays a figure about the app it was measured on: nowhere is it a claim about how fast this
+runtime is. `COMPETITORS.md` §4 keeps the standing list of sentences this project does not
+write; read it before writing a comparison.
 
 ## No new dependency without an argument in the pull request
 
@@ -157,5 +178,6 @@ Match what is there. Concretely:
   re-introduces one while tidying, and deleting one should feel wrong.
 * **Test names are sentences.** `a_diamond_join_never_sees_a_mixed_state`, not
   `test_diamond`. A failing name should say which property broke without opening the file.
-* **An ADR for a decision, not for a change.** There are four in `docs/adr/`, each stating
-  what breaks if it is reversed. A pull request that reverses one edits the ADR.
+* **An ADR for a decision, not for a change.** They are in `docs/adr/`, each stating what
+  breaks if it is reversed. A pull request that reverses one, or that makes a sentence in one
+  untrue, edits the ADR: a dated amendment, never a quiet rewrite.

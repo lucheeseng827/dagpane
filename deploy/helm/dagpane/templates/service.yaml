@@ -1,0 +1,20 @@
+# The app, for the Ingress or the load balancer. Never the admin port. No session affinity: a
+# page that reconnects brings its control values with it, so any replica will do.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dagpane.fullname" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "dagpane.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: app
+  ports:
+    - { name: http, port: {{ int .Values.service.port }}, targetPort: http, protocol: TCP }

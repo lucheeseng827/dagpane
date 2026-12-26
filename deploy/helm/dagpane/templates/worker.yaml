@@ -1,0 +1,145 @@
+{{- if .Values.worker.enabled }}
+{{- $name := printf "%s-worker" (include "dagpane.fullname" .) }}
+{{- if not .Values.worker.schedule }}
+# The workers: they pull the sources of the same manifests and publish each as a snapshot,
+# which the replicas read. Any number of them share the sources.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  replicas: {{ int .Values.worker.replicas }}
+  # Old and new side by side, and no old one goes before a new one is ready, which it is when
+  # every source has a snapshot. So under `serve` a query that does not work leaves the old worker
+  # pulling the sources the old replicas show, for as long as it takes somebody to notice.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels:
+      {{- include "dagpane.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    {{- include "dagpane.workerPod" (dict "root" . "once" false) | nindent 4 }}
+{{- else }}
+{{- $job := dict "root" . "once" true }}
+# The worker, on a schedule: it pulls every source once, publishes what it read, and exits.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  schedule: {{ .Values.worker.schedule | quote }}
+  # A run still going when the next is due is let finish, and scheduleTimeoutSeconds ends one
+  # that never would.
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      {{- include "dagpane.workerJob" $job | nindent 6 }}
+---
+# The same, once and now. A changed query is another snapshot, and the replicas of this release
+# wait for it, so it cannot wait for the hour the schedule names. The name is a digest of the
+# pod, so an upgrade that changes the pod is a new Job, and one that does not runs nothing.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-{{ include "dagpane.workerJob" $job | sha256sum | trunc 8 }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  {{- include "dagpane.workerJob" $job | nindent 2 }}
+{{- end }}
+{{- end }}
+
+{{- define "dagpane.workerJob" -}}
+activeDeadlineSeconds: {{ int .root.Values.worker.scheduleTimeoutSeconds }}
+# It exits 1 when any source failed, and what the others published stays.
+backoffLimit: 3
+template:
+  {{- include "dagpane.workerPod" . | nindent 2 }}
+{{- end }}
+
+{{- /* The pod of a worker, given (dict "root" $ "once" …): one that stays, or one that pulls
+every source once. */ -}}
+{{- define "dagpane.workerPod" -}}
+{{- $v := .root.Values -}}
+metadata:
+  labels:
+    {{- include "dagpane.selectorLabels" .root | nindent 4 }}
+    app.kubernetes.io/component: worker
+    {{- with $v.podLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  annotations:
+    {{- include "dagpane.podAnnotations" (dict "root" .root "role" "worker") | nindent 4 }}
+spec:
+  serviceAccountName: {{ include "dagpane.workerServiceAccountName" .root }}
+  {{- if .once }}
+  restartPolicy: Never
+  {{- else }}
+  # drainSeconds, and time to take its name off the store.
+  terminationGracePeriodSeconds: {{ add (int $v.worker.drainSeconds) 20 }}
+  {{- end }}
+  {{- include "dagpane.podSpec" (dict "root" .root "component" "worker") | nindent 2 }}
+  containers:
+    - name: worker
+      image: {{ include "dagpane.image" .root }}
+      imagePullPolicy: {{ $v.image.pullPolicy }}
+      args:
+        - worker
+        - {{ include "dagpane.app" .root | quote }}
+        - --snapshots
+        - {{ include "dagpane.store" .root | quote }}
+        - --parallel
+        - {{ int $v.worker.parallel | quote }}
+        {{- if .once }}
+        - --once
+        {{- else }}
+        - --drain-seconds
+        - {{ int $v.worker.drainSeconds | quote }}
+        {{- end }}
+        {{- range $v.worker.extraArgs }}
+        - {{ . | quote }}
+        {{- end }}
+      {{- with include "dagpane.environment" (dict "root" .root "role" "worker") }}
+      {{- . | trim | nindent 6 }}
+      {{- end }}
+      {{- if not .once }}
+      ports:
+        # Probes and metrics. A worker serves no app.
+        - { name: admin, containerPort: 9787, protocol: TCP }
+      {{- include "dagpane.probes" $v.startupSeconds | nindent 6 }}
+      {{- end }}
+      {{- with $v.worker.resources }}
+      resources:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- include "dagpane.containerSecurity" .root | nindent 6 }}
+      volumeMounts:
+        - { name: apps, mountPath: /etc/dagpane, readOnly: true }
+        {{- if $v.snapshots.persistence.enabled }}
+        - { name: snapshots, mountPath: /var/lib/dagpane/snapshots }
+        {{- end }}
+        {{- with $v.extraVolumeMounts }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+  volumes:
+    - name: apps
+      configMap: { name: {{ $v.existingConfigMap | default (include "dagpane.fullname" .root) }} }
+    {{- if $v.snapshots.persistence.enabled }}
+    - name: snapshots
+      persistentVolumeClaim: { claimName: {{ include "dagpane.claim" .root }} }
+    {{- end }}
+    {{- with $v.extraVolumes }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

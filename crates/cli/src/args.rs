@@ -17,19 +17,24 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Start a dashboard from a CSV: writes `<DIR>/app.toml` with controls, headline numbers,
+    /// Start a dashboard from a file: writes `<DIR>/app.toml` with controls, headline numbers,
     /// a breakdown, a trend when there is a date column, and the rows, in sections — chosen
     /// from the data's columns. Compiled before it is written; never overwrites a manifest.
     New {
         /// Where to write `app.toml`. Created if it does not exist.
         dir: PathBuf,
-        /// The CSV to build it from. Referenced, not copied, so a file a pipeline rewrites is
-        /// what the dashboard shows.
-        #[arg(long = "from", value_name = "CSV")]
+        /// The CSV, JSON, NDJSON or Parquet file to build it from; CSV and JSON may be gzip or
+        /// zstd. Referenced, not copied, so a file a pipeline rewrites is what the dashboard
+        /// shows.
+        #[arg(long = "from", value_name = "FILE")]
         from: PathBuf,
-        /// The dashboard's title. Defaults to the CSV's name.
+        /// The dashboard's title. Defaults to the file's name.
         #[arg(long)]
         title: Option<String>,
+        /// Where the rows are in a JSON file that is not all rows: `--records data.items` for
+        /// `{"data": {"items": [{…}, {…}]}}`. Written into the manifest.
+        #[arg(long, value_name = "PATH")]
+        records: Option<String>,
     },
 
     /// Compile an app and report what is wrong with it. Exits non-zero on any error.
@@ -102,8 +107,9 @@ pub enum Command {
     /// WebAssembly from a file URL's opaque origin. `python3 -m http.server` in the folder is
     /// enough.
     ///
-    /// An app that has no server also has no front door, no scheduled refresh and no HTTP or
-    /// SQL sources, because all four of those are things a server was doing.
+    /// An app that has no server also has no front door, no scheduled refresh, and no HTTP, SQL
+    /// or bucket sources: those are things a server was doing. A Parquet file is refused as well,
+    /// because an exported page carries its data as text.
     Export {
         app: PathBuf,
         /// Where to write. Created if it is not there; existing files of the same names are
@@ -149,15 +155,16 @@ pub enum Command {
     /// * **binds every interface**, because a container that binds loopback is a container
     ///   nothing can reach;
     /// * **answers probes** on a second listener you do not publish — `/healthz` for liveness,
-    ///   `/readyz` for whether to send it work;
+    ///   `/readyz` for whether to send it work — and gives a Prometheus its page there too, at
+    ///   `/metrics`;
     /// * **drains before it stops**: goes unready, waits for the balancer to notice, and only
     ///   then closes the listener;
     /// * **stops on `SIGTERM`**, which is the signal every supervisor actually sends;
     /// * **takes the origins you publish it at**, because the allowlist derived from a
     ///   wildcard bind is one no browser ever sends.
     ///
-    /// Replicas share nothing and stick to nothing, so the count is yours to pick. What they
-    /// must share is the same manifest bytes, and `/healthz` reports the digest of the ones
+    /// Replicas do not talk to each other and no viewer has to come back to the same one, so the
+    /// count is yours to pick. What they must share is the same manifest bytes, and `/healthz` reports the digest of the ones
     /// this replica holds so a rollout can check that they agree.
     Serve {
         app: PathBuf,
@@ -167,10 +174,10 @@ pub enum Command {
         /// the opposite reason.
         #[arg(long, default_value = "0.0.0.0")]
         bind: String,
-        /// The probe listener's port. Not the app's, and **not one to publish**: leave it out
-        /// of the Service, the target group or the upstream, and let only the supervisor reach
-        /// it. Keeping it off the app's port is also what keeps that port's four endpoints
-        /// four.
+        /// The port of the listener that answers `/healthz`, `/readyz` and `/metrics`. Not the
+        /// app's, and **not one to publish**: leave it out of the Service, the target group or
+        /// the upstream, and let only the supervisor and whatever scrapes it reach it. Keeping it
+        /// off the app's port is also what keeps that port's four endpoints four.
         #[arg(long, default_value_t = 9787)]
         admin_port: u16,
         /// The address the probe listener binds. Every interface, because a supervisor probes
@@ -196,6 +203,23 @@ pub enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 5)]
         drain_seconds: u64,
         #[command(flatten)]
+        snapshots: SnapshotsArgs,
+        /// Seconds to wait at start-up for a worker to publish what this app cannot start without.
+        ///
+        /// Meanwhile `/healthz` answers `200` and `/readyz` `503`, naming the sources waited for,
+        /// so a supervisor neither kills this replica nor sends it anybody. Past it the command
+        /// fails and says why each was not there. A source that declares its columns and has a
+        /// `refresh_secs` is not waited for: its panes say that it has not been loaded, and fill
+        /// when it is published. A store that cannot be used at all, a bucket that does not exist
+        /// or a key it does not know, is an error at once. `0` looks once and does not wait.
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 120,
+            requires = "snapshots"
+        )]
+        snapshots_wait_seconds: u64,
+        #[command(flatten)]
         liveness: LivenessArgs,
         #[command(flatten)]
         auth: AuthArgs,
@@ -216,8 +240,8 @@ pub enum Command {
         /// not move.
         #[arg(long)]
         force: bool,
-        /// Keep re-reading every this many seconds, printing a line per pass, until
-        /// interrupted.
+        /// Keep re-reading every this many seconds until interrupted, printing each pass that
+        /// found something moved.
         ///
         /// Without it the command reads once — and on a freshly compiled app that is
         /// *always* the unchanged case, because compiling it read the sources a moment ago.
@@ -298,10 +322,103 @@ pub enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 5)]
         drain_seconds: u64,
         #[command(flatten)]
+        snapshots: SnapshotsArgs,
+        #[command(flatten)]
         liveness: LivenessArgs,
         #[command(flatten)]
         auth: AuthArgs,
     },
+
+    /// Pull the sources of apps into a store of snapshots, on their schedules, so that the
+    /// replicas serving them do not read the origins.
+    ///
+    /// Every `http`, `sql` and `bucket` source of the manifests is read every `refresh_secs`,
+    /// viewers or none, and published when its rows have changed. `dagpane serve` and `dagpane
+    /// host`, given the same manifests and the same `--snapshots`, show what was published: an
+    /// origin is asked once an interval however many replicas there are, and they need none of
+    /// its credentials. A source several apps have is read once, as often as the most impatient
+    /// of them asks. Files are not pulled: they are read by whoever serves the app.
+    ///
+    /// **Start as many as you like.** Workers given the same sources and the same store share
+    /// them out by themselves, with no leader and nothing to configure. One that is stopped is
+    /// replaced within 15 seconds, one that is killed within a minute.
+    ///
+    /// **The apps are not compiled**, only their sources: a cell that does not work, or a pane
+    /// over a column that is not there, is not noticed here. `dagpane check` finds it, before the
+    /// manifest is deployed.
+    ///
+    /// `/healthz` on the admin port says which worker holds each source, and which directory of the
+    /// store it is in. `/readyz` answers `200` once every source has rows in the store, so a
+    /// rollout does not go on past a query that has never worked. A store or an origin that does
+    /// not answer is tried again, for as long as it takes. Exits `0` on `SIGTERM` or `SIGINT`, and
+    /// `1` at once for a manifest named here that is not good or a `--snapshots` that is no store.
+    Worker(WorkerArgs),
+}
+
+/// What `worker` is given. A type of its own so that the arm that runs it is one line.
+#[derive(Clone, Debug, clap::Args)]
+pub struct WorkerArgs {
+    /// The app manifests, and directories of `*.toml` manifests, in any mixture.
+    ///
+    /// A manifest named by itself is read once, when the worker starts. A directory is read again
+    /// every 15 seconds: a manifest added to it is pulled for, one taken away is not, and one that
+    /// no longer parses goes on as it last was, and is reported.
+    #[arg(value_name = "APP|DIR", required = true)]
+    pub apps: Vec<PathBuf>,
+    /// Where to publish: `s3://bucket/prefix`, or a directory that is there already and that
+    /// whoever serves the apps can reach too. One of them for each environment.
+    ///
+    /// Everything in it can be deleted at any time, and is read again. For a bucket the
+    /// credentials are those of where this runs, the region is `AWS_REGION`, and the endpoint, when
+    /// it is not AWS's, `AWS_ENDPOINT_URL_S3`. It takes `s3:GetObject`, `s3:PutObject` and
+    /// `s3:DeleteObject` on the prefix and `s3:ListBucket` on the bucket.
+    #[arg(long, value_name = "STORE")]
+    pub snapshots: String,
+    /// Read every source once, now, whoever else is pulling it, and exit: `1` if any failed. For a
+    /// CronJob, a CI step, or a refresh somebody is waiting for.
+    ///
+    /// It takes no share of the sources and opens no probe listener, so it can run beside the
+    /// workers that do. Nobody promises to come again, so a dashboard does not call its rows late.
+    #[arg(long)]
+    pub once: bool,
+    /// How many origins to read at once. Every one of them is held in memory while it is read, and
+    /// none between reads.
+    #[arg(long, value_name = "N", default_value_t = 4, value_parser = clap::value_parser!(u16).range(1..))]
+    pub parallel: u16,
+    /// The probe listener's port. **Not one to publish** — see `dagpane serve --help`.
+    #[arg(long, default_value_t = 9787)]
+    pub admin_port: u16,
+    /// The address the probe listener binds.
+    #[arg(long, default_value = "0.0.0.0")]
+    pub admin_bind: String,
+    /// Seconds to let the reads under way finish once told to stop. What has not finished by then
+    /// is dropped, and read again by whichever worker takes the source over. Keep it below the
+    /// time a supervisor allows before it kills.
+    #[arg(long, value_name = "SECONDS", default_value_t = 5)]
+    pub drain_seconds: u64,
+}
+
+/// Where the rows of sources that somewhere else holds come from, shared by `serve` and `host`.
+///
+/// Not `run`'s: a person at a laptop has the credentials of what they are looking at, and a store
+/// between the two would be one more thing to start.
+#[derive(Clone, Debug, clap::Args)]
+pub struct SnapshotsArgs {
+    /// Read every `http`, `sql` and `bucket` source from this store, where `dagpane worker`
+    /// publishes them, and never from its origin: a directory that both can reach, or
+    /// `s3://bucket/prefix`.
+    ///
+    /// The origins are then read once however many replicas there are, and a replica needs none of
+    /// their credentials. It looks for newer rows every 30 seconds while somebody is viewing, or
+    /// at a source's `refresh_secs` when that is less; what a page says of how old its rows are,
+    /// and whether they can still be read, is the worker's word. Files are read as always.
+    ///
+    /// For a bucket the credentials are those of where this runs, the region is `AWS_REGION`, and
+    /// the endpoint, when it is not AWS's, `AWS_ENDPOINT_URL_S3`. Nothing is written: it takes
+    /// `s3:GetObject` on the prefix, and `s3:ListBucket` on the bucket, without which S3 will not
+    /// say of an object that it is not there.
+    #[arg(long, value_name = "STORE")]
+    pub snapshots: Option<String>,
 }
 
 /// What keeps a connection alive and what gives up on it, shared by `run`, `serve` and `host`:
@@ -358,7 +475,7 @@ pub struct AuthArgs {
     /// The provider's JWKS document, as a FILE.
     ///
     /// Giving this turns authentication on. It is a file and not a URL on purpose: this
-    /// runtime does not make outbound requests, so there is no discovery to fail at
+    /// runtime asks nobody but the sources a manifest names, so there is no discovery to fail at
     /// start-up, nothing to redirect, and an air-gapped install works. Rotating keys is a
     /// copy and a restart.
     #[arg(long, value_name = "FILE")]

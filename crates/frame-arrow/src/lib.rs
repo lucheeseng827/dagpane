@@ -31,6 +31,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -259,6 +260,23 @@ impl Frame for ArrowFrame {
             }
             // Unreachable: `build` produces only the five above.
             other => Value::text(format!("<unsupported arrow type {other}>")),
+        }
+    }
+
+    /// Lent straight from the column's buffer, or from its dictionary.
+    fn text_at(&self, row: usize, col: usize) -> Option<Cow<'_, str>> {
+        let array = &self.columns[col];
+        if array.is_null(row) {
+            return None;
+        }
+        match array.data_type() {
+            DataType::Utf8 => Some(Cow::Borrowed(array.as_string::<i32>().value(row))),
+            DataType::Dictionary(_, _) => {
+                let dict = array.as_dictionary::<Int32Type>();
+                let key = dict.keys().value(row) as usize;
+                Some(Cow::Borrowed(dict.values().as_string::<i32>().value(key)))
+            }
+            _ => None,
         }
     }
 
@@ -646,6 +664,23 @@ mod tests {
             frame_digest(&*t),
             "reordered rows must still agree"
         );
+    }
+
+    #[test]
+    fn a_text_cell_is_lent_from_either_encoding() {
+        let columns = vec![
+            Column::int("i", vec![Some(1), Some(2)]),
+            Column::text("t", vec![Some("north".into()), None]),
+        ];
+        for encoding in [Encoding::Plain, Encoding::Dictionary] {
+            let f = ArrowFrame::from_columns_with(&columns, encoding);
+            assert!(
+                matches!(f.text_at(0, 1), Some(Cow::Borrowed("north"))),
+                "{encoding:?}"
+            );
+            assert_eq!(f.text_at(1, 1), None, "{encoding:?}");
+            assert_eq!(f.text_at(0, 0), None, "an int is not text");
+        }
     }
 
     #[test]

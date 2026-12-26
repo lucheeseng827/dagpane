@@ -1,0 +1,38 @@
+{{- if .Values.metrics.prometheusRule.enabled }}
+{{- $rules := .Values.metrics.prometheusRule }}
+{{- $worker := .Values.worker }}
+{{- if or $rules.shared $worker.enabled }}
+# files/monitoring/*.yml: copies of the repository's monitoring/prometheus, since a chart can
+# read only its own files. scripts/monitoring-check.sh fails when the two differ. alerts.yml is
+# there as it is. The one about the worker names a worker, and here it is this release's, by its
+# namespace as well: a worker of the same name in another one does not hide that it is gone.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "dagpane.fullname" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    {{- with $rules.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- if $rules.shared }}
+    {{- (.Files.Get "files/monitoring/alerts.yml" | fromYaml).groups | toYaml | nindent 4 }}
+    {{- end }}
+    {{- if $worker.enabled }}
+    {{- $text := "" }}
+    {{- if $worker.schedule }}
+    {{- $here := printf "namespace=%q, cronjob=%q" .Release.Namespace (printf "%s-worker" (include "dagpane.fullname" .)) }}
+    {{- /* Longer than a run may take, by ten minutes for a pod that is slow to start. */}}
+    {{- $for := printf "for: %dm" (add (div (int $worker.scheduleTimeoutSeconds) 60) 10) }}
+    {{- $text = .Files.Get "files/monitoring/worker-cronjob.yml" | replace "namespace=\"default\", cronjob=\"dagpane-worker\"" $here | replace "for: 70m" $for }}
+    {{- else }}
+    {{- /* The job is what servicemonitor.yaml makes it: the release's name. */}}
+    {{- $here := printf "namespace=%q, job=%q" .Release.Namespace .Release.Name }}
+    {{- $text = .Files.Get "files/monitoring/worker.yml" | replace "namespace=\"\", job=\"dagpane\"" $here }}
+    {{- end }}
+    {{- ($text | fromYaml).groups | toYaml | nindent 4 }}
+    {{- end }}
+{{- end }}
+{{- end }}

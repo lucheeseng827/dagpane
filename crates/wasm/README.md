@@ -10,7 +10,7 @@ call, and answers with a `ServerMessage`.
 
 ```mermaid
 flowchart LR
-    client["src/client.html<br/>one page, one transport interface"]
+    client["the page, from dagpane-serve<br/>one transport interface"]
     serve["dagpane-serve<br/>axum · a task per connection"]
     wasm["dagpane-wasm<br/>dp_send() · one session per instance"]
     session["AppSession<br/>this viewer's values · the patch diff"]
@@ -71,13 +71,14 @@ CLI whose version has to match it.
 
 | | raw | gzipped |
 |---|---:|---:|
-| `dagpane-wasm` 0.2.0 — engine, nine verbs, expression language, manifest compiler, CSV reader | **1.32 MiB** | **365 KiB** |
+| `dagpane-wasm` — engine, nine verbs, expression language, manifest compiler, CSV and JSON readers | **1.80 MiB** | **490 KiB** |
 | DataFusion 54.1 | 27 MiB | 5.9 MiB |
 | DuckDB-Wasm `1.33.1-dev57.0` | 34.25 MB | — |
 
-`BENCHMARKS.md` has the other rows and how they were measured; its 1.10 MiB and 318 KiB for
-this crate are from 2026-09-18. The payload argument `ROADMAP.md` §4 calls false for a query
-engine is true for a thin evaluator, and this is the measurement rather than the assertion.
+The first row is this tree, and `./crates/wasm/tests/run.sh` prints it, rounded up (`gzip -9`,
+rustc 1.97.0). `BENCHMARKS.md` has the other rows and how they were measured; its 1.10 MiB and
+318 KiB for this crate are from 2026-09-18. The payload argument `ROADMAP.md` §4 calls false for a
+query engine is true for a thin evaluator, and this is the measurement rather than the assertion.
 
 ## Use it
 
@@ -93,6 +94,12 @@ app.init;                        // the `init` frame: widgets, panes, first view
 app.send({ type: "set", seq: 1, values: { floor: { kind: "float", v: 20 } } });
 ```
 
+A source is handed over as **text**: CSV, or JSON as an array of objects or one object per line.
+The module has no decompressor and no Parquet reader, so a `.gz` is decompressed before it gets
+here, and it reads no URL, database, bucket or store of snapshots. `changes`, `records`,
+`order_by` and declared columns work as they do on a server. A source is CSV or JSON by its
+`format`, or by the extension in the manifest.
+
 Or skip all of that:
 
 ```sh
@@ -101,7 +108,8 @@ cd dist && python3 -m http.server      # …or any static host
 ```
 
 which writes `index.html`, `dagpane.js`, `dagpane.wasm` and any renderer scripts, with the
-manifest and the rows inlined into the page.
+manifest and the rows inlined into the page. It reads the files as the CLI does and inlines
+their text decompressed, and refuses a Parquet source, or one that is not a file, by name.
 
 **`export` needs a module to copy, and finding one is the caller's job.** With no `--wasm` it
 looks in `target/wasm32-unknown-unknown/release/`, *relative to the current directory* — which
@@ -109,7 +117,7 @@ resolves to something only in a dagpane workspace that has just run the build ab
 installed `dagpane`, a shell below the workspace root and a `CARGO_TARGET_DIR` pointing
 elsewhere all pass `--wasm path/to/dagpane_wasm.wasm`, and the failure says which of those it
 was rather than leaving a relative path on screen. Embedding the module in the binary instead
-would cost every `dagpane` a megabyte for a command most runs never call, and would put the
+would cost every `dagpane` nearly two megabytes for a command most runs never call, and would put the
 build of this crate inside the build of the CLI that builds it.
 
 **It has to be served over `http://`.** A browser gives every `file://` document its own
@@ -170,8 +178,8 @@ own pass — a heavier pipeline needs more wire before the trade pays. `benches/
 how to get the figure for yours rather than borrowing these.
 
 **An exported app has no server, so it has none of a server's jobs.** No front door, no
-scheduled refresh, no HTTP or SQL sources, no eviction. `dagpane export` refuses a source it
-cannot inline rather than producing a bundle that breaks once opened.
+scheduled refresh, no HTTP, SQL or bucket sources, no eviction. `dagpane export` refuses a
+source it cannot inline rather than producing a bundle that breaks once opened.
 
 ## Testing
 

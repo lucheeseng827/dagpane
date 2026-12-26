@@ -1,0 +1,24 @@
+{{- if .Values.metrics.serviceMonitor.enabled }}
+# Both admin Services of the release: the replicas' and the workers', pods that are not ready
+# included. The app's Service has the same labels and no port named admin, so it brings no target.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "dagpane.fullname" . }}
+  labels:
+    {{- include "dagpane.labels" . | nindent 4 }}
+    {{- with .Values.metrics.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  # `job` becomes the release's name, for replicas and workers alike. The alerts and the
+  # dashboard tell deployments apart by it, and the two roles by dagpane_build_info.
+  jobLabel: app.kubernetes.io/instance
+  selector:
+    matchLabels:
+      {{- include "dagpane.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: admin
+      path: /metrics
+      interval: {{ .Values.metrics.serviceMonitor.interval }}
+{{- end }}

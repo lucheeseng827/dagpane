@@ -1,16 +1,17 @@
 //! `dagpane` — the binary.
 //!
-//! Eight commands, and the ordering between them is deliberate. `check` and `graph` answer
+//! Nine commands, and the ordering between them is deliberate. `check` and `graph` answer
 //! questions about an app that has not run. `explain` answers the one question this project
 //! exists to answer, in a terminal, with no browser in the loop. `refresh` answers the same
 //! question about *data* moving rather than a control. `export` writes the app out with no
 //! server at all.
 //!
-//! The last three are one app deployed three ways, and they are separate commands because
+//! The next three are one app deployed three ways, and they are separate commands because
 //! their defaults disagree about everything: `run` is the demo — loopback, a printed URL, and
 //! a person to stop it; `serve` is one replica of however many — every interface, probes on a
 //! listener of their own, and a drain that goes unready before it stops accepting; `host` is a
-//! directory of apps on one port, routed by the `Host` header.
+//! directory of apps on one port, routed by the `Host` header. `worker` serves nobody: it reads
+//! what the others show, so that however many of them there are, each origin is read once.
 //!
 //! Nothing is decided in this crate: it parses arguments, calls `dagpane-app`, and formats.
 //! A number printed here is a number some test in `dagpane-core` already asserted.
@@ -26,7 +27,9 @@ mod graph;
 mod new;
 mod origin;
 mod refresh;
+mod snapshots;
 mod watch;
+mod worker;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -34,8 +37,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use dagpane_app::view::PaneKind;
 use dagpane_app::App;
 use dagpane_host::{AppId, Budget, DirAppSource, Domain, Host};
+use dagpane_serve::metrics::{Metrics, Role};
+use dagpane_serve::warn_line;
 
 use crate::args::{Cli, Command, LivenessArgs};
 
@@ -203,6 +209,19 @@ fn would_collide(a: std::net::SocketAddr, b: std::net::SocketAddr) -> bool {
     a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified()
 }
 
+/// Where to listen, from the value of `--bind`, `--admin-bind` or `--host` and its port.
+///
+/// An IPv6 address is taken as it is written everywhere else, `::1`, and in the brackets that a
+/// port after it asks for, `[::1]`.
+fn address(ip: &str, port: u16) -> Result<std::net::SocketAddr, String> {
+    if let Ok(ip) = ip.parse::<std::net::IpAddr>() {
+        return Ok(std::net::SocketAddr::new(ip, port));
+    }
+    let both = format!("{ip}:{port}");
+    both.parse()
+        .map_err(|e| format!("{both} is not an address to bind: {e}"))
+}
+
 /// The app's listener and the probes', both bound, or the address that could not be.
 ///
 /// A listener on a fixed port is bound first. Port 0 takes whatever free port the kernel picks,
@@ -342,10 +361,23 @@ fn domain_collisions(domains: &[Domain], apps: &[AppId], dir: &Path) -> Vec<Stri
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let cli = Cli::parse();
+    // These run for as long as they are let, and not for less because nobody reads their log.
+    let serves = matches!(
+        cli.command,
+        Command::Run { .. } | Command::Serve { .. } | Command::Host { .. } | Command::Worker(_)
+    );
+    if serves {
+        dagpane_serve::log_panics("dagpane");
+    }
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("dagpane: {message}");
+            let line = format!("dagpane: {message}");
+            match serves {
+                true => dagpane_serve::last_line(&line),
+                false => eprintln!("{line}"),
+            }
             ExitCode::FAILURE
         }
     }
@@ -353,8 +385,16 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::New { dir, from, title } => {
-            println!("{}", new::run(&dir, &from, title.as_deref())?);
+        Command::New {
+            dir,
+            from,
+            title,
+            records,
+        } => {
+            println!(
+                "{}",
+                new::run(&dir, &from, title.as_deref(), records.as_deref())?
+            );
             Ok(())
         }
         Command::Check { app, embed_lock } => {
@@ -462,6 +502,27 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             report_placement(&compiled);
+            // A lock keeps rows back, and these are in the manifest and not in any row.
+            for pane in compiled.panes.iter().filter(|_| !embed_lock.is_empty()) {
+                let PaneKind::Chart { chart } = &pane.kind else {
+                    continue;
+                };
+                let written = [
+                    ("order", chart.order.is_some()),
+                    ("totals", chart.totals.is_some()),
+                    ("series", chart.series.is_some()),
+                    ("marks", chart.marks.is_some()),
+                ];
+                let keys: Vec<&str> = written.iter().filter(|w| w.1).map(|w| w.0).collect();
+                if !keys.is_empty() {
+                    println!(
+                        "  note: the names in `{}` of pane `{}` are sent to every holder of an \
+                         embed, whatever it is locked to",
+                        keys.join("`, `"),
+                        pane.id
+                    );
+                }
+            }
             let mut unprotected = Vec::new();
             // Each lock once, in the order given: a lock named twice is one lock.
             let mut checked_locks = std::collections::BTreeSet::new();
@@ -502,7 +563,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
 
         Command::Graph { app, format } => {
-            let compiled = load(&app)?;
+            let compiled = load(&app, |line| eprintln!("{line}"))?;
             print!("{}", graph::render(&compiled, format));
             Ok(())
         }
@@ -514,7 +575,7 @@ fn run(cli: Cli) -> Result<(), String> {
             replace_source,
             json,
         } => {
-            let compiled = Arc::new(load(&app)?);
+            let compiled = Arc::new(load(&app, |line| eprintln!("{line}"))?);
             let report = explain::run(
                 compiled,
                 &set,
@@ -564,10 +625,8 @@ fn run(cli: Cli) -> Result<(), String> {
             // Under `--watch`, how the files looked *before* the compile: a save made while it
             // runs is then a change from this, and reloads, rather than the starting point.
             let before = watch.then(|| watch::before(&app));
-            let compiled = Arc::new(load(&app)?);
-            let addr: std::net::SocketAddr = format!("{host}:{port}")
-                .parse()
-                .map_err(|e| format!("{host}:{port} is not an address to bind: {e}"))?;
+            let compiled = Arc::new(load(&app, warn_line)?);
+            let addr = address(&host, port)?;
 
             let door = auth::front_door(&auth_args, false)?;
             auth::describe(door.as_deref());
@@ -601,7 +660,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|e| format!("{addr}: {e}"))?;
                 let bound = listener.local_addr().map_err(|e| e.to_string())?;
                 if let Some(warning) = auth::open_warning(bound, door.as_deref(), "this app") {
-                    eprintln!("{warning}");
+                    warn_line(&warning);
                 }
                 println!("dagpane: http://{bound}");
                 if let Some(before) = before {
@@ -630,6 +689,8 @@ fn run(cli: Cli) -> Result<(), String> {
             admin_bind,
             origins,
             drain_seconds,
+            snapshots,
+            snapshots_wait_seconds,
             liveness: liveness_args,
             auth: auth_args,
         } => {
@@ -641,18 +702,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 std::fs::read_to_string(&app).map_err(|e| format!("{}: {e}", app.display()))?;
             let manifest = dagpane_app::manifest::parse(&text)
                 .map_err(|e| format!("{}: {e}", app.display()))?;
-            let base = app.parent().unwrap_or(Path::new("."));
-            let compiled = Arc::new(
-                dagpane_app::compile(&manifest, base)
-                    .map_err(|e| format!("{}: {e}", app.display()))?,
-            );
+            // With `--snapshots` there may be nothing to compile it from yet: see `snapshots`.
+            let compiled = match &snapshots.snapshots {
+                Some(_) => None,
+                None => {
+                    let base = app.parent().unwrap_or(Path::new("."));
+                    let compiled = dagpane_app::compile(&manifest, base)
+                        .map_err(|e| format!("{}: {e}", app.display()))?;
+                    Some(Arc::new(compiled))
+                }
+            };
 
-            let addr: std::net::SocketAddr = format!("{bind}:{port}")
-                .parse()
-                .map_err(|e| format!("{bind}:{port} is not an address to bind: {e}"))?;
-            let admin_addr: std::net::SocketAddr = format!("{admin_bind}:{admin_port}")
-                .parse()
-                .map_err(|e| format!("{admin_bind}:{admin_port} is not an address to bind: {e}"))?;
+            let addr = address(&bind, port)?;
+            let admin_addr = address(&admin_bind, admin_port)?;
             if would_collide(addr, admin_addr) {
                 return Err(format!(
                     "the app would bind {addr} and the probes {admin_addr}, which cannot both \
@@ -677,36 +739,38 @@ fn run(cli: Cli) -> Result<(), String> {
             auth::describe(door.as_deref());
 
             let liveness = liveness_args.liveness();
+            let drain = Duration::from_secs(drain_seconds);
+
+            let Some(compiled) = compiled else {
+                let store = snapshots.snapshots.unwrap_or_default();
+                return snapshots::serve(
+                    &store,
+                    snapshots::Replica {
+                        path: app,
+                        text,
+                        manifest,
+                        app_name,
+                        addr,
+                        admin_addr,
+                        origins,
+                        door,
+                        liveness,
+                        drain,
+                        wait: Duration::from_secs(snapshots_wait_seconds),
+                    },
+                );
+            };
 
             let identity = dagpane_serve::Identity::of(&app_name, &text, &compiled);
             println!(
                 "dagpane: {} — {} cells, {} panes",
                 compiled.title, identity.cells, identity.panes
             );
-            // The line a rollout greps. Two digests across a fleet is a rollout that half
-            // happened: two apps under one name, with no symptom but viewers disagreeing.
-            println!(
-                "dagpane: manifest  {} — every replica of this app must report this digest",
-                identity.fingerprint
-            );
-            println!(
-                "dagpane: drain     {drain_seconds}s unready before the listener closes; \
-                 SIGTERM and SIGINT both take that path"
-            );
-            describe_liveness(&liveness);
-            match origins.is_empty() {
-                // The warning comes once the address is bound, and names it.
-                true if !addr.ip().is_loopback() => {
-                    println!("dagpane: origins   the bound address — see the warning below")
-                }
-                true => println!("dagpane: origins   the bound address"),
-                false => println!("dagpane: origins   {}", origins.join(", ")),
-            }
+            describe_replica(&identity.fingerprint, drain, &liveness, &origins, addr);
 
-            let lifecycle = Arc::new(dagpane_serve::Lifecycle::new(
-                identity,
-                Duration::from_secs(drain_seconds),
-            ));
+            let lifecycle = Arc::new(
+                dagpane_serve::Lifecycle::new(identity, drain).with_metrics(metrics(Role::Serve)),
+            );
 
             let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -720,18 +784,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 let (listener, admin) = bind_both(addr, admin_addr).await?;
                 let bound = listener.local_addr().map_err(|e| e.to_string())?;
                 let admin_bound = admin.local_addr().map_err(|e| e.to_string())?;
-                let warnings = [
-                    auth::open_warning(bound, door.as_deref(), "this app"),
-                    origins_warning(bound, &origins),
-                ];
-                for warning in warnings.into_iter().flatten() {
-                    eprintln!("{warning}");
-                }
+                warn_of_reach(bound, door.as_deref(), &origins);
                 println!("dagpane: app       http://{bound}");
-                println!(
-                    "dagpane: probes    http://{admin_bound}/healthz, /readyz — do not publish \
-                     this port"
-                );
+                describe_probes(admin_bound);
                 dagpane_serve::serve_replica(
                     compiled,
                     listener,
@@ -750,7 +805,7 @@ fn run(cli: Cli) -> Result<(), String> {
             watch,
             json,
         } => {
-            let compiled = Arc::new(load(&app)?);
+            let compiled = Arc::new(load(&app, warn_line)?);
             match watch {
                 Some(secs) => refresh::watch(compiled, Duration::from_secs(secs.max(1)), json),
                 None => {
@@ -785,16 +840,13 @@ fn run(cli: Cli) -> Result<(), String> {
             admin_port,
             admin_bind,
             drain_seconds,
+            snapshots,
             liveness: liveness_args,
             auth: auth_args,
         } => {
-            let addr: std::net::SocketAddr = format!("{bind}:{port}")
-                .parse()
-                .map_err(|e| format!("{bind}:{port} is not an address to bind: {e}"))?;
+            let addr = address(&bind, port)?;
 
-            let admin_addr: std::net::SocketAddr = format!("{admin_bind}:{admin_port}")
-                .parse()
-                .map_err(|e| format!("{admin_bind}:{admin_port} is not an address to bind: {e}"))?;
+            let admin_addr = address(&admin_bind, admin_port)?;
             if would_collide(addr, admin_addr) {
                 return Err(format!(
                     "the apps would bind {addr} and the probes {admin_addr}, which cannot both \
@@ -806,6 +858,11 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if !dir.is_dir() {
                 return Err(format!("{} is not a directory", dir.display()));
+            }
+            // A directory this user may not list is not an empty one, and the image does not run
+            // as root.
+            if let Err(e) = std::fs::read_dir(&dir) {
+                return Err(format!("cannot list {}: {e}", dir.display()));
             }
             // Before anything is bound or any address printed: a domain written wrong is one no
             // request will ever match, so it is refused here rather than found as a page of 404s.
@@ -824,13 +881,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 ));
             }
             for skipped in source.skipped() {
-                eprintln!(
+                warn_line(&format!(
                     "dagpane: warning — skipping {skipped}.toml: an app name is a DNS label \
                      (lowercase letters, digits and `-`), because it is routed on"
-                );
+                ));
+            }
+            // Its address answers as one that is no app's, which says nothing of why.
+            for app in &apps {
+                let path = dir.join(format!("{app}.toml"));
+                if let Err(e) = std::fs::File::open(&path) {
+                    warn_line(&format!(
+                        "dagpane: warning — cannot read {}: {e}",
+                        path.display()
+                    ));
+                }
             }
             for warning in domain_collisions(&domains, &apps, &dir) {
-                eprintln!("{warning}");
+                warn_line(&warning);
             }
 
             let door = auth::front_door(&auth_args, true)?;
@@ -851,14 +918,18 @@ fn run(cli: Cli) -> Result<(), String> {
 
             let liveness = liveness_args.liveness();
 
-            let host = Arc::new(Host::new(source, budget).on_evict(dagpane_serve::print_eviction));
+            let host = Host::new(source.clone(), budget).on_evict(dagpane_serve::print_eviction);
+            let host = Arc::new(snapshots::hosting(host, &snapshots, &source)?);
             // The fleet describes itself PER REQUEST rather than once here: apps arrive on
             // first request and leave under budget pressure or the sweep below, so a snapshot
             // taken now would report a fleet this process stops holding within the minute.
-            let lifecycle = Arc::new(dagpane_serve::Lifecycle::describing(
-                Arc::new(dagpane_serve::Fleet::new(Arc::clone(&host))),
-                Duration::from_secs(drain_seconds),
-            ));
+            let lifecycle = Arc::new(
+                dagpane_serve::Lifecycle::describing(
+                    Arc::new(dagpane_serve::Fleet::new(Arc::clone(&host))),
+                    Duration::from_secs(drain_seconds),
+                )
+                .with_metrics(metrics(Role::Host)),
+            );
 
             describe_liveness(&liveness);
             println!(
@@ -894,10 +965,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 let admin_bound = admin.local_addr().map_err(|e| e.to_string())?;
                 if let Some(warning) = auth::open_warning(bound, door.as_deref(), "every app below")
                 {
-                    eprintln!("{warning}");
+                    warn_line(&warning);
                 }
                 if let Some(warning) = domains_warning(bound, &domains) {
-                    eprintln!("{warning}");
+                    warn_line(&warning);
                 }
                 let bound_port = bound.port();
                 for app in &apps {
@@ -906,10 +977,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     // `dagpane check` is how you find out before anybody asks.
                     println!("  http://{app}.localhost:{bound_port}/   ({app}.toml)");
                 }
-                println!(
-                    "dagpane: probes    http://{admin_bound}/healthz, /readyz — do not publish \
-                     this port"
-                );
+                describe_probes(admin_bound);
 
                 if let Some(every) = sweep {
                     tokio::spawn(dagpane_serve::sweep_idle(
@@ -923,7 +991,68 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map_err(|e| e.to_string())
             })
         }
+
+        Command::Worker(args) => worker::run(args),
     }
+}
+
+/// The start-up lines of `serve` between its app's name and its addresses: which manifest, how it
+/// stops, what it gives up on, and where a browser may open it.
+fn describe_replica(
+    fingerprint: &str,
+    drain: Duration,
+    liveness: &dagpane_serve::Liveness,
+    origins: &[String],
+    addr: std::net::SocketAddr,
+) {
+    // The line a rollout greps. Two digests across a fleet is a rollout that half
+    // happened: two apps under one name, with no symptom but viewers disagreeing.
+    println!(
+        "dagpane: manifest  {fingerprint} — every replica of this app must report this digest"
+    );
+    println!(
+        "dagpane: drain     {}s unready before the listener closes; SIGTERM and SIGINT both take \
+         that path",
+        drain.as_secs()
+    );
+    describe_liveness(liveness);
+    match origins.is_empty() {
+        // The warning comes once the address is bound, and names it.
+        true if !addr.ip().is_loopback() => {
+            println!("dagpane: origins   the bound address — see the warning below")
+        }
+        true => println!("dagpane: origins   the bound address"),
+        false => println!("dagpane: origins   {}", origins.join(", ")),
+    }
+}
+
+/// What `serve` warns of once it knows the address it has: who can open the app, and who cannot.
+fn warn_of_reach(
+    bound: std::net::SocketAddr,
+    door: Option<&dagpane_serve::Auth>,
+    origins: &[String],
+) {
+    let warnings = [
+        auth::open_warning(bound, door, "this app"),
+        origins_warning(bound, origins),
+    ];
+    for warning in warnings.into_iter().flatten() {
+        warn_line(&warning);
+    }
+}
+
+/// The start-up line for the probe listener of `serve` and `host`.
+fn describe_probes(admin_bound: std::net::SocketAddr) {
+    println!(
+        "dagpane: probes    http://{admin_bound}/healthz, /readyz, /metrics — do not publish this \
+         port"
+    );
+}
+
+/// What `/metrics` reports for this binary running as `role`. The version is this crate's, which
+/// is what `dagpane --version` prints: the figure a dashboard of a rollout counts replicas by.
+fn metrics(role: Role) -> Metrics {
+    Metrics::new(role, env!("CARGO_PKG_VERSION"))
 }
 
 /// Run a server on `runtime` to its end, and then let the runtime go without waiting on it.
@@ -1024,17 +1153,18 @@ fn compile(path: &Path) -> Result<App, String> {
     dagpane_app::load(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn load(path: &Path) -> Result<App, String> {
+/// [`compile`], and say to `warn` which sources it compiled without the rows of.
+fn load(path: &Path, warn: impl Fn(&str)) -> Result<App, String> {
     let app = compile(path)?;
     // A source compiled without rows is not an error — its declaration stands in for them and
     // its schedule will read it — but nobody should learn of it from an empty pane alone.
     for bound in &app.sources {
         if let (Some(error), Some(every)) = (&bound.unread, bound.refresh_secs) {
-            eprintln!(
+            warn(&format!(
                 "dagpane: {}: {} — {error}; its panes say so, and it is read again every {every} s",
                 path.display(),
                 bound.cell
-            );
+            ));
         }
     }
     Ok(app)
@@ -1207,6 +1337,29 @@ mod tests {
                 liveness.ping_timeout
             )
         );
+    }
+
+    #[test]
+    fn an_address_to_bind_is_taken_with_and_without_the_brackets_of_ipv6() {
+        let bound = |ip: &str| address(ip, 9787).map(|at| at.to_string());
+        for (ip, at) in [
+            ("127.0.0.1", "127.0.0.1:9787"),
+            ("0.0.0.0", "0.0.0.0:9787"),
+            ("::1", "[::1]:9787"),
+            ("[::1]", "[::1]:9787"),
+            ("::", "[::]:9787"),
+            ("2001:db8::7", "[2001:db8::7]:9787"),
+        ] {
+            assert_eq!(bound(ip).as_deref(), Ok(at), "{ip}");
+        }
+        // Neither a name, nor an address that brings a port of its own: --port says that.
+        for ip in ["localhost", "", "[::1", "127.0.0.1:80", "[::1]:80"] {
+            let refused = bound(ip).unwrap_err();
+            assert!(
+                refused.starts_with(&format!("{ip}:9787 is not an address to bind: ")),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

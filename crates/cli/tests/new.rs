@@ -25,26 +25,38 @@ fn examples() -> PathBuf {
 
 #[test]
 fn every_bundled_dataset_becomes_a_dashboard_check_passes() {
-    let mut csvs = vec![examples().join("sales.csv")];
+    let mut files = vec![examples().join("sales.csv")];
     let mut data: Vec<PathBuf> = std::fs::read_dir(examples().join("data"))
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "csv"))
         .collect();
     data.sort();
-    csvs.extend(data);
-    assert!(csvs.len() > 10, "the sweep found the datasets");
+    files.extend(data);
+    assert!(files.len() > 10, "the sweep found the datasets");
+    for extension in ["csv", "json", "ndjson"] {
+        assert!(
+            files
+                .iter()
+                .any(|f| f.extension().is_some_and(|e| e == extension)),
+            "the sweep found a .{extension}"
+        );
+    }
 
     let dir = tempfile::tempdir().unwrap();
-    for csv in &csvs {
-        let name = csv.file_stem().unwrap().to_str().unwrap();
+    for file in &files {
+        let name = file.file_stem().unwrap().to_str().unwrap();
         let app_dir = dir.path().join(name);
-        let made = dagpane(&[
+        let mut args = vec![
             "new",
             app_dir.to_str().unwrap(),
             "--from",
-            csv.to_str().unwrap(),
-        ]);
+            file.to_str().unwrap(),
+        ];
+        // An API's answer, whose rows are inside it: the one file `new` has to be told of.
+        if name == "support_tickets" {
+            args.extend(["--records", "data.tickets"]);
+        }
+        let made = dagpane(&args);
         assert!(
             made.status.success(),
             "new failed on {name}:\n{}",

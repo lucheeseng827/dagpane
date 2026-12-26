@@ -1,0 +1,130 @@
+# The charts, whose answers are written down in charts.init.json and charts.patch.json: see ../same.rs.
+#
+# What a pane sends for a chart is worked out from the rows, and this is every way of doing that
+# which two machines could do differently: ranges for a histogram, the running level of a waterfall,
+# shares, sums that go into "Other", what goes through a name of a sankey, days counted in seconds,
+# and points left out of a scatter. The numbers in rows that decide nothing are thirds and tenths.
+
+[app]
+title = "The same charts everywhere"
+
+[[source]]
+name = "rows"
+csv = "charts.csv"
+
+[[input]]
+name = "rate"
+slider = { min = 0.0, max = 5.0, step = 0.1, default = 1.1 }
+
+[[cell]]
+name = "worked"
+from = "rows"
+[[cell.step]]
+derive = { name = "v", expr = "x * $rate / 3" }
+[[cell.step]]
+derive = { name = "w", expr = "abs(x) * $rate / 7" }
+
+# Two rows are not there, so a series has a gap, and one is there with nothing in it.
+[[cell]]
+name = "holes"
+from = "worked"
+[[cell.step]]
+filter = { column = "who", op = "ne", value = "gone" }
+
+[[cell]]
+name = "level"
+from = "worked"
+[[cell.step]]
+group_by = { agg = [{ column = "v", agg = "mean", as = "m" }] }
+[[cell.step]]
+scalar = { column = "m" }
+
+[[pane]]
+id = "line"
+cell = "holes"
+chart = { kind = "line", x = "day", y = "v", by = "who", curve = "smooth" }
+
+[[pane]]
+id = "area"
+cell = "holes"
+chart = { kind = "area", x = "day", y = "w", by = "who", stack = "percent" }
+
+[[pane]]
+id = "column"
+cell = "worked"
+chart = { kind = "column", x = "day", y = ["v", "w"], stack = true, highlight = "max" }
+
+[[pane]]
+id = "bar"
+cell = "worked"
+chart = { kind = "bar", x = "name", y = "v", top = 3, prefix = "$" }
+
+[[pane]]
+id = "combo"
+cell = "worked"
+chart = { kind = "combo", x = "name", y = "v", line = "w" }
+
+[[pane]]
+id = "pie"
+cell = "worked"
+chart = { kind = "pie", x = "name", y = "w", top = 4 }
+
+[[pane]]
+id = "donut"
+cell = "worked"
+chart = { kind = "donut", x = "name", y = "w" }
+
+[[pane]]
+id = "radial"
+cell = "holes"
+chart = { kind = "radial", x = "name", y = "w", max = 30.3 }
+
+[[pane]]
+id = "gauge"
+cell = "level"
+chart = { kind = "gauge", max = 10.1, marks = [{ y = 6.6, label = "Goal" }] }
+
+[[pane]]
+id = "histogram"
+cell = "worked"
+chart = { kind = "histogram", x = "v" }
+
+[[pane]]
+id = "waterfall"
+cell = "worked"
+chart = { kind = "waterfall", x = "name", y = "v" }
+
+[[pane]]
+id = "scatter"
+cell = "worked"
+chart = { kind = "scatter", x = "v", y = "w", by = "who", size = "w", name = "name" }
+
+[[pane]]
+id = "heatmap"
+cell = "worked"
+chart = { kind = "heatmap", x = "day", by = "who", y = "v" }
+
+[[pane]]
+id = "calendar"
+cell = "worked"
+chart = { kind = "calendar", x = "day", y = "v" }
+
+[[pane]]
+id = "radar"
+cell = "worked"
+chart = { kind = "radar", x = "name", y = "w" }
+
+[[pane]]
+id = "funnel"
+cell = "worked"
+chart = { kind = "funnel", x = "name", y = "w" }
+
+[[pane]]
+id = "treemap"
+cell = "worked"
+chart = { kind = "treemap", x = "name", y = "w", by = "who" }
+
+[[pane]]
+id = "sankey"
+cell = "worked"
+chart = { kind = "sankey", x = ["who", "name"], y = "w" }

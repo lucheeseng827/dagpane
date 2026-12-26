@@ -15,8 +15,8 @@
 //! `join` — and **values** — a filter's `param`, a derived column's `$name`. A row read is
 //! *gated* by a lock when the same cell has a `filter` with `op = "eq"` on `param = <lock>` at a
 //! step after the read enters the pipeline: every row that came in through it is kept only if it
-//! matches the holder's value. Nothing else gates: a `ne`, a range or a `contains` on the lock
-//! keeps other holders' rows, and a value read is never gated — a threshold computed from every
+//! matches the holder's value. So does an `in`, for a holder who may see several. Nothing else
+//! gates: a `ne`, a range or a `contains` on the lock keeps other holders' rows, and a value read is never gated — a threshold computed from every
 //! holder's rows has already seen them, whatever is filtered after it.
 //!
 //! A pane is **protected** when no source reaches its cell along ungated reads alone. That is
@@ -76,7 +76,7 @@ struct Read {
     rows: bool,
 }
 
-/// A `filter` with `op = "eq"` against a parameter.
+/// A `filter` with `op = "eq"`, or `"in"`, against a parameter.
 #[derive(Clone, Debug)]
 struct EqFilter {
     /// Step `i` applies at `i + 1`. It restricts what entered strictly before: a join at a later
@@ -124,7 +124,7 @@ impl Flow {
                         at,
                         rows: false,
                     });
-                    if *op == Comparison::Eq {
+                    if matches!(op, Comparison::Eq | Comparison::In) {
                         filters.push(EqFilter {
                             at,
                             param: param.clone(),
@@ -137,7 +137,9 @@ impl Flow {
                     at,
                     rows: true,
                 }),
-                Step::Derive { expr, .. } => {
+                // A condition may be true of a row for more reasons than the one a lock needs, so
+                // one that reads a lock is a read of it and never the filter that holds it.
+                Step::Derive { expr, .. } | Step::Where(expr) => {
                     for param in expr.params() {
                         reads.push(Read {
                             cell: param,
@@ -372,7 +374,7 @@ impl std::error::Error for LockRefused {}
 
 /// Whether a lock may fix `lock` to `value` in `app`.
 ///
-/// Refused when a filter that keeps rows to the lock — an `eq` on it — steps aside at `value`,
+/// Refused when a filter that keeps rows to the lock — an `eq` or an `in` on it — steps aside at `value`,
 /// compared exactly as the filter compares it when it runs: by `Value`'s own equality, with no
 /// conversion, so `Int 1` and `Float 1.0` are different values to both. **The check a token
 /// issuer must make when it mints a token, and a runtime again when a locked session opens**,
@@ -416,8 +418,8 @@ pub fn admits(app: &App, lock: &str, value: &Value) -> Result<(), LockRefused> {
 }
 
 /// A control's value as a manifest writes it: text quoted, numbers bare. A `skip_when` is a
-/// scalar — the manifest refuses an array or a table there — but every kind is named, so a new
-/// one has to be given words before it can reach a message.
+/// scalar, or the empty list an `in` skips at, and a lock may be any list; every kind is named, so
+/// a new one has to be given words before it can reach a message.
 pub fn written(value: &Value) -> String {
     match value {
         Value::Text { v } => format!("{v:?}"),
@@ -425,7 +427,10 @@ pub fn written(value: &Value) -> String {
         Value::Float { v } => v.to_string(),
         Value::Bool { v } => v.to_string(),
         Value::Null => "null".to_string(),
-        Value::List { .. } => "a list".to_string(),
+        Value::List { v } => {
+            let items: Vec<String> = v.iter().map(written).collect();
+            format!("[{}]", items.join(", "))
+        }
         Value::Frame { .. } => "a table".to_string(),
     }
 }

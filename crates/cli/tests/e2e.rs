@@ -56,6 +56,28 @@ fn check_reports_a_broken_app_and_exits_non_zero() {
     assert!(err.contains("`ghost`"), "{err}");
 }
 
+/// The image does not run as root, so a directory only root may list is an ordinary mistake.
+#[cfg(unix)]
+#[test]
+fn a_directory_host_may_not_list_is_not_called_an_empty_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |mode| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode));
+    mode(0o000).unwrap();
+    // Root lists it all the same, and is told the truth: it is empty.
+    let listed = std::fs::read_dir(dir.path()).is_ok();
+    let out = dagpane(&["host", dir.path().to_str().unwrap()]);
+    mode(0o700).unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    let says = if listed {
+        "holds no app"
+    } else {
+        "cannot list"
+    };
+    assert!(said.contains(says), "{said}");
+}
+
 #[test]
 fn check_says_what_a_declaration_refuses_and_fails_on_data_that_breaks_it() {
     let dir =
@@ -367,6 +389,45 @@ fn an_embed_lock_every_pane_passes_through_is_said_and_passes() {
     );
 }
 
+/// The rows of other customers are kept back and the names an author wrote are not, so the check
+/// that a page is fit for one customer says which those are.
+#[test]
+fn an_embed_lock_says_which_names_in_a_chart_it_does_not_keep_back() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("sales.csv"),
+        "region,amount\nnorth,10\nsouth,20\n",
+    )
+    .unwrap();
+    let path = dir.path().join("app.toml");
+    let app = "[app]\ntitle = \"Locked\"\n[[source]]\nname = \"sales\"\ncsv = \"sales.csv\"\n\
+               [[input]]\nname = \"region\"\ntext = { default = \"north\" }\n[[cell]]\nname = \
+               \"mine\"\nfrom = \"sales\"\n[[cell.step]]\nfilter = { column = \"region\", op = \
+               \"eq\", param = \"region\" }\n[[pane]]\ncell = \"mine\"\n";
+    let said = |chart: &str, locked: &[&str]| {
+        std::fs::write(&path, format!("{app}chart = {{ {chart} }}\n")).unwrap();
+        let out = dagpane(&[&["check", path.to_str().unwrap()], locked].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout(&out)
+    };
+    let lock = ["--embed-lock", "region"];
+    let plain = r#"kind = "bar", x = "region", y = "amount""#;
+    let named =
+        format!(r#"{plain}, order = ["south"], marks = [{{ x = "north", label = "Acme" }}]"#);
+    let note =
+        "  note: the names in `order`, `marks` of pane `mine` are sent to every holder of an \
+                embed, whatever it is locked to\n";
+    assert!(said(&named, &lock).contains(note));
+    assert!(!said(&named, &[]).contains("note:"));
+    let bridge = r#"kind = "waterfall", x = "region", y = "amount", totals = ["south"]"#;
+    assert!(said(bridge, &lock).contains("  note: the names in `totals` of pane `mine` are sent"));
+    assert!(!said(plain, &lock).contains("note:"));
+}
+
 #[test]
 fn explain_prints_the_interaction_and_names_what_was_never_looked_at() {
     let out = dagpane(&[
@@ -435,6 +496,53 @@ fn explain_sets_several_inputs_in_one_pass() {
         "{text}"
     );
     assert!(text.contains("epoch 2"), "one pass, not two:\n{text}");
+}
+
+#[test]
+fn explain_takes_a_list_with_commas_between_or_as_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app.toml");
+    std::fs::write(
+        dir.path().join("sales.csv"),
+        "city,n\nOslo,1\n\"Washington, DC\",2\n,4\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &app,
+        r#"
+[app]
+title = "Cities"
+[[source]]
+name = "sales"
+csv = "sales.csv"
+[[input]]
+name = "cities"
+multi_select = { options = ["Oslo", "Bergen", "Washington, DC", ""] }
+[[cell]]
+name = "picked"
+from = "sales"
+[[cell.step]]
+filter = { column = "city", op = "in", param = "cities", skip_when = [] }
+[[pane]]
+cell = "picked"
+table = {}
+"#,
+    )
+    .unwrap();
+    let set = |cities: &str| {
+        let arg = format!("cities={cities}");
+        dagpane(&["explain", app.to_str().unwrap(), "--set", &arg])
+    };
+    for good in ["Oslo,Bergen", r#"["Washington, DC", ""]"#, "Oslo"] {
+        let out = set(good);
+        assert!(
+            out.status.success(),
+            "{good}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = set("Washington, DC");
+    assert!(!out.status.success(), "a comma is between two names");
 }
 
 #[test]
@@ -614,6 +722,49 @@ fn explain_replace_source_ignores_an_added_column_and_refuses_a_dropped_one() {
         err.contains("--change-column") && err.contains("cannot be used with"),
         "{err}"
     );
+}
+
+/// A file swapped in for a feed of changes is a feed too: what the app would see of it is what it
+/// folds to, not the changes themselves.
+#[test]
+fn explain_replace_source_folds_a_feed_of_changes() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("feed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let app = dir.join("app.toml");
+    std::fs::write(
+        &app,
+        "[app]\ntitle = \"Orders\"\n\n[[source]]\nname = \"orders\"\ncsv = \"feed.csv\"\n\
+         changes = { preset = \"debezium-postgres\", key = [\"id\"] }\n\n\
+         [[cell]]\nname = \"n\"\nfrom = \"orders\"\n[[cell.step]]\ncount = true\n\n\
+         [[pane]]\ncell = \"n\"\nmetric = { label = \"Orders\" }\n",
+    )
+    .unwrap();
+    let feed = "op,source.lsn,before.id,after.id,after.amount\nc,1,,1,10\nc,2,,2,20\n";
+    std::fs::write(dir.join("feed.csv"), feed).unwrap();
+    let out = dagpane(&["check", app.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // An order that came and went leaves the rows the app holds, so nothing reruns.
+    let next = dir.join("next.csv");
+    std::fs::write(&next, format!("{feed}c,3,,3,30\nd,4,3,,\n")).unwrap();
+    let out = replace(&app, &next, true);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let same: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    std::fs::write(&next, format!("{feed}d,3,1,,\n")).unwrap();
+    let out = replace(&app, &next, true);
+    let less: serde_json::Value = serde_json::from_str(&stdout(&out)).expect("valid JSON");
+    let sent =
+        |json: &serde_json::Value| json["interaction"]["panes_sent"].as_array().map(Vec::len);
+    assert_eq!(sent(&same), Some(0), "{same}");
+    assert_eq!(sent(&less), Some(1), "{less}");
 }
 
 #[test]
@@ -821,6 +972,11 @@ fn port_in(line: &str) -> u16 {
 
 /// The status of `GET path` from what is listening on loopback at `port`, addressed to `host`.
 fn get(port: u16, host: &str, path: &str) -> u16 {
+    fetch(port, host, path).0
+}
+
+/// [`get`], and everything after the status line: the headers and the body.
+fn fetch(port: u16, host: &str, path: &str) -> (u16, String) {
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port))
         .unwrap_or_else(|e| panic!("nothing is listening on the port printed, {port}: {e}"));
     stream
@@ -831,13 +987,17 @@ fn get(port: u16, host: &str, path: &str) -> u16 {
         "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     )
     .unwrap();
+    let mut stream = BufReader::new(stream);
     let mut status = String::new();
-    BufReader::new(stream).read_line(&mut status).unwrap();
-    status
+    stream.read_line(&mut status).unwrap();
+    let code = status
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .unwrap_or_else(|| panic!("not an HTTP status line: {status:?}"))
+        .unwrap_or_else(|| panic!("not an HTTP status line: {status:?}"));
+    let mut rest = String::new();
+    stream.read_to_string(&mut rest).unwrap();
+    (code, rest)
 }
 
 #[test]
@@ -906,6 +1066,33 @@ fn host_prints_an_eviction_the_budget_or_a_redeploy_made() {
     open("second");
     let line = host.printed("dagpane: evicted second@");
     assert!(line.contains("Redeployed"), "{line}");
+}
+
+#[test]
+fn metrics_name_the_command_and_the_version_the_binary_gives() {
+    let app = example();
+    let app = app.to_str().unwrap();
+    let apps = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+    let apps = apps.to_str().unwrap();
+    let version = dagpane(&["--version"]);
+    let version = String::from_utf8(version.stdout).unwrap();
+    let version = version.trim().strip_prefix("dagpane ").unwrap();
+
+    for (role, target) in [("serve", app), ("host", apps)] {
+        let server = Serving::start(&[[role, target].as_slice(), &on("0", "0")].concat());
+        let line = server.printed("dagpane: probes ");
+        // Printed among the addresses, because it is on the listener an operator has to reach
+        // and has to keep to themselves.
+        assert!(line.contains("/metrics"), "{line}");
+        let (status, page) = fetch(port_in(&line), "prometheus", "/metrics");
+        assert_eq!(status, 200, "{role}");
+        let build = format!("dagpane_build_info{{version=\"{version}\",role=\"{role}\"}} 1\n");
+        assert!(page.contains(&build), "no {build} in:\n{page}");
+        // The name the app is known by in every label is its file's, which `serve` takes from the
+        // path it was given.
+        let rows = "dagpane_source_rows{app=\"sales\",source=\"sales\"} 600\n";
+        assert_eq!(page.contains(rows), role == "serve", "{role}:\n{page}");
+    }
 }
 
 impl Serving {

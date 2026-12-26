@@ -79,14 +79,21 @@ nothing to miss.
 
 ### 3. A `custom` pane hands over the drawing and keeps the decision
 
+> **Amended, 2026-12.** The runtime no longer stops at five drawings. A `chart` pane draws a closed
+> list of familiar kinds, and ADR-0017 says where that list ends. Everything below is still how any
+> other drawing is made.
+
 ```toml
 [app]
 renderers = ["renderers/heatmap.js"]
 
 [[pane]]
 cell = "latency_by_hour"
-custom = { renderer = "heatmap", columns = ["day", "hour", "p99"],
-           options = { low = "#f7f4ea", high = "#2f6f4f" } }
+
+[pane.custom]
+renderer = "heatmap"
+columns = ["day", "hour", "p99"]
+options = { low = "#f7f4ea", high = "#2f6f4f" }
 ```
 
 ```js

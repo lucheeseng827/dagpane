@@ -265,8 +265,8 @@ $ dagpane host /srv/apps --port 8787 --bind 127.0.0.1 --domain example.com \
     --auth-client-id <public client id>
 ```
 
-`--auth-jwks` is a **file**: a copy of the provider's JWKS document, because dagpane makes no
-outbound request — so rotating keys is a copy and a restart. Algorithms are pinned to
+`--auth-jwks` is a **file**: a copy of the provider's JWKS document, because dagpane asks the
+provider for nothing — so rotating keys is a copy and a restart. Algorithms are pinned to
 `RS256,ES256` by default. `--auth-apps-claim` names the claim that lists which apps a holder
 may open (`*` for all of them), and `--auth-any-app` lets any valid token open any app instead;
 one of the two is required, and with neither `dagpane host` refuses to start, because both
@@ -312,10 +312,11 @@ Whichever you pick, do not leave both off.
 network or firewall rule when they do not. The `--bind` warning dagpane prints is the reminder.
 That goes for `dagpane host`'s probe listener too, which `--bind` does not move: it binds every
 interface by default (`--admin-bind 0.0.0.0`, port 9787), the commands on this page included,
-and checks no `Host`, so a page whose name rebinds to the machine can read `/healthz` there —
-the resident apps' names, their manifest digests, byte and session counts, though no pane data.
-Keep that port where the supervisor reaches it and no browser does; `--admin-bind 127.0.0.1`
-keeps it from browsers on other machines, though not from one on this machine.
+and checks no `Host`, so a page whose name rebinds to the machine can read `/healthz` and
+`/metrics` there — the resident apps' names, their manifest digests, byte and session counts,
+their sources' names and when each was last read, though no pane data. Keep that port where the
+supervisor reaches it and no browser does; `--admin-bind 127.0.0.1` keeps it from browsers on
+other machines, though not from one on this machine.
 
 **Health checks go to the admin port.** Set `admin_port` so `/__edgeguard/health`, `/ready`
 and `/metrics` leave the public listener. It has no authentication of its own, so keep it on a
@@ -327,11 +328,13 @@ something trusted is in front of eggrd, or a client can spoof its own address an
 counts nothing.
 
 **Data still comes from wherever the manifest says.** A source is read by dagpane, not by the
-viewer, so its credential never reaches a browser — but the binary reads no environment
-variables, and a `sql` source's DSN, credential included, is in the manifest. Connect as a role
-that can do nothing but `select`, and guard the manifest as you would the credential;
-[OPERATIONS.md](../OPERATIONS.md) states it as a limitation. See [CUSTOMISING.md](CUSTOMISING.md) for the source forms, and
-[SECURITY.md](../SECURITY.md) for what dagpane does and does not protect.
+viewer, so its credential never reaches a browser. Keep it out of the manifest too: name the
+environment variable that holds it, as `dsn_env = "DATABASE_URL"` for a `sql` source, and set
+that for dagpane and not for eggrd. Connect as a role that can do nothing but `select`, with
+`sslmode=require` when the database is on another machine.
+[OPERATIONS.md](../OPERATIONS.md#credentials-and-the-environment) has every such key. See
+[CUSTOMISING.md](CUSTOMISING.md) for the source forms, and [SECURITY.md](../SECURITY.md) for
+what dagpane does and does not protect.
 
 **Restarting is a deploy.** `dagpane host` recompiles an app when its file changes, so
 editing a manifest on disk is the deploy; sources are read at start-up, so changing *data*

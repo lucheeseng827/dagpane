@@ -2,12 +2,16 @@
 # Drive the bundled client in a real browser.
 #
 # `cargo test -p dagpane-serve` tests the socket, and `tests/heartbeat.rs` tests the keepalive
-# on it. Neither can test the half of this that lives in `client.html` — what a *browser* does
-# when a socket closes — and until this script existed nothing in the repository had ever
-# executed that code. The static check in `lib.rs` greps the file; it does not run it.
+# on it. Neither can test the half of this that lives in the page — what a *browser* does when
+# a socket closes, or with the numbers of a chart — and until this script existed nothing in the
+# repository had ever executed that code. The static check in `lib.rs` greps it; it does not run
+# it.
 #
-# What this asserts is the property a rolling update turns on: a viewer whose replica goes
-# away gets their page back without touching it. See the header of `reconnect.mjs`.
+# What this asserts, in three parts:
+#   reconnect.mjs    the property a rolling update turns on: a viewer whose replica goes away
+#                    gets their page back without touching it
+#   charts_unit.mjs  the arithmetic under the charts, which needs no browser
+#   charts.mjs       the charts themselves: drawn, read, refreshed, printed and broken on purpose
 #
 #   ./crates/serve/tests/run.sh
 #
@@ -21,9 +25,12 @@ cd "$HERE"
 
 command -v node >/dev/null || { echo "node is required to drive the browser" >&2; exit 1; }
 
+# Before looking for a browser, because this needs none.
+node --test crates/serve/tests/charts_unit.mjs
+
 # Find a Chromium. `DAGPANE_CHROME` wins; then the Playwright layout a CI image usually has;
 # then whatever is on PATH. Skipping rather than failing when there is none is deliberate —
-# this is the one test in the tree that needs a browser, and a contributor without one should
+# these are the only tests in the tree that need a browser, and a contributor without one should
 # still be able to run everything else and see that they did.
 CHROME="${DAGPANE_CHROME:-}"
 # Checked, not trusted: an explicit path that is not there should say so here rather than as a
@@ -34,7 +41,7 @@ if [ -n "$CHROME" ] && [ ! -x "$CHROME" ]; then
 fi
 if [ -z "$CHROME" ]; then
   for candidate in \
-    /opt/pw-browsers/chromium-*/chrome-linux/chrome \
+    /opt/pw-browsers/chromium-*/chrome-linux*/chrome \
     "$(command -v chromium || true)" \
     "$(command -v chromium-browser || true)" \
     "$(command -v google-chrome || true)"
@@ -62,11 +69,12 @@ echo "browser: $CHROME"
 TARGET="${CARGO_TARGET_DIR:-target}"
 BIN="$TARGET/release/dagpane"
 
-# ALWAYS build, never "build if missing". `client.html` is `include_str!`d into the binary, so
+# ALWAYS build, never "build if missing". The page is `include_str!`d into the binary, so
 # an existing one carries whatever the page looked like when it was compiled — and a test that
 # drives a stale page passes or fails for the wrong reason. This cost an hour: a fix to the
 # reconnect logic was tested against a binary compiled before it. Cargo is incremental; a
 # no-op build is a second.
 cargo build --release -p dagpane-cli
 
-exec node crates/serve/tests/reconnect.mjs "$BIN" "$CHROME"
+node crates/serve/tests/reconnect.mjs "$BIN" "$CHROME"
+node crates/serve/tests/charts.mjs "$BIN" "$CHROME"

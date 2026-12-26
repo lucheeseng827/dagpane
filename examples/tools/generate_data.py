@@ -594,6 +594,18 @@ def orders(rng):
     )
 
 
+def bridge(_rng):
+    """`24-chart-gallery.toml` — how one month's recurring revenue became the next one's.
+
+    Not random: the changes have to come to the last total, or the waterfall is refused.
+    """
+    start = 412_000
+    changes = [("New", 38_400), ("Upgraded", 21_700), ("Won back", 6_200),
+               ("Reduced", -12_900), ("Cancelled", -27_300)]
+    end = start + sum(amount for _, amount in changes)
+    write("bridge.csv", ["step", "amount"], [("July", start), *changes, ("August", end)])
+
+
 def main():
     """Regenerate every dataset from one seeded RNG, in a fixed order.
 
@@ -607,7 +619,7 @@ def main():
         deploys, service_slo, ci_builds, nodes, weekly_metrics, delivery_items, accounts,
         # Appended last on purpose: these functions share one generator, so inserting
         # anywhere above would change every file below the insertion point.
-        host_metrics, orders,
+        host_metrics, orders, bridge,
     ):
         fn(rng)
     print("done")

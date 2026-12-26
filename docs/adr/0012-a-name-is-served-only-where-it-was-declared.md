@@ -234,6 +234,11 @@ A domain written slightly wrong is a domain no request matches, and the symptom 
   page aimed at that port can read `/healthz` — app names, manifest digests, byte and session
   counts, no pane data. It is a port not to publish, and on a machine where a browser runs, no
   bind keeps it from that browser.
+
+  > **Amended, 2026-12.** `/metrics` is on that listener too (ADR-0016) and also answers any name.
+  > It adds the names of the sources that have been read, their row counts, when each was last
+  > read, and how many pages are connected — and still no pane data. The reasoning is unchanged
+  > and what it protects is worth more.
 * **A token before `GET /` compiles.** The page is where signing in starts, so it is served
   without one, and under `host` serving it opens the app — compiling it if it is not resident,
   evicting others if the budget needs the room. This decision confines that to the directory's

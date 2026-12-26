@@ -36,11 +36,15 @@
 //! once it has stayed the same for one more poll, so an editor that writes a file in several
 //! steps is compiled once, after the last.
 
+// All of it is said while the app is served.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use dagpane_app::App;
+use dagpane_serve::{print_line, warn_line};
 
 /// How often the watched files are looked at.
 const POLL: Duration = Duration::from_millis(250);
@@ -72,6 +76,14 @@ pub fn watched_files(manifest: &Path) -> Vec<PathBuf> {
         }
         if let Some(file) = &source.file {
             files.push(base.join(&file.path));
+            // A folder looks the same when a file in it is written over. One that cannot be listed
+            // is watched for when it can.
+            if let Ok(Some(folder)) = dagpane_app::manifest::folder_source(source, base) {
+                files.extend(folder.files().unwrap_or_default());
+            }
+        }
+        if let Some(ca_file) = source.sql.as_ref().and_then(|sql| sql.ca_file.as_ref()) {
+            files.push(base.join(ca_file));
         }
     }
     files.sort();
@@ -149,28 +161,28 @@ async fn next_version(
         settling = None;
         seen = now;
         let path = manifest.clone();
-        match tokio::task::spawn_blocking(move || crate::load(&path)).await {
+        match tokio::task::spawn_blocking(move || crate::load(&path, warn_line)).await {
             Ok(Ok(app)) => {
                 if let Some((source, why)) = would_lose_rows(&current, &app) {
-                    eprintln!(
+                    warn_line(&format!(
                         "dagpane: not reloaded — source {source} could not be read ({why}), \
                          and the open pages are showing its rows"
-                    );
-                    eprintln!(
-                        "dagpane: still serving the last version that read it; save again to retry"
+                    ));
+                    warn_line(
+                        "dagpane: still serving the last version that read it; save again to retry",
                     );
                     continue;
                 }
                 return (Arc::new(app), seen);
             }
             Ok(Err(e)) => {
-                eprintln!("dagpane: not reloaded — {e}");
-                eprintln!(
-                    "dagpane: still serving the last version that compiled; save again to retry"
+                warn_line(&format!("dagpane: not reloaded — {e}"));
+                warn_line(
+                    "dagpane: still serving the last version that compiled; save again to retry",
                 );
             }
             // The compile panicked. Said, and the server keeps the version it has.
-            Err(e) => eprintln!("dagpane: not reloaded — the compile failed: {e}"),
+            Err(e) => warn_line(&format!("dagpane: not reloaded — the compile failed: {e}")),
         }
     }
 }
@@ -196,10 +208,10 @@ pub async fn serve_watching(
     });
     let mut app = first;
     let mut seen = before.0;
-    println!(
+    print_line(&format!(
         "dagpane: watching {} file(s) — save one and open pages show the new version",
         seen.len()
-    );
+    ));
     loop {
         if *stopping.borrow() {
             return Ok(());
@@ -239,12 +251,12 @@ pub async fn serve_watching(
         let why = stopped.lock().expect("one writer").take();
         match why {
             Some(Stopped::Reload(next, now)) => {
-                println!(
+                print_line(&format!(
                     "dagpane: reloaded {} — {} cells, {} panes",
                     next.title,
                     next.graph.len(),
                     next.panes.len()
-                );
+                ));
                 app = next;
                 seen = now;
             }
@@ -266,17 +278,40 @@ mod tests {
             &manifest,
             "[app]\ntitle = \"t\"\nrenderers = [\"draw.js\"]\n\n\
              [[source]]\nname = \"a\"\ncsv = \"data/a.csv\"\n\n\
-             [[source]]\nname = \"b\"\ncsv = \"data/a.csv\"\n",
+             [[source]]\nname = \"b\"\ncsv = \"data/a.csv\"\n\n\
+             [[source]]\nname = \"c\"\n\
+             sql = { dsn_env = \"DB\", query = \"select 1\", ca_file = \"ca.pem\" }\n",
         )
         .unwrap();
         assert_eq!(
             watched_files(&manifest),
             vec![
                 manifest.clone(),
+                dir.path().join("ca.pem"),
                 dir.path().join("data/a.csv"),
                 dir.path().join("draw.js"),
             ],
             "resolved against the manifest's directory, sorted, and each file once"
+        );
+    }
+
+    #[test]
+    fn a_folder_is_watched_with_every_file_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("app.toml");
+        std::fs::write(
+            &manifest,
+            "[app]\ntitle = \"t\"\n\n[[source]]\nname = \"a\"\n\
+             file = { path = \"data\", select = \"all\" }\n",
+        )
+        .unwrap();
+        let data = dir.path().join("data");
+        assert_eq!(watched_files(&manifest), [manifest.clone(), data.clone()]);
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("1.csv"), "a\n1\n").unwrap();
+        assert_eq!(
+            watched_files(&manifest),
+            [manifest.clone(), data.clone(), data.join("1.csv")]
         );
     }
 
@@ -309,9 +344,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("s.csv"), "region\nnorth\n").unwrap();
-        let read = crate::load(&manifest).unwrap();
+        let read = crate::load(&manifest, warn_line).unwrap();
         std::fs::remove_file(dir.path().join("s.csv")).unwrap();
-        let unread = crate::load(&manifest).unwrap();
+        let unread = crate::load(&manifest, warn_line).unwrap();
         assert!(unread.sources[0].unread.is_some(), "compiled without rows");
         let (source, _) = would_lose_rows(&read, &unread).expect("refused");
         assert_eq!(source, "sales");

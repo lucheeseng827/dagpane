@@ -1,0 +1,37 @@
+# One app whose source is a bucket, workers that pull it, and an S3 store with a role for each.
+origins: [https://sales.example.com]
+manifests:
+  sales.toml: |
+    [app]
+    title = "Sales"
+    [[source]]
+    name = "orders"
+    refresh_secs = 300
+    bucket = { uri = "s3://acme-lake/marts/orders/", region = "eu-west-1" }
+    [[source.column]]
+    name = "amount"
+    type = "float"
+    [[cell]]
+    name = "orders_shown"
+    from = "orders"
+    [[cell.step]]
+    limit = 10
+    [[pane]]
+    cell = "orders_shown"
+    table = { max_rows = 10 }
+env:
+  - { name: LAKE_TOKEN, valueFrom: { secretKeyRef: { name: lake, key: token } } }
+envFrom: [{ secretRef: { name: warehouse } }]
+extraArgs: ["--heartbeat-seconds", "20"]
+snapshots:
+  store: s3://acme-dagpane/prod
+  env:
+    - { name: AWS_REGION, value: eu-west-1 }
+serviceAccount:
+  annotations: { eks.amazonaws.com/role-arn: "arn:aws:iam::111122223333:role/dagpane-replica" }
+worker:
+  enabled: true
+  replicas: 2
+  parallel: 2
+  serviceAccount:
+    annotations: { eks.amazonaws.com/role-arn: "arn:aws:iam::111122223333:role/dagpane-worker" }

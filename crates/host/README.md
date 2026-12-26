@@ -124,6 +124,11 @@ they are not in it — for the reason the crate exists: the sources are what a s
 adds and a second *viewer* does not, so they are what a budget over apps can honestly be
 written in. Nothing here predicts RSS from it.
 
+It does include what a source keeps beside its rows. A `bucket` source with `select = "all"` holds
+the objects it fetched, so that a refresh fetches only new ones, and they are the app's as much as
+the rows are. Rows read from a store of snapshots count like any others, and there the objects are
+the worker's and not this process's.
+
 | `EvictReason` | when |
 |---|---|
 | `Redeployed` | a new manifest was published for this app. The old key goes immediately and is not left to be found. |
@@ -238,6 +243,15 @@ has no slot to replace, and the answer is still what those viewers' leases need:
 `SessionLease::rebase` moves a lease's baseline onto the new rows, without which every viewer
 would be billed for the refreshed table as though it were theirs. When to read is not this
 crate's question — it has no clock — and `crates/serve` asks it. `tests/refresh.rs`.
+
+## Rows somebody else has read
+
+With the feature `snapshots`, `Host::with_snapshots` takes a store that `dagpane worker` publishes to,
+and every `http`, `sql` and `bucket` source of every app is read from there and never from where its
+manifest says. An app over a source that nobody has published yet is not compiled, and is not a
+failure either: `open` answers `HostError::Unpublished` with the source and the reason, the next
+`open` looks again, and the other apps are served meanwhile. `dagpane host --snapshots` turns it into
+a `503` that asks again by itself. The host itself waits for nothing. `tests/published.rs`.
 
 ## Deliberately absent
 

@@ -48,6 +48,23 @@ pub enum ClientMessage {
         /// the state and the session's disagreeing.
         values: std::collections::BTreeMap<String, dagpane_core::Value>,
     },
+    /// Show me one table pane this way: in this order, these words searched for, from this row.
+    ///
+    /// Answered with a [`ServerMessage::Patch`] holding that pane, and nothing runs for it: the
+    /// rows are the ones its cell already holds. It is the whole of what the viewer is looking at
+    /// and not a change to it, so sending it twice is sending it once.
+    ///
+    /// Kept with the connection like everything a viewer has set. A page says it again after it
+    /// reconnects.
+    Browse {
+        /// The client's counter, as in a `Set`.
+        seq: u64,
+        /// The pane's id.
+        pane: String,
+        /// How to look at it.
+        #[serde(flatten)]
+        how: crate::table::Browse,
+    },
     /// Send me the current state of everything. Costs a graph walk and no recomputation,
     /// because every cell reuses.
     ///
@@ -77,8 +94,8 @@ pub enum ServerMessage {
         /// The subtitle, omitted from the encoding when there is none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subtitle: Option<String>,
-        /// Every control, with its bounds. Sent once: they are static for the life of the
-        /// process, so no later message repeats them.
+        /// Every control, with its bounds. Sent once: only the choices a control reads from the
+        /// data move afterwards, and a [`ServerMessage::Reloaded`] carries those.
         widgets: Vec<Widget>,
         /// Every pane's definition, in display order. Also sent once, for the same reason —
         /// which is what lets a [`ServerMessage::Patch`] carry views alone.
@@ -97,9 +114,9 @@ pub enum ServerMessage {
         renderers: Vec<String>,
         /// The theme the page opens with. Omitted when the app set none, for the same
         /// byte-identical-frame reason as `renderers`. Sent once, here, and never in a patch:
-        /// how a page looks cannot move when a cell does.
+        /// how a page looks cannot move when a cell does. Boxed, like `arrangement`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        theme: Option<crate::look::Theme>,
+        theme: Option<Box<crate::look::Theme>>,
         /// The page's sections and how they are drawn. Omitted for an app with none — the
         /// byte-identical-frame rule again — and, like the theme, never in a patch.
         /// Boxed, like `client_half`: an `Init` is sent once and every other message is far
@@ -111,6 +128,12 @@ pub enum ServerMessage {
         /// `arrangement`, so the message the hot path moves is not widened to carry it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         presets: Option<Box<Vec<crate::preset::Preset>>>,
+        /// Whether the page offers a pane's rows as a CSV file: `true` everywhere, `false`
+        /// nowhere, and absent for the page's own rule, which is on its own pages and not when
+        /// it is embedded in somebody else's. A button and not a permission: the rows are the
+        /// ones the page was already sent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        download: Option<bool>,
         /// What the page needs to compile and run its own half — absent unless this app
         /// declared a placement, so an app that named none sends what it always sent.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,7 +216,7 @@ pub enum ServerMessage {
     /// Sent **unasked**, which is the whole difference from `Patch`. It answers no message, so
     /// it carries no `seq` — and a client with a `Set` in flight must go on waiting for the
     /// `Patch` that does answer it, rather than take this for the reply. It is only ever sent
-    /// with at least one pane in it: a refresh that moved nothing this viewer can see puts
+    /// with at least one pane in it, or new `options`: a refresh that moved nothing this viewer can see puts
     /// nothing on their wire, so a nightly export that produced yesterday's numbers again
     /// repaints nothing and does not even reset the stats line.
     Reloaded {
@@ -216,6 +239,11 @@ pub enum ServerMessage {
         /// empty.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         freshness: Vec<SourceFreshness>,
+        /// The choices of each control that reads them from the data and whose choices moved, by
+        /// input: all of them, not a difference. What the control is set to stays as it is, even
+        /// when it is no longer among them. Omitted from the encoding when empty.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        options: std::collections::BTreeMap<String, Vec<String>>,
     },
     /// Every pane's current view, in answer to a `Refresh`.
     ///
@@ -580,6 +608,16 @@ impl PassStats {
             changed: trace.changed(),
             untouched: trace.untouched(),
             micros: None,
+        }
+    }
+
+    /// What an answer that ran no pass carries: where the session stands, and no counts, since
+    /// nothing was counted.
+    pub fn idle(session: &dagpane_core::Session) -> PassStats {
+        PassStats {
+            epoch: session.epoch(),
+            total_cells: session.graph().len(),
+            ..PassStats::default()
         }
     }
 

@@ -21,6 +21,8 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
+import { chromium, devtools, running } from "./chromium.mjs";
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MANIFEST = join(HERE, "../../../examples/sales.toml");
 const DAGPANE = process.argv[2];
@@ -69,8 +71,8 @@ async function startServer() {
 
   server = spawn(DAGPANE, ["run", MANIFEST, "--port", String(APP_PORT)], { stdio: "ignore" });
   for (let i = 0; i < 200; i++) {
-    if (server.exitCode !== null) {
-      throw new Error(`the server exited with ${server.exitCode} instead of serving`);
+    if (!running(server)) {
+      throw new Error(`the server exited with ${server.exitCode ?? server.signalCode} instead of serving`);
     }
     try {
       const r = await fetch(`http://127.0.0.1:${APP_PORT}/`);
@@ -84,8 +86,10 @@ async function startServer() {
 async function stopServer() {
   if (!server) return;
   const dead = new Promise((r) => server.once("exit", r));
-  server.kill("SIGKILL");     // abrupt on purpose: a reclaimed spot instance is not graceful
-  await dead;
+  if (running(server)) {
+    server.kill("SIGKILL");   // abrupt on purpose: a reclaimed spot instance is not graceful
+    await dead;
+  }
   server = null;
   // And make sure the port is actually free, or the "restart" would race the old listener.
   for (let i = 0; i < 100; i++) {
@@ -112,28 +116,13 @@ async function stopServerGracefully() {
 
 // ── the browser ──────────────────────────────────────────────────────────────────────────
 
-const browser = spawn(CHROME, [
-  "--headless=new", `--remote-debugging-port=${CDP_PORT}`, "--no-sandbox",
-  "--disable-gpu", "--disable-dev-shm-usage", "about:blank",
-], { stdio: "ignore" });
+const { browser, opened } = chromium(CHROME, [`--remote-debugging-port=${CDP_PORT}`, "about:blank"], async () => {
+  try { return (await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json()).webSocketDebuggerUrl; }
+  catch { return null; /* not listening yet */ }
+});
 
-async function debuggerUrl() {
-  for (let i = 0; i < 200; i++) {
-    try { return (await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/version`)).json()).webSocketDebuggerUrl; }
-    catch { await sleep(100); }
-  }
-  throw new Error("chromium never opened its debug port");
-}
-
-let ws, nextId = 0, sessionId;
-const pending = new Map();
-function call(method, params = {}) {
-  return new Promise((res, rej) => {
-    const id = ++nextId;
-    pending.set(id, (m) => (m.error ? rej(new Error(`${method}: ${m.error.message}`)) : res(m.result)));
-    ws.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
-  });
-}
+let tools = null;
+const call = (...what) => tools.call(...what);
 
 async function evaluate(expression) {
   const r = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
@@ -172,15 +161,9 @@ const BANNER = "(() => { const b = document.getElementById('offline'); " +
 
 async function main() {
   await startServer();
-  const url = await debuggerUrl();
-  ws = new WebSocket(url);
-  await new Promise((r) => ws.addEventListener("open", r, { once: true }));
-  ws.addEventListener("message", (e) => {
-    const m = JSON.parse(e.data);
-    if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
-  });
+  tools = await devtools(await opened(), () => {});
   const { targetId } = await call("Target.createTarget", { url: "about:blank" });
-  ({ sessionId } = await call("Target.attachToTarget", { targetId, flatten: true }));
+  tools.call.session = (await call("Target.attachToTarget", { targetId, flatten: true })).sessionId;
   // Every close code the page's sockets see, recorded beside the page rather than in it: the
   // code is the one thing a browser reports about a close, and the page keeps its socket to
   // itself.
@@ -633,7 +616,7 @@ try {
 } catch (e) {
   bad("the test itself", e.message);
 } finally {
-  try { ws?.close(); } catch { /* already gone */ }
+  tools?.close();
   browser.kill();
   await stopServer();
 }

@@ -1,0 +1,146 @@
+# dagpane on one machine: a page, and a worker that pulls its data.
+#
+#   docker compose up -d                          http://localhost:8787
+#   docker compose --profile monitoring up -d     and Grafana at http://localhost:3000
+#
+# README.md beside this file says what each part is for and how to put your own app in.
+name: dagpane
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+x-dagpane: &dagpane
+  <<: *hardened
+  # Always the version in this repository's Cargo.toml: scripts/compose-check.sh fails when it
+  # is not. `docker build -t dagpane .` two directories up, and DAGPANE_IMAGE=dagpane, runs a
+  # checkout instead.
+  image: ${DAGPANE_IMAGE:-docker.io/mancube/dagpane:0.5.0}
+  mem_limit: 512m
+  pids_limit: 256
+
+services:
+  # The page. It holds no credentials and never asks a source: it reads what the worker
+  # published. It cannot write there, either. A source with no `[[source.column]]` in the
+  # manifest is waited for, two minutes at most; then this exits, says so and starts again.
+  serve:
+    <<: *dagpane
+    command:
+      - serve
+      - /etc/dagpane/app.toml
+      # The address people type, exactly. From any other the page loads and its controls do
+      # nothing.
+      - --origin
+      - ${DAGPANE_ORIGIN:-http://localhost:8787}
+      - --snapshots
+      - /var/lib/dagpane/snapshots
+    ports:
+      # On this machine only, because nothing here asks people who they are. Put a proxy with
+      # TLS and sign-in in front, or see --auth-jwks, before this is 0.0.0.0.
+      - "${DAGPANE_BIND:-127.0.0.1}:8787:8787"
+      # Health and metrics. They have no sign-in and name your sources: never another address.
+      - "127.0.0.1:9787:9787"
+    volumes:
+      - ./app:/etc/dagpane:ro
+      - snapshots:/var/lib/dagpane/snapshots:ro
+    # Longer than the 5 s it goes on serving after the signal, and the 2 s it takes to close.
+    stop_grace_period: 15s
+    depends_on: [worker]
+
+  # Pulls the http, sql and bucket sources of the same manifest on their refresh_secs, whether
+  # or not anybody is looking, and publishes each as a snapshot. A second one would share the
+  # sources with it: `--scale worker=2`, once the port below is gone.
+  worker:
+    <<: *dagpane
+    command:
+      - worker
+      - /etc/dagpane/app.toml
+      - --snapshots
+      - /var/lib/dagpane/snapshots
+      - --drain-seconds
+      - "40"
+    # What the sources need to sign in goes here, by the names the manifest gives it, and not to
+    # the page:
+    # environment:
+    #   DATABASE_URL: ${DATABASE_URL}
+    ports:
+      - "127.0.0.1:9788:9787"
+    volumes:
+      - ./app:/etc/dagpane:ro
+      # A new volume is given to the user the image runs as, 65532. A directory of this machine
+      # in its place is not: `chown 65532` it first.
+      - snapshots:/var/lib/dagpane/snapshots
+    # Longer than --drain-seconds, which a pull that is under way has to finish in.
+    stop_grace_period: 60s
+    # No depends_on for the feed. A source that is not there yet is asked again in a few seconds,
+    # and a dependency on a service somebody has deleted is a file that no longer starts anything.
+
+  # Something to pull: a web server with a CSV it adds a few orders to every five seconds.
+  # Delete it, and app/app.toml with it, when you put your own app in.
+  feed:
+    <<: *hardened
+    image: docker.io/library/busybox:1.37.0
+    user: "65532:65532"
+    mem_limit: 32m
+    pids_limit: 32
+    command: [sh, /feed.sh]
+    volumes:
+      - ./feed.sh:/feed.sh:ro
+    tmpfs:
+      - /www:size=4m,uid=65532,gid=65532,mode=0755
+    stop_grace_period: 1s
+
+  # ── docker compose --profile monitoring up -d ───────────────────────────────────────────
+  prometheus:
+    <<: *hardened
+    profiles: [monitoring]
+    image: docker.io/prom/prometheus:v3.0.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    mem_limit: 512m
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../monitoring/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ../../monitoring/prometheus/worker.yml:/etc/prometheus/worker.yml:ro
+      - prometheus:/prometheus
+
+  grafana:
+    <<: *hardened
+    profiles: [monitoring]
+    image: docker.io/grafana/grafana:11.4.0
+    mem_limit: 512m
+    environment:
+      # Nobody signs in: whoever reaches the port may look, and nobody may change anything.
+      # The port is this machine's own. The password everybody knows would open the rest.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/dagpane/dashboards/dagpane.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./monitoring/grafana:/etc/grafana/provisioning:ro
+      - ../../monitoring/grafana/dashboards:/etc/dagpane/dashboards:ro
+    tmpfs:
+      # Everything it shows is in the files above, so nothing is worth keeping.
+      - /var/lib/grafana:uid=472,gid=0
+      - /tmp
+    depends_on: [prometheus]
+
+volumes:
+  # The snapshots. Deleting them loses nothing but time: the worker pulls the sources again.
+  snapshots:
+  prometheus:

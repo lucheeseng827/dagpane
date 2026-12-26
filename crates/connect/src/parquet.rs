@@ -137,6 +137,7 @@ use dagpane_core::ColumnType;
 
 pub use crate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_ROWS};
 
+use crate::calendar;
 use crate::text::shown;
 
 mod thrift;
@@ -480,12 +481,72 @@ pub(crate) fn schema_ranges<R: Ranges>(
     Ok(Plan::from_footer(footer, &parts, parts.len, limits, Layout::Columnar)?.schema())
 }
 
-fn read_columns_from<R: Ranges>(
+/// Refuse a file that has a column of one of `names`, which something other than the file says —
+/// a read of only some of its columns would never come across it. The footer says; a reader that
+/// keeps its input's end reads it from there, so this costs a request only for a footer longer
+/// than that.
+#[cfg_attr(not(feature = "bucket"), allow(dead_code))]
+pub(crate) fn refuse_columns<R: ChunkReader>(
+    input: &R,
+    len: u64,
+    limits: Limits,
+    names: &[String],
+) -> Result<(), ParquetError> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let footer = check_footer(input, len, limits.max_bytes / FOOTER_SHARE)?;
+    let meta = ParquetMetaDataReader::decode_metadata(&footer).map_err(malformed)?;
+    let fields = meta.file_metadata().schema_descr().root_schema();
+    let has = |name: &&String| {
+        fields
+            .get_fields()
+            .iter()
+            .any(|f| f.name() == name.as_str())
+    };
+    match names.iter().find(has) {
+        Some(name) => Err(ParquetError::Refused(format!(
+            "it has a column `{name}` of its own, and `partitions` makes one of that name from \
+             its key; leave it out of `partitions` to read the file's"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// How many rows a file has, as its footer says: for a read of none of its columns.
+#[cfg_attr(not(feature = "bucket"), allow(dead_code))]
+pub(crate) fn count_rows<R: ChunkReader>(
+    input: &R,
+    len: u64,
+    limits: Limits,
+) -> Result<u64, ParquetError> {
+    let footer = check_footer(input, len, limits.max_bytes / FOOTER_SHARE)?;
+    let meta = ParquetMetaDataReader::decode_metadata(&footer).map_err(malformed)?;
+    row_count(
+        meta.file_metadata().num_rows(),
+        meta.row_groups().iter().map(|rg| rg.num_rows()),
+    )
+}
+
+/// The ranges [`load_ranges`] asks for after the footer, each as its start and end: what a store
+/// can be asked for ahead of the read, several at a time. The footer is read to know them.
+#[cfg_attr(not(feature = "bucket"), allow(dead_code))]
+pub(crate) fn ranges_wanted<R: Ranges>(
     input: &R,
     len: u64,
     limits: Limits,
     columns: &[String],
-) -> Result<(Parts, Footer), ParquetError> {
+) -> Result<Vec<(u64, u64)>, ParquetError> {
+    Ok(footer_and_ranges(input, len, limits, columns)?.1)
+}
+
+/// The footer, and what to read next: the chunks of the columns named, held to the limit.
+fn footer_and_ranges<R: Ranges>(
+    input: &R,
+    len: u64,
+    limits: Limits,
+    columns: &[String],
+) -> Result<(Footer, Vec<(u64, u64)>), ParquetError> {
     let footer = Footer::read(input, len, limits, Some(columns))?;
     let ranges = footer.chunk_ranges(len)?;
     // The end of the input the reader holds counts once with a footer inside it, and beside a
@@ -510,6 +571,16 @@ fn read_columns_from<R: Ranges>(
     // Gaps read through are bytes held like any other, so they come out of what the limit has
     // left over the chunks themselves.
     let ranges = coalesce(ranges, input.gap(), limits.max_bytes - wanted);
+    Ok((footer, ranges))
+}
+
+fn read_columns_from<R: Ranges>(
+    input: &R,
+    len: u64,
+    limits: Limits,
+    columns: &[String],
+) -> Result<(Parts, Footer), ParquetError> {
+    let (footer, ranges) = footer_and_ranges(input, len, limits, columns)?;
     let mut parts = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
         parts.push((start, input.read_range(start, (end - start) as usize)?));
@@ -1933,7 +2004,7 @@ fn push_column(
                     for i in 0..n {
                         if a.is_valid(i) {
                             scratch.clear();
-                            iso_date(scratch, $days(a.value(i) as i64));
+                            calendar::iso_date(scratch, $days(a.value(i) as i64));
                             b.push_text(at, Some(scratch));
                         } else {
                             b.push_text(at, None);
@@ -1954,7 +2025,7 @@ fn push_column(
                     for i in 0..n {
                         if a.is_valid(i) {
                             scratch.clear();
-                            iso_timestamp(scratch, a.value(i), $per_sec, $digits, utc);
+                            calendar::iso_timestamp(scratch, a.value(i), $per_sec, $digits, utc);
                             b.push_text(at, Some(scratch));
                         } else {
                             b.push_text(at, None);
@@ -2023,58 +2094,6 @@ fn pow10(scale: i8) -> Pow10 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Dates as text
-// ---------------------------------------------------------------------------
-
-/// Days since 1970-01-01 to a civil date, proleptic Gregorian (Howard Hinnant's algorithm, the
-/// inverse of the `days_from_civil` the date axis parses with).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m, d)
-}
-
-fn iso_date(out: &mut String, days: i64) {
-    use std::fmt::Write;
-    let (y, m, d) = civil_from_days(days);
-    // Four digits is what the date axis parses; a year outside them is still written, and stays
-    // text.
-    let _ = if (0..=9999).contains(&y) {
-        write!(out, "{y:04}-{m:02}-{d:02}")
-    } else {
-        write!(out, "{y}-{m:02}-{d:02}")
-    };
-}
-
-fn iso_timestamp(out: &mut String, v: i64, per_sec: i64, digits: usize, utc: bool) {
-    use std::fmt::Write;
-    let secs = v.div_euclid(per_sec);
-    let frac = v.rem_euclid(per_sec);
-    iso_date(out, secs.div_euclid(86_400));
-    let sod = secs.rem_euclid(86_400);
-    let _ = write!(
-        out,
-        "T{:02}:{:02}:{:02}",
-        sod / 3_600,
-        (sod / 60) % 60,
-        sod % 60
-    );
-    if frac != 0 {
-        let _ = write!(out, ".{frac:0digits$}");
-    }
-    if utc {
-        out.push('Z');
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2113,27 +2132,27 @@ mod tests {
     #[test]
     fn dates_and_timestamps_are_iso_text() {
         let mut s = String::new();
-        iso_date(&mut s, 0);
+        calendar::iso_date(&mut s, 0);
         assert_eq!(s, "1970-01-01");
         s.clear();
-        iso_date(&mut s, 20_769); // 2026-11-12
+        calendar::iso_date(&mut s, 20_769); // 2026-11-12
         assert_eq!(s, "2026-11-12");
         s.clear();
-        iso_date(&mut s, -1);
+        calendar::iso_date(&mut s, -1);
         assert_eq!(s, "1969-12-31");
         s.clear();
-        iso_date(&mut s, 11_016); // a leap day
+        calendar::iso_date(&mut s, 11_016); // a leap day
         assert_eq!(s, "2000-02-29");
 
         s.clear();
         // 1_794_225_600 s is 2026-11-09 12:00 UTC.
-        iso_timestamp(&mut s, 1_794_225_600_000, 1_000, 3, true);
+        calendar::iso_timestamp(&mut s, 1_794_225_600_000, 1_000, 3, true);
         assert_eq!(s, "2026-11-09T12:00:00Z");
         s.clear();
-        iso_timestamp(&mut s, 1_794_225_600_123, 1_000, 3, false);
+        calendar::iso_timestamp(&mut s, 1_794_225_600_123, 1_000, 3, false);
         assert_eq!(s, "2026-11-09T12:00:00.123");
         s.clear();
-        iso_timestamp(&mut s, -1, 1, 0, true);
+        calendar::iso_timestamp(&mut s, -1, 1, 0, true);
         assert_eq!(s, "1969-12-31T23:59:59Z");
     }
 
@@ -2151,7 +2170,7 @@ mod tests {
             i64::MAX.div_euclid(86_400_000),
         ] {
             s.clear();
-            iso_date(&mut s, days);
+            calendar::iso_date(&mut s, days);
             widest_date = widest_date.max(s.len());
         }
         assert_eq!(widest_date as u64, DATE_TEXT);
@@ -2159,7 +2178,7 @@ mod tests {
         for (per_sec, digits) in [(1, 0), (1_000, 3), (1_000_000, 6), (1_000_000_000, 9)] {
             for v in [i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1] {
                 s.clear();
-                iso_timestamp(&mut s, v, per_sec, digits, true);
+                calendar::iso_timestamp(&mut s, v, per_sec, digits, true);
                 widest_stamp = widest_stamp.max(s.len());
             }
         }

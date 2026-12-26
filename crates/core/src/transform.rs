@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CellError;
 use std::sync::Arc;
 
-use crate::expr::{Expr, Row, Scope, Ty};
+use crate::expr::{Expr, Program, Row, Scope, Ty};
 use crate::frame::Frame;
 use crate::value::{Column, ColumnData, ColumnType, Value};
 
@@ -37,7 +37,7 @@ pub enum Comparison {
     /// Equal. A null is equal to nothing, itself included, so this never keeps a null row.
     Eq,
     /// Not equal — and still not true of a null, which is where SQL's three-valued logic
-    /// surprises people and why the module docs state the rule once for all seven.
+    /// surprises people and why the module docs state the rule once for all of them.
     Ne,
     /// Less than.
     Lt,
@@ -51,6 +51,19 @@ pub enum Comparison {
     /// deliberate omission rather than an oversight — it needs a locale answer this crate
     /// does not have.
     Contains,
+    /// One of a list. The right-hand side is a [`Value::List`], and an empty one keeps
+    /// nothing: whether "nothing picked" means *no rows* or *no filter* is the app's to say,
+    /// and saying it here would make a filter that can silently stop filtering.
+    In,
+    /// From one end of a range to the other, both included. The right-hand side is a
+    /// [`Value::List`] of exactly two; an end that is null or empty text is open, and a range
+    /// open at both ends keeps every row, nulls too, because it asks nothing of them.
+    ///
+    /// **A day is a whole day.** When the upper end is a calendar day (`2026-12-31`, see
+    /// [`is_day`]), a text value that starts with it is inside: `2026-12-31T17:20:00Z` sorts
+    /// after the bare day, and a report "to the 31st" that dropped the 31st would be wrong in
+    /// the way nobody checks.
+    Between,
 }
 
 impl Comparison {
@@ -68,6 +81,39 @@ impl Comparison {
             _ => false,
         }
     }
+
+    /// Whether the right-hand side is a list rather than one value.
+    pub fn takes_a_list(self) -> bool {
+        matches!(self, Comparison::In | Comparison::Between)
+    }
+}
+
+/// Whether `text` is a day of the calendar written `YYYY-MM-DD`, and nothing more.
+///
+/// What a date control accepts and what [`Comparison::Between`] reads as a whole day, decided
+/// in one place so that the two cannot disagree about the 30th of February.
+pub fn is_day(text: &str) -> bool {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let number = |at: std::ops::Range<usize>| {
+        b[at].iter().try_fold(0u32, |n, c| {
+            c.is_ascii_digit().then(|| n * 10 + u32::from(c - b'0'))
+        })
+    };
+    let (Some(year), Some(month), Some(day)) = (number(0..4), number(5..7), number(8..10)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=last).contains(&day)
 }
 
 /// Keep the rows where `column op value` holds.
@@ -78,7 +124,8 @@ pub struct Filter {
     pub column: String,
     /// The comparison.
     pub op: Comparison,
-    /// The right-hand side, compared against each element. `Int` and `Float` compare
+    /// The right-hand side, compared against each element — a [`Value::List`] for
+    /// [`Comparison::In`] and [`Comparison::Between`], one value for the rest. `Int` and `Float` compare
     /// against each other, so a slider that lands on a whole number still filters a float
     /// column; every other cross-type pairing simply never compares equal, and the filter
     /// returns no rows rather than an error. Worth knowing when a filter unexpectedly
@@ -152,8 +199,9 @@ pub(crate) fn compare_column_to(
 ///
 /// # Errors
 ///
-/// [`CellError::Failed`] if the column does not exist, or if [`Comparison::Contains`] is
-/// used with a non-text needle or against a non-text column — the two cases where the spec
+/// [`CellError::Failed`] if the column does not exist, if [`Comparison::Contains`] is used
+/// with a non-text needle or against a non-text column, or if [`Comparison::In`] or
+/// [`Comparison::Between`] is given something other than its list — the cases where the spec
 /// itself, rather than a row, is the thing that does not make sense.
 pub fn filter(table: &dyn Frame, spec: &Filter) -> Result<Arc<dyn Frame>, CellError> {
     Ok(table.take_rows(&selection(table, spec)?))
@@ -172,8 +220,8 @@ pub fn filter(table: &dyn Frame, spec: &Filter) -> Result<Arc<dyn Frame>, CellEr
 ///
 /// # Errors
 ///
-/// The same two as [`filter`]: a column that does not exist, and [`Comparison::Contains`]
-/// against anything but text.
+/// The same as [`filter`]: a column that does not exist, or a right-hand side its comparison
+/// cannot use.
 pub fn selection(table: &dyn Frame, spec: &Filter) -> Result<Vec<usize>, CellError> {
     let idx = table
         .column_index(&spec.column)
@@ -200,6 +248,12 @@ pub fn selection(table: &dyn Frame, spec: &Filter) -> Result<Vec<usize>, CellErr
             })
             .collect());
     }
+    if spec.op == Comparison::In {
+        return one_of(table, idx, &spec.value);
+    }
+    if spec.op == Comparison::Between {
+        return within(table, idx, &spec.value);
+    }
 
     Ok((0..table.rows())
         .filter(|&r| {
@@ -207,6 +261,81 @@ pub fn selection(table: &dyn Frame, spec: &Filter) -> Result<Vec<usize>, CellErr
                 .compare_to_value(r, idx, &spec.value)
                 .map(|ord| spec.op.holds(ord))
                 .unwrap_or(false)
+        })
+        .collect())
+}
+
+/// The rows whose value is one of a list: [`Comparison::In`].
+fn one_of(table: &dyn Frame, idx: usize, list: &Value) -> Result<Vec<usize>, CellError> {
+    use std::cmp::Ordering;
+    let Value::List { v: items } = list else {
+        return Err(CellError::failed(format!(
+            "`in` needs a list to look in, got {}",
+            list.type_name()
+        )));
+    };
+    // Text is the case with many of both: a few hundred names picked, over every row. Sorted
+    // once, each row costs a handful of comparisons instead of one per name.
+    let mut names: Vec<&Value> = items.iter().collect();
+    if names.iter().all(|v| v.as_text().is_some()) {
+        names.sort_by(|a, b| a.as_text().cmp(&b.as_text()));
+        return Ok((0..table.rows())
+            .filter(|&r| {
+                names
+                    .binary_search_by(|name| {
+                        table
+                            .compare_to_value(r, idx, name)
+                            // Incomparable — a null, a number — is found nowhere.
+                            .map_or(Ordering::Less, Ordering::reverse)
+                    })
+                    .is_ok()
+            })
+            .collect());
+    }
+    Ok((0..table.rows())
+        .filter(|&r| {
+            items
+                .iter()
+                .any(|v| table.compare_to_value(r, idx, v) == Some(Ordering::Equal))
+        })
+        .collect())
+}
+
+/// The rows inside a range: [`Comparison::Between`].
+fn within(table: &dyn Frame, idx: usize, range: &Value) -> Result<Vec<usize>, CellError> {
+    let Value::List { v } = range else {
+        return Err(CellError::failed(format!(
+            "`between` needs the two ends of a range, got {}",
+            range.type_name()
+        )));
+    };
+    let [from, to] = v.as_slice() else {
+        return Err(CellError::failed(format!(
+            "`between` needs the two ends of a range, got {} values",
+            v.len()
+        )));
+    };
+    let closed = |end: &Value| !matches!(end, Value::Null) && end.as_text() != Some("");
+    let (low, high) = (closed(from), closed(to));
+    if !low && !high {
+        return Ok((0..table.rows()).collect());
+    }
+    let whole_day = to.as_text().filter(|day| is_day(day));
+    Ok((0..table.rows())
+        .filter(|&r| {
+            // A null is inside no range that asks anything, whichever end it asks at.
+            let from_holds = !low
+                || table
+                    .compare_to_value(r, idx, from)
+                    .is_some_and(std::cmp::Ordering::is_ge);
+            from_holds
+                && (!high
+                    || table
+                        .compare_to_value(r, idx, to)
+                        .is_some_and(std::cmp::Ordering::is_le)
+                    || whole_day.is_some_and(
+                        |day| matches!(table.value_at(r, idx), Value::Text { v } if v.starts_with(day)),
+                    ))
         })
         .collect())
 }
@@ -252,7 +381,8 @@ pub fn select(table: &dyn Frame, columns: &[String]) -> Result<Arc<dyn Frame>, C
     Ok(table.select_columns(&idx))
 }
 
-/// Sort by one column. Nulls go last in both directions.
+/// Sort by one column. Nulls go last in both directions. A NaN is a value and not a null: it comes
+/// after every number, and so before them when the order is descending.
 pub fn sort(
     table: &dyn Frame,
     column: &str,
@@ -315,12 +445,25 @@ pub(crate) fn column_is_null(data: &ColumnData, row: usize) -> bool {
 pub(crate) fn order_within_column(data: &ColumnData, a: usize, b: usize) -> std::cmp::Ordering {
     match data {
         ColumnData::Int(v) => v[a].cmp(&v[b]),
-        // Nulls are already separated by the caller and NaN is the only remaining
-        // incomparable case; treat it as equal so the stable tiebreak decides.
-        ColumnData::Float(v) => v[a].partial_cmp(&v[b]).unwrap_or(std::cmp::Ordering::Equal),
+        // Nulls are already separated by the caller.
+        ColumnData::Float(v) => match (v[a], v[b]) {
+            (Some(x), Some(y)) => order_floats(x, y),
+            (x, y) => x.is_some().cmp(&y.is_some()),
+        },
         ColumnData::Text(v) => v[a].cmp(&v[b]),
         ColumnData::Bool(v) => v[a].cmp(&v[b]),
     }
+}
+
+/// The order of two floats in a column: NaN after every number and equal to another NaN, whatever
+/// their signs, and the two zeros equal.
+///
+/// A NaN compares with nothing. Taken as equal to whatever it met, it made 1 and 3 equal through it
+/// and yet not to each other, which is no order: a sort given one panics or leaves the numbers out of
+/// order, and which of them it does turns on where in the column the NaN is.
+pub(crate) fn order_floats(a: f64, b: f64) -> std::cmp::Ordering {
+    a.partial_cmp(&b)
+        .unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
 }
 
 /// The first `n` rows.
@@ -365,22 +508,7 @@ pub fn derive(
         )));
     }
 
-    let mut scope = Scope::new().with_columns(schema);
-    for (param, value) in params {
-        let ty = Ty::of_value(value).ok_or_else(|| {
-            CellError::failed(format!(
-                "`${param}` holds a {}, and an expression works on one row at a time; \
-                 a {} is not a value it can read",
-                value.type_name(),
-                value.type_name()
-            ))
-        })?;
-        scope = scope.with_param(param, ty);
-    }
-
-    let program = expr
-        .bind(&scope)
-        .map_err(|e| CellError::failed(format!("`{name} = {expr}`: {e}")))?;
+    let program = bound(schema, expr, params, &format!("{name} = {expr}"))?;
 
     // The parameter values, positionally, exactly as `scope` recorded their names.
     let values: Vec<Value> = params.iter().map(|(_, v)| v.clone()).collect();
@@ -396,6 +524,65 @@ pub fn derive(
         table.clone(),
         Column::new(name, data),
     ))
+}
+
+/// The rows a condition is true of, in their original order: a filter whose test is an expression.
+///
+/// What [`selection`] is to a comparison, this is to `amount > $floor or region == 'eu'`, and
+/// nothing is added to the table to find out. How `and`, `or` and `not` treat a null is
+/// [`Program::passes`](crate::expr::Program::passes).
+///
+/// # Errors
+///
+/// As [`derive`], and [`CellError::Failed`] for an expression that is not a condition.
+pub fn matching(
+    table: &dyn Frame,
+    expr: &Expr,
+    params: &[(String, Value)],
+) -> Result<Vec<usize>, CellError> {
+    let program = bound(table.schema(), expr, params, &expr.to_string())?;
+    if let Some(why) = not_a_condition(program.output_type()) {
+        return Err(CellError::failed(format!("`{expr}` {why}")));
+    }
+    let values: Vec<Value> = params.iter().map(|(_, v)| v.clone()).collect();
+    Ok((0..table.rows())
+        .filter(|&row| {
+            program.passes(&FrameRow {
+                frame: table,
+                row,
+                params: &values,
+            })
+        })
+        .collect())
+}
+
+/// Why an expression of this type cannot filter, or `None` when it can.
+pub fn not_a_condition(ty: ColumnType) -> Option<String> {
+    (ty != ColumnType::Bool)
+        .then(|| format!("is {ty}, and a filter keeps the rows where something is true or not"))
+}
+
+/// `expr` against these columns and these parameters' values; `shown` is how an error quotes it.
+fn bound(
+    schema: Vec<(String, ColumnType)>,
+    expr: &Expr,
+    params: &[(String, Value)],
+    shown: &str,
+) -> Result<Program, CellError> {
+    let mut scope = Scope::new().with_columns(schema);
+    for (param, value) in params {
+        let ty = Ty::of_value(value).ok_or_else(|| {
+            CellError::failed(format!(
+                "`${param}` holds a {}, and an expression works on one row at a time; \
+                 a {} is not a value it can read",
+                value.type_name(),
+                value.type_name()
+            ))
+        })?;
+        scope = scope.with_param(param, ty);
+    }
+    expr.bind(&scope)
+        .map_err(|e| CellError::failed(format!("`{shown}`: {e}")))
 }
 
 /// One row of a frame, as the expression evaluator reads it.
@@ -636,7 +823,11 @@ pub fn join(left: &dyn Frame, right: &dyn Frame, spec: &Join) -> Result<Arc<dyn 
     }
 
     if !spec.multiple && spec.how.widens() {
-        if let Some((_, rows)) = index.iter().find(|(_, rows)| rows.len() > 1) {
+        // The one that repeats first in the table, and not the first a `HashMap` happens to hold:
+        // its order is another in every process, so two replicas would name different keys, and
+        // one would name another on every pass and send an error that has not changed again.
+        let repeated = index.values().filter(|rows| rows.len() > 1);
+        if let Some(rows) = repeated.min_by_key(|rows| rows[0]) {
             return Err(CellError::failed(format!(
                 "the right-hand table has {} rows for one key ({}), so this join would make \
                  the table longer than it is; aggregate the right-hand side first, or say you \
@@ -755,7 +946,17 @@ pub enum Agg {
     Min,
     /// Largest non-null value; null for a group with none. Same typing as [`Agg::Min`].
     Max,
+    /// The numbers themselves, in the order of the rows, as text with commas between them:
+    /// `12,14.5,,9`, nothing standing for a missing one. What a table draws a trend line from. Null
+    /// for a group with no rows.
+    ///
+    /// At most [`MOST_LISTED`] to a group: this is a line a few characters high, and a cell holding
+    /// a million rows as one text is a mistake with no other sign of it than a slow page.
+    List,
 }
+
+/// The most values [`Agg::List`] puts in one group's text.
+pub const MOST_LISTED: usize = 1000;
 
 impl fmt::Display for Agg {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -765,6 +966,7 @@ impl fmt::Display for Agg {
             Agg::Mean => "mean",
             Agg::Min => "min",
             Agg::Max => "max",
+            Agg::List => "list",
         })
     }
 }
@@ -950,6 +1152,32 @@ fn aggregate_from_frame(
                 .collect();
             Ok(ColumnData::Text(out))
         }
+        (ColumnType::Int | ColumnType::Float, Agg::List) => {
+            let listed = |rows: &Vec<usize>| -> Result<Option<String>, CellError> {
+                if rows.len() > MOST_LISTED {
+                    return Err(CellError::failed(format!(
+                        "`list` over `{}` holds at most {MOST_LISTED} values, and one group has {} \
+                         rows: group by a day or a month first, and list the totals",
+                        spec.column,
+                        rows.len()
+                    )));
+                }
+                let mut out = String::new();
+                for (n, &r) in rows.iter().enumerate() {
+                    if n > 0 {
+                        out.push(',');
+                    }
+                    match frame.value_at(r, col) {
+                        Value::Int { v } => out.push_str(&v.to_string()),
+                        Value::Float { v } if v.is_finite() => out.push_str(&v.to_string()),
+                        _ => {}
+                    }
+                }
+                Ok((!rows.is_empty()).then_some(out))
+            };
+            let out = order.iter().map(|k| listed(&groups[k]));
+            Ok(ColumnData::Text(out.collect::<Result<_, _>>()?))
+        }
         (ColumnType::Int | ColumnType::Float, _) => {
             // Folded, not collected. Buffering the group's values first would put back a
             // per-row allocation of exactly the kind this function was rewritten to remove:
@@ -960,7 +1188,7 @@ fn aggregate_from_frame(
             // two rules the buffered version got from `vals.is_empty()` and from an unseeded
             // `reduce`. A group with no non-null values yields null rather than a zero. And
             // min/max are seeded from the data rather than from ±infinity, because
-            // `f64::min`/`max` ignore a lone NaN — seeding from infinity would return that
+            // `smaller`/`larger` ignore a lone NaN — seeding from infinity would return that
             // seed for a NaN-only group, an infinity the data never contained. NaN is not
             // null in this module (sorting and digests treat it as a value, and Sum and Mean
             // propagate it), so a NaN-only group must yield NaN.
@@ -977,10 +1205,10 @@ fn aggregate_from_frame(
                             Some((a, n)) => (
                                 match spec.agg {
                                     Agg::Sum | Agg::Mean => a + v,
-                                    Agg::Min => f64::min(a, v),
-                                    Agg::Max => f64::max(a, v),
-                                    Agg::Count => {
-                                        unreachable!("count does not read a column")
+                                    Agg::Min => smaller(a, v),
+                                    Agg::Max => larger(a, v),
+                                    Agg::Count | Agg::List => {
+                                        unreachable!("neither is folded")
                                     }
                                 },
                                 n + 1,
@@ -1002,6 +1230,29 @@ fn aggregate_from_frame(
     }
 }
 
+/// The smaller of two numbers, or the one that is a number when the other is NaN; of two that are
+/// equal, the first.
+///
+/// [`f64::min`] is that but for the last part: which of `0.0` and `-0.0` it returns is left to the
+/// machine, and x86-64 and arm64 disagree. The sign shows in what is computed from it and in what
+/// goes on the wire, and one app may be answered by a server of each and a page in wasm32.
+fn smaller(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b < a {
+        b
+    } else {
+        a
+    }
+}
+
+/// The larger, by the rules of [`smaller`].
+fn larger(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b > a {
+        b
+    } else {
+        a
+    }
+}
+
 /// The type an aggregate produces, for a manifest checker that wants to reject a bad app
 /// before it runs rather than after.
 pub fn agg_output_type(input: ColumnType, agg: Agg) -> Option<ColumnType> {
@@ -1011,6 +1262,7 @@ pub fn agg_output_type(input: ColumnType, agg: Agg) -> Option<ColumnType> {
         (ColumnType::Int | ColumnType::Float, Agg::Sum | Agg::Mean | Agg::Min | Agg::Max) => {
             Some(ColumnType::Float)
         }
+        (ColumnType::Int | ColumnType::Float, Agg::List) => Some(ColumnType::Text),
         _ => None,
     }
 }
@@ -1880,5 +2132,138 @@ mod tests {
         assert_eq!(agg(Agg::Mean)["mixed"], Value::float(3.0));
         assert_eq!(agg(Agg::Min)["mixed"], Value::float(2.0));
         assert_eq!(agg(Agg::Max)["mixed"], Value::float(4.0));
+    }
+
+    fn picked(rows: Vec<Column>, column: &str, op: Comparison, value: Value) -> Vec<usize> {
+        let table = Table::new(rows).unwrap();
+        selection(
+            &table,
+            &Filter {
+                column: column.into(),
+                op,
+                value,
+            },
+        )
+        .unwrap()
+    }
+
+    fn texts(v: &[Option<&str>]) -> Column {
+        Column::text("c", v.iter().map(|t| t.map(String::from)).collect())
+    }
+
+    fn list(v: &[&str]) -> Value {
+        Value::List {
+            v: v.iter().map(|t| Value::text(*t)).collect(),
+        }
+    }
+
+    #[test]
+    fn in_keeps_the_rows_named_and_an_empty_list_keeps_none() {
+        let rows = || {
+            vec![texts(&[
+                Some("n"),
+                None,
+                Some("s"),
+                Some("w"),
+                Some("n"),
+                Some(""),
+            ])]
+        };
+        let of = |names: &[&str]| picked(rows(), "c", Comparison::In, list(names));
+        // Written out of order, so the search does not rest on how the list arrived.
+        assert_eq!(of(&["w", "n"]), [0, 3, 4]);
+        assert_eq!(of(&["z", "a", "s", "s"]), [2]);
+        assert_eq!(of(&[""]), [5]);
+        assert_eq!(of(&[]), [0usize; 0]);
+    }
+
+    #[test]
+    fn in_compares_numbers_as_eq_does_and_a_word_with_a_number_never() {
+        let rows = || vec![Column::int("c", vec![Some(1), Some(2), None, Some(3)])];
+        let numbers = Value::List {
+            v: vec![Value::float(3.0), Value::int(1)],
+        };
+        assert_eq!(picked(rows(), "c", Comparison::In, numbers), [0, 3]);
+        assert!(picked(rows(), "c", Comparison::In, list(&["1"])).is_empty());
+    }
+
+    #[test]
+    fn a_range_of_days_takes_in_the_whole_of_its_last_day() {
+        let rows = || {
+            vec![texts(&[
+                Some("2026-11-30T23:59:59Z"),
+                Some("2026-12-01"),
+                Some("2026-12-31T17:20:00Z"),
+                Some("2027-01-01"),
+                None,
+            ])]
+        };
+        let of = |a: &str, b: &str| picked(rows(), "c", Comparison::Between, list(&[a, b]));
+        assert_eq!(of("2026-12-01", "2026-12-31"), [1, 2]);
+        assert_eq!(of("2026-12-31", "2026-12-31"), [2]);
+        assert_eq!(of("", "2026-12-01"), [0, 1]);
+        assert_eq!(of("2026-12-31", ""), [2, 3]);
+        assert_eq!(
+            of("", ""),
+            [0, 1, 2, 3, 4],
+            "open at both ends asks nothing"
+        );
+        assert!(of("2026-12-31", "2026-12-01").is_empty());
+    }
+
+    #[test]
+    fn a_range_of_anything_else_is_plain_order_at_both_ends() {
+        // Only a day is a whole day: `cat` is after `c`.
+        let words = vec![texts(&[Some("b"), Some("c"), Some("cat")])];
+        assert_eq!(
+            picked(words, "c", Comparison::Between, list(&["b", "c"])),
+            [0, 1]
+        );
+        let numbers = vec![Column::float(
+            "c",
+            vec![Some(1.0), Some(2.5), None, Some(4.0)],
+        )];
+        let range = Value::List {
+            v: vec![Value::int(1), Value::float(2.5)],
+        };
+        assert_eq!(picked(numbers, "c", Comparison::Between, range), [0, 1]);
+    }
+
+    #[test]
+    fn a_list_comparison_given_no_list_says_so() {
+        let table = Table::new(vec![texts(&[Some("n")])]).unwrap();
+        let says = |op, value| {
+            let spec = Filter {
+                column: "c".into(),
+                op,
+                value,
+            };
+            selection(&table, &spec).unwrap_err().to_string()
+        };
+        assert!(says(Comparison::In, Value::text("n")).contains("needs a list"));
+        assert!(says(Comparison::Between, Value::text("n")).contains("two ends"));
+        assert!(says(Comparison::Between, list(&["a"])).contains("got 1 values"));
+    }
+
+    #[test]
+    fn a_day_is_one_the_calendar_has() {
+        for day in ["2026-12-31", "2024-02-29", "2000-02-29", "0001-01-01"] {
+            assert!(is_day(day), "{day}");
+        }
+        for not in [
+            "",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-04-31",
+            "2026-1-01",
+            "2026-12-31T",
+            "2026/12/31",
+            "+026-12-31",
+            "２026-12-3",
+        ] {
+            assert!(!is_day(not), "{not}");
+        }
     }
 }

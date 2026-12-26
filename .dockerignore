@@ -1,5 +1,10 @@
-target
-.git
-.gitignore
-docs
-examples/sales.csv
+# Everything, except the five things the Dockerfile copies. An allowlist, so that a file
+# somebody leaves in a checkout (a key, a database dump, a build directory) is never sent to
+# the builder in the first place.
+*
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!NOTICE
+!crates
+**/target

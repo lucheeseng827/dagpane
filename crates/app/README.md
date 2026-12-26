@@ -25,10 +25,12 @@ flowchart TD
     appsession["AppSession — one viewer<br/>engine Session + what it has been shown"]
     view["view — one cell's outcome<br/>becomes one View"]
     wire["wire — ClientMessage / ServerMessage<br/>+ the PassStats that carry the claim"]
-    csv["csv — reader with<br/>per-column type inference"]
+    connect["dagpane-connect — a Source per<br/>[[source]], its rows typed and folded"]
+    source["source · declared · order<br/>one source, read as an app holds it"]
 
     toml --> manifest
-    csv --> manifest
+    connect --> source
+    source --> manifest
     manifest -->|"compile(): unknown cell,<br/>bad step or cycle rejected here"| app
     app --> appsession
     appsession --> view
@@ -40,11 +42,25 @@ flowchart TD
 | module | what it owns |
 |---|---|
 | `manifest` | TOML in, a checked `App` out |
-| `view` | what a pane shows, and how one cell's outcome becomes it — five kinds this crate draws, plus `custom`, which hands the drawing to a script the client registered and keeps the decision about what goes on the wire |
+| `view` | what a pane shows, and how one cell's outcome becomes it — the kinds this crate shapes, plus `custom`, which hands the drawing to a script the client registered and keeps the decision about what goes on the wire |
+| `table` | what a `table` pane does beyond listing rows: the look of a column, and a viewer's order, search and page, answered over every row the cell holds and with no pass |
+| `chart` | the `chart` pane: every word an author can write in one, the one table of rules that says which kind takes which, the check a compile and a pane both run, and the small table of numbers the page is sent. The page draws it and decides nothing. ADR-0017, [docs/CHARTS.md](../../docs/CHARTS.md) |
 | `widget` | the controls, and `accepts` — a browser is not trusted, so a bad value is refused at the edge rather than inside somebody's compute |
 | `wire` | the two messages that cross the socket, and the `stats` block |
-| `csv` | a reader with per-column type inference, because the inference is the work |
+| `source` | one `[[source]]`, read exactly as an app holds it: its declaration checked, its rows sorted, its version asked for before them. A compile, a refresh and `dagpane worker` all read through it. `source_key` names it in a store of snapshots, and `published_source` reads it from there |
+| `declared`, `order` | the two rules a read is held to: `[[source.column]]`, and `order_by` |
+| `refresh` | re-reading an app's sources, and the pass that follows |
 | `session` | one viewer: the engine session plus what that viewer has been shown |
+| `resume` | a viewer's values, carried by the viewer from one connection to the next |
+| `look`, `preset` | the theme and where each pane sits; the author's named views |
+| `embed` | which panes a locked input keeps to its holder's rows |
+| `reads` | which columns of its inputs a cell's output depends on, so the engine compares no others |
+| `sql` | the `sql` cell's dialect, which lowers to the verbs |
+
+The readers — CSV, JSON, Parquet, HTTP, Postgres, S3 — are
+[`dagpane-connect`](../connect/README.md)'s. This crate passes its features through (`http`,
+`sql`, `bucket`, `snapshots`, off by default; `parquet` and `compressed`, on) and re-exports its
+`csv`.
 
 A compiled `App` also carries a `Cut` — where each cell runs, from `place = "client"` in the
 manifest, checked here so a deployment that cannot work fails at `dagpane check` rather than as
@@ -58,13 +74,17 @@ the delta, as `BoundaryValue`.
 
 `init` also carries a `ClientHalf`, and that block is what lets a page **compile** its half
 rather than merely run one. `compile_with` has to know a `[[source]]`'s column types — a CSV's
-types are decided by reading it — and the whole point of cutting below the data is that the page
-does not get the data. So the types cross as a shape and the rows cross afterwards as the
-frontier: `ClientHalf` is the manifest plus one column list per source, `dagpane_connect`'s
-`SchemaSource` is what the page compiles against, and `a_half_compiled_from_shapes_is_the_same_half`
-requires the result to be identical to a half compiled from the CSV. The manifest in it is
-**re-emitted from what the server parsed**, not re-read from disk: a manifest's bytes are its
-identity here, and two halves built from different bytes are two different apps wearing one name.
+or a JSON file's are decided by reading it — and the whole point of cutting below the data is
+that the page does not get the data. So the types cross as a shape and the rows cross afterwards
+as the frontier: `ClientHalf` is the manifest, one column list per source and the renderer
+scripts; `dagpane_connect`'s `SchemaSource` is what the page compiles against, and
+`a_half_compiled_from_shapes_is_the_same_half` requires the result to be identical to a half
+compiled from the CSV. The manifest in it is **re-emitted from what the server parsed**, not
+re-read from disk: a manifest's bytes are its identity here, and two halves built from different
+bytes are two different apps wearing one name. It is re-emitted **without where the rows come
+from**. Of each source the page is told its name, its declared columns, its order, its schedule
+and a pushed one's window; a path, a URL, a query, a bucket and the names of the variables that
+hold credentials stay on the server.
 
 Nothing *serves* a split yet — `dagpane-serve` opens the whole graph on purpose until a page
 can hold the other half. `dagpane_core::placement` and ADR-0008 are the mechanism and the

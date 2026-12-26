@@ -43,8 +43,8 @@
 //! cost is written down in ADR-0005: this is not SQL, it is a dialect that fits on a page.
 //!
 //! Everything outside it is refused **by name**, with what to write instead where there is
-//! something: subqueries, `with`, `union`, `having`, `distinct`, window functions, `right` and
-//! `full` joins, `cast`, `like`, and a comma-separated `from`.
+//! something: subqueries, `with`, `union`, `distinct`, window functions, `right` and `full`
+//! joins, `cast`, `like`, and a comma-separated `from`.
 //!
 //! # What it lowers to
 //!
@@ -53,9 +53,10 @@
 //! | `from t` | the cell's `from` |
 //! | `join u on t.k = u.k` | `join` |
 //! | `where a >= :p` | `filter` |
-//! | `where <anything else>` | `derive` a boolean, then `filter` it |
+//! | `where <anything else>` | `filter` on the condition |
 //! | `x * 2 as y` | `derive` |
 //! | `group by a` + `sum(b)` | `group_by` |
+//! | `having sum(b) > 5` | `filter`, after the `group_by` |
 //! | `order by c desc` | `sort` |
 //! | `limit n` | `limit` |
 //! | the select list | `select` |

@@ -21,24 +21,27 @@
 //! *removed* or *retyped* is the case that stays refused — that is the one that would otherwise
 //! reach a cell and fail there.
 //!
-//! A declaration also tells the reader two things before it reads, which no check after it could
-//! recover (the manifest passes them on): a CSV column declared `text` is read as written rather
-//! than inferred, so a zip code keeps its leading zero; and a Parquet source that names no
-//! `columns` reads only the declared ones, so a column it does not declare is never read — and
-//! never a reason to refuse the file.
+//! A declaration also tells the reader three things before it reads, which no check after it
+//! could recover (the manifest passes them on): a CSV or JSON column declared `text` is read as
+//! written rather than inferred, so a zip code keeps its leading zero and an object in a JSON row
+//! stays one column of JSON; a JSON source that holds no rows, and so names no column, has the
+//! declared ones; and a Parquet source that names no `columns` reads only the declared ones, so a
+//! column it does not declare is never read — and never a reason to refuse the file.
 //!
-//! Two differences a CSV's inference makes are not refused, because a source cannot choose its
-//! CSV's inference and a declaration exists to say what the column *is*: an `int` column where
+//! Two differences inference makes are not refused, because a source cannot choose how its CSV or
+//! JSON is inferred and a declaration exists to say what the column *is*: an `int` column where
 //! `float` is declared — whole numbers in that export — is read as floats, and a column with no
-//! value in any row — which a CSV reads as text — is read as nulls of the declared type. Any
+//! value in any row — which is read as text — is read as nulls of the declared type. A key that
+//! no row of a JSON source has is not such a column: nothing says it was ever there. Any
 //! other difference is refused: an `int` column declared `text` from a source whose types are
 //! its own (Parquet, SQL), or from rows a host supplied without telling its reader — turning
 //! a parsed value back into text would show something other than what was written.
 //!
 //! The check is on the rows, after the reader, so what a reader refuses first is still
 //! refused: a Parquet column dagpane does not map that `columns` names, and, under a bucket's
-//! `select = "all"`, an object whose columns as read differ from the first object's — every
-//! column of a CSV object, the declared ones of a Parquet object.
+//! `select = "all"`, a Parquet object whose columns as read — the declared ones — differ from the
+//! first object's. CSV and JSON objects are read together: a column is decided over all of them,
+//! and is null in the rows of one that lacks it.
 //!
 //! No declaration, no check: a source with no `[[source.column]]` entries is read as it always
 //! was, and a refresh refuses any change to its columns at all.

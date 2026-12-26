@@ -22,6 +22,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::chart::{Paint, COLORS};
+
 /// The narrowest a pane can be, in columns of the page's twelve-column grid.
 pub const MIN_COLUMNS: u8 = 1;
 /// The widest: the full width of the page.
@@ -49,6 +51,10 @@ pub struct Theme {
     /// disappear on a dark one, which is a reason to leave this out rather than a bug.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accent: Option<Color>,
+    /// The colours the series of a chart take, in the order they take them, in place of the
+    /// page's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub palette: Option<Palette>,
 }
 
 impl Theme {
@@ -211,6 +217,62 @@ impl TryFrom<String> for Color {
 impl From<Color> for String {
     fn from(c: Color) -> String {
         c.0
+    }
+}
+
+/// One to eight different colours for the series of a chart: names of the page's own eight, or hex.
+/// The slots it leaves out keep the page's colours, less the ones it named.
+///
+/// The names that mean something — `accent`, `good`, `bad` and `grey` — are not for a series that
+/// has nobody's word for it that it is good, or left over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<Paint>", into = "Vec<Paint>")]
+pub struct Palette(Vec<Paint>);
+
+impl Palette {
+    /// The colours, in the order series take them.
+    pub fn colors(&self) -> &[Paint] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<Paint>> for Palette {
+    type Error = String;
+    fn try_from(paints: Vec<Paint>) -> Result<Self, String> {
+        // The colours told apart from each other, in the order series take them.
+        let slots = &COLORS[..8];
+        if !(1..=slots.len()).contains(&paints.len()) {
+            return Err(format!(
+                "a palette is one to {} colours, not {}",
+                slots.len(),
+                paints.len()
+            ));
+        }
+        for (i, paint) in paints.iter().enumerate() {
+            let name = paint.as_str();
+            if !name.starts_with('#') && !slots.contains(&name) {
+                return Err(format!(
+                    "`{name}` has a meaning of its own, so no series takes it unasked: a palette \
+                     is of `#rrggbb`, `{}`",
+                    slots.join("`, `")
+                ));
+            }
+            if paints[..i]
+                .iter()
+                .any(|other| other.in_full() == paint.in_full())
+            {
+                return Err(format!(
+                    "`{name}` is in the palette twice, and two series would look the same"
+                ));
+            }
+        }
+        Ok(Palette(paints))
+    }
+}
+
+impl From<Palette> for Vec<Paint> {
+    fn from(palette: Palette) -> Vec<Paint> {
+        palette.0
     }
 }
 
@@ -507,6 +569,7 @@ mod tests {
             scheme: Scheme::Dark,
             density: Density::Comfortable,
             accent: None,
+            palette: None,
         };
         assert_eq!(serde_json::to_string(&t).unwrap(), r#"{"scheme":"dark"}"#);
     }

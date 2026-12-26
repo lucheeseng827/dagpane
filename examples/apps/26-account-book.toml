@@ -1,0 +1,87 @@
+# 26 — An account book: the table people used to export to a spreadsheet to read
+#
+# The mechanic: `browse = true`. A viewer sorts the table by pressing a header, types into its search
+# box and turns its pages, and all three are answered over every row the cell holds, by the server,
+# with twelve rows sent at a time. No cell runs for any of it: the rows are the ones that were there.
+#
+# What to look at:
+#
+#   * what a column looks like is one line each, under `[pane.table.columns]`: a colour by value, a bar
+#     behind the number, a link made from the row;
+#   * press `monthly_revenue`: the largest account comes first, from a page you were not on;
+#   * `trend` in the first table is `agg = "list"`, the twenty-six weeks of a region in one cell, drawn as
+#     a line;
+#   * move the plan: the table keeps its order and its search, and goes back to its first page.
+
+[app]
+title = "Account book"
+subtitle = "360 accounts. Press a header to sort, type to search"
+
+[[source]]
+name = "accounts"
+csv = "../data/accounts.csv"
+
+[[source]]
+name = "weekly"
+csv = "../data/weekly_metrics.csv"
+
+[[input]]
+name = "plan"
+label = "Plan"
+select = { options_from = { source = "accounts", column = "plan" }, options = ["all"], default = "all" }
+
+[[cell]]
+name = "book"
+from = "accounts"
+[[cell.step]]
+filter = { column = "plan", op = "eq", param = "plan", skip_when = "all" }
+[[cell.step]]
+derive = { name = "margin", expr = "monthly_revenue - support_cost - infra_cost" }
+[[cell.step]]
+select = ["account", "region", "plan", "segment", "monthly_revenue", "margin", "active_users", "open_tickets"]
+
+[[cell]]
+name = "by_week"
+from = "weekly"
+[[cell.step]]
+group_by = { by = ["region", "week"], agg = [
+  { column = "revenue", agg = "sum", as = "revenue" },
+  { column = "support_tickets", agg = "sum", as = "tickets" },
+] }
+[[cell.step]]
+sort = { column = "week" }
+
+[[cell]]
+name = "regions"
+from = "by_week"
+[[cell.step]]
+group_by = { by = ["region"], agg = [
+  { column = "revenue", agg = "sum", as = "revenue" },
+  { column = "revenue", agg = "list", as = "trend" },
+  { column = "tickets", agg = "sum", as = "tickets" },
+  { column = "tickets", agg = "list", as = "tickets_trend" },
+] }
+[[cell.step]]
+sort = { column = "revenue", descending = true }
+
+[[pane]]
+cell = "regions"
+title = "Regions, week by week"
+
+[pane.table.columns]
+revenue = { bar = true }
+trend = { trend = true }
+tickets_trend = { trend = true }
+
+[[pane]]
+cell = "book"
+title = "Accounts"
+
+[pane.table]
+max_rows = 12
+browse = true
+
+[pane.table.columns]
+account = { link = "https://crm.example.com/accounts/{account}" }
+margin = { bar = true, color = { "< 100" = "bad", "< 250" = "orange" } }
+open_tickets = { color = { ">= 10" = "orange", ">= 20" = "bad" } }

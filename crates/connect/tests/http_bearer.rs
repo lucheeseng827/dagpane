@@ -13,6 +13,7 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use dagpane_connect::http::oauth::{ClientCredentials, SignIn};
 use dagpane_connect::{HttpSource, Source, SourceError};
 use dagpane_core::frame::{FrameBuilder, TableBuilder};
 
@@ -147,6 +148,24 @@ fn a_bearer_token_comes_from_the_environment_and_never_leaves_this_machine() {
         proxy.authorization()
     );
     assert_eq!(server.authorization().len(), before + 1, "it went direct");
+
+    // Nor the secret that a token is asked for with, when it is the API and not the endpoint that
+    // is https. This endpoint gives none, so the API is never asked.
+    let endpoint = Server::start();
+    let source = HttpSource::new("https://api.example.com/data.csv")
+        .unwrap()
+        .with_oauth(ClientCredentials {
+            token_url: endpoint.url(),
+            client_id: "dash".into(),
+            client_secret_env: var.into(),
+            scope: None,
+            audience: None,
+            sign_in: SignIn::Basic,
+        })
+        .unwrap();
+    source.load(builder()).unwrap_err();
+    assert_eq!(proxy.connections(), 0, "{:?}", proxy.authorization());
+    assert_eq!(endpoint.connections(), 1, "it went direct");
     for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
         std::env::remove_var(name);
     }

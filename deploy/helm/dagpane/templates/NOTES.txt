@@ -1,0 +1,92 @@
+{{- $name := include "dagpane.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+dagpane {{ .Values.image.tag | default .Chart.AppVersion }} is deployed as {{ $name }} in {{ $ns }}, mode {{ .Values.mode }}.
+
+{{- if eq .Values.mode "host" }}
+
+Its apps answer at one label under {{ range $i, $d := .Values.domains }}{{ if $i }}, {{ end }}{{ include "dagpane.domainWildcard" $d }}{{ end }}, and nowhere else.
+{{- else }}
+
+It accepts a browser at {{ join ", " .Values.origins }}, and nowhere else: a page
+opened at any other address loads, and its controls do nothing.
+{{- end }}
+
+{{- if not (include "dagpane.auth" .) }}
+{{- if or .Values.ingress.enabled (ne .Values.service.type "ClusterIP") }}
+
+WARNING: THERE IS NO SIGN-IN, and this release is published through {{ if .Values.ingress.enabled }}an Ingress{{ else }}a {{ .Values.service.type }} Service{{ end }}.
+Anyone who can reach it can read every pane of {{ if eq .Values.mode "host" }}every app{{ else }}the app{{ end }}. Set auth.jwks, auth.issuer and
+auth.audience, or make sure that something in front of it asks people who they are.
+{{- else }}
+
+There is no sign-in: anything in the cluster that can reach the Service can read every pane.
+Set auth.jwks, auth.issuer and auth.audience before you publish it.
+{{- end }}
+{{- end }}
+
+{{- if .Values.worker.enabled }}
+{{- $worker := .Values.worker }}
+
+{{ if $worker.schedule }}A worker pulls the sources at "{{ $worker.schedule }}" and once now,{{ else }}{{ if gt (int $worker.replicas) 1 }}{{ int $worker.replicas }} workers pull{{ else }}A worker pulls{{ end }} the sources{{ end }} and publish{{ if or $worker.schedule (eq (int $worker.replicas) 1) }}es{{ end }} them to
+{{ include "dagpane.store" . }}{{ if .Values.snapshots.persistence.enabled }} (claim {{ include "dagpane.claim" . }}){{ end }}.
+{{- if eq .Values.mode "host" }}
+The replicas show what is there. An app whose source is not there yet says so on its page.
+{{- else }}
+The replicas show what is there, and are ready when every source is.
+{{- end }}
+How the pulls are going:
+{{- if $worker.schedule }}
+  kubectl -n {{ $ns }} logs -l app.kubernetes.io/instance={{ .Release.Name }},app.kubernetes.io/component=worker
+A source with no refresh_secs is never read again by a replica that is running: give each the
+interval of the schedule.
+Now, and not at the next hour of the schedule:
+  kubectl -n {{ $ns }} create job --from=cronjob/{{ $name }}-worker {{ $name }}-now
+{{- else }}
+  kubectl -n {{ $ns }} logs deploy/{{ $name }}-worker
+{{- end }}
+{{- else if include "dagpane.store" . }}
+
+This release has no worker of its own: its replicas show what another one publishes to
+{{ include "dagpane.store" . }}{{ if .Values.snapshots.persistence.enabled }} (claim {{ include "dagpane.claim" . }}){{ end }}.
+{{- else if gt (int (include "dagpane.maxReplicas" .)) 1 }}
+
+Each replica pulls every source for itself. A worker pulls them once for all: worker.enabled.
+{{- end }}
+
+{{- if include "dagpane.store" . }}
+{{- $app := include "dagpane.serviceAccountName" . }}
+{{- $pull := include "dagpane.workerServiceAccountName" . }}
+
+One {{ if .Values.snapshots.store }}prefix{{ else }}volume{{ end }} for each environment: staging and production on the same one show each other's rows.
+{{- if .Values.snapshots.store }}
+{{- if and .Values.worker.enabled (ne $app $pull) }}
+On {{ .Values.snapshots.store }} the ServiceAccounts need, and no more:
+{{- if not (hasPrefix "s3://" .Values.snapshots.store) }}
+  {{ $pull }}: {{ if hasPrefix "gs://" .Values.snapshots.store }}Storage Object User{{ else }}Storage Blob Data Contributor{{ end }}, and to read the sources
+  {{ $app }}: {{ if hasPrefix "gs://" .Values.snapshots.store }}Storage Object Viewer{{ else }}Storage Blob Data Reader{{ end }}
+{{- else }}
+  {{ $pull }}: s3:GetObject, s3:PutObject and s3:DeleteObject on {{ include "dagpane.objects" . }},
+    s3:ListBucket on {{ include "dagpane.bucket" . }}, and to read the sources
+  {{ $app }}: s3:GetObject on {{ include "dagpane.objects" . }}, s3:ListBucket on {{ include "dagpane.bucket" . }}
+{{- end }}
+{{- else if .Values.worker.enabled }}
+
+WARNING: the replicas and the worker share the ServiceAccount {{ $app }}. What lets the worker
+write {{ .Values.snapshots.store }} and read the sources lets the pods people reach do it too.
+worker.serviceAccount gives the worker its own.
+{{- else if not (hasPrefix "s3://" .Values.snapshots.store) }}
+On {{ .Values.snapshots.store }} the ServiceAccount {{ $app }} needs {{ if hasPrefix "gs://" .Values.snapshots.store }}Storage Object Viewer{{ else }}Storage Blob Data Reader{{ end }}, and no more.
+{{- else }}
+On {{ .Values.snapshots.store }} the ServiceAccount {{ $app }} needs s3:GetObject on
+{{ include "dagpane.objects" . }} and s3:ListBucket on {{ include "dagpane.bucket" . }}, and no more.
+{{- end }}
+{{- end }}
+{{- end }}
+
+Health and metrics are on the admin port, inside the cluster only:
+  kubectl -n {{ $ns }} port-forward svc/{{ $name }}-admin 9787
+  curl -s localhost:9787/healthz
+{{- if not .Values.networkPolicy.enabled }}
+Every pod in the cluster can read it, and it names your apps and sources: networkPolicy.enabled
+with networkPolicy.adminFrom keeps it to Prometheus.
+{{- end }}

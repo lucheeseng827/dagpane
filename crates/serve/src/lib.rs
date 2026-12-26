@@ -41,13 +41,24 @@
 #![forbid(unsafe_code)]
 #![deny(missing_debug_implementations)]
 #![deny(missing_docs)]
+// They panic when nobody can read the line, and wait when nobody does: see `log`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+#[macro_use]
+mod log;
 
 pub mod lifecycle;
+pub mod metrics;
+mod page;
 mod pings;
+#[cfg(feature = "snapshots")]
+mod published;
 mod refresh;
 pub mod usage;
+#[cfg(feature = "snapshots")]
+pub mod worker;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::{Future, IntoFuture};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -57,23 +68,29 @@ use std::time::{Duration, Instant, SystemTime};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path as UrlPath, RawQuery, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, ORIGIN, REFERER, REFERRER_POLICY,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, ORIGIN, REFERER, REFERRER_POLICY, RETRY_AFTER,
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderName, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use dagpane_app::resume::{self, Dropped};
 use dagpane_app::{App, AppSession, ClientMessage, PassStats, ServerMessage, SourceFreshness};
 use dagpane_auth::{bearer, embedded, AuthError, EmbedPolicy, Embedded, Jwks, Policy};
-use dagpane_host::{normalise_host, Domain, Eviction, Host, HostError, SessionLease};
+use dagpane_host::{
+    normalise_host, AppId, AppKey, AppSlot, Domain, Eviction, Host, HostError, SessionLease,
+};
+use metrics::{Closed, Metrics, Pass, Refused, Role, Serving};
 use pings::Pings;
 use refresh::{Feed, Generation, Opening, Schedules, Scope};
 
 pub use lifecycle::{Fleet, Health, Identity, Lifecycle};
+pub use log::log_panics;
+#[cfg(feature = "snapshots")]
+pub use published::{awaited, until_published};
 pub use usage::{Report, Usage, UsageSink, Viewed};
 
-/// The bundled client: one file, no build step, no package manager, and nothing third-party
+/// The bundled client: one page, no build step, no package manager, and nothing third-party
 /// fetched at run time.
 ///
 /// Not "nothing fetched": the page makes two same-origin `fetch`es for the front door and
@@ -83,14 +100,40 @@ pub use usage::{Report, Usage, UsageSink, Viewed};
 ///
 /// A framework whose "hello world" starts with `npm install` has a different first five
 /// minutes than one whose binary already contains the page, and the difference is most of
-/// the adoption. The cost is a small hand-written renderer with no chart library, which is
-/// why the chart panes are deliberately two shapes and not twenty.
-/// The single-file client, as the binary carries it.
+/// the adoption. The cost is a small hand-written renderer with no chart library: the drawings
+/// are the files under `charts/`, and a test holds their size to the number of kinds they draw.
+///
+/// The client, as the binary carries it: one page and one script, kept in several files so that
+/// each can be read by itself and joined here rather than by a build step. The order matters at
+/// the end only: `boot.html` is what connects, so no frame arrives before the charts exist.
 ///
 /// Public so `dagpane export` can write the same page a served app gets, with a config block
 /// injected in front of it. Two copies of this file — one for the socket and one for a static
 /// export — is how they drift, and the whole argument for the wasm build is that they do not.
-pub const CLIENT: &str = include_str!("client.html");
+///
+/// It is sent without its comments, which are a third of it: see `page.rs`. A `static`, because a
+/// constant would be worked out again in every crate that reads it.
+pub static CLIENT: &str = match std::str::from_utf8(&SENT) {
+    Ok(page) => page,
+    Err(_) => panic!("the page is cut between lines"),
+};
+
+const KEPT: &str = concat!(
+    include_str!("client.html"),
+    include_str!("table.js"),
+    include_str!("charts/frame.js"),
+    include_str!("charts/plot.js"),
+    include_str!("charts/spread.js"),
+    include_str!("charts/arcs.js"),
+    include_str!("charts/cells.js"),
+    include_str!("charts/shapes.js"),
+    include_str!("charts/motion.js"),
+    include_str!("boot.html"),
+);
+
+// A fifth of a million characters are more than the compiler goes through without a word.
+#[allow(long_running_const_eval)]
+static SENT: [u8; page::sent_len(KEPT)] = page::sent(KEPT);
 
 #[derive(Debug)]
 struct Shared {
@@ -420,14 +463,23 @@ struct Tracked {
     going: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
     /// How many sockets are open.
     open: tokio::sync::watch::Sender<usize>,
+    /// Where what they do is counted. Here because this is the one thing every handler and every
+    /// connection already holds.
+    serving: Arc<Serving>,
 }
 
 impl Connections {
-    fn new() -> Connections {
+    fn new(metrics: &Metrics) -> Connections {
         Connections(Arc::new(Tracked {
             going: tokio::sync::watch::channel(None).0,
             open: tokio::sync::watch::channel(0).0,
+            serving: Arc::clone(metrics.serving()),
         }))
+    }
+
+    /// Where what the sockets do is counted, and what is refused before it is one.
+    fn metrics(&self) -> &Arc<Serving> {
+        &self.0.serving
     }
 
     /// One more socket, until the returned [`Member`] is dropped.
@@ -488,7 +540,7 @@ impl Connections {
         };
         listener_closed();
         let Some(served) = served else {
-            eprintln!(
+            warn!(
                 "dagpane: requests still in flight {:.1}s after the listener closed; stopping \
                  without them",
                 CLOSE_GRACE.as_secs_f64()
@@ -526,7 +578,7 @@ impl Connections {
         tokio::select! {
             probed = probing => probed,
             () = async { tokio::time::sleep_until(self.deadline().await).await } => {
-                eprintln!(
+                warn!(
                     "dagpane: probe requests still in flight {:.1}s after the listener closed; \
                      stopping without them",
                     CLOSE_GRACE.as_secs_f64()
@@ -540,7 +592,7 @@ impl Connections {
     fn report_open(&self) {
         let left = *self.0.open.borrow();
         if left > 0 {
-            eprintln!(
+            warn!(
                 "dagpane: {left} connection(s) still open {:.1}s after the listener closed; \
                  stopping without them",
                 CLOSE_GRACE.as_secs_f64()
@@ -557,6 +609,13 @@ struct Member {
 }
 
 impl Member {
+    /// Count this socket's connection as open: called once it is up, which is not when it joined.
+    /// The place is taken before the upgrade and given back if that fails, and a handshake that
+    /// never completed is a connection nobody had.
+    fn connected(&self) -> metrics::Connected {
+        self.connections.metrics().opened()
+    }
+
     /// Whether the server has asked this socket to close.
     fn asked_to_go(&self) -> bool {
         self.going.borrow().is_some()
@@ -631,14 +690,22 @@ pub async fn serve_on_until(
     until: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
-    let connections = Connections::new();
-    let router = app_router(app, addr, options, connections.clone());
+    let metrics = unread(Role::Serve);
+    let connections = Connections::new(&metrics);
+    let router = app_router(app, addr, options, connections.clone(), &metrics);
     let stopping = connections.clone();
     let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
         until.await;
         stopping.go_away();
     });
     connections.serve(serving.into_future(), || {}).await
+}
+
+/// The counts of a server with no probe listener, which nobody will read. Kept all the same: a
+/// connection that had to ask whether it was being counted would be a second way through every
+/// path here, for the sake of a few atomic adds.
+fn unread(role: Role) -> Metrics {
+    Metrics::new(role, env!("CARGO_PKG_VERSION"))
 }
 
 /// The app's four endpoints, and no others.
@@ -650,6 +717,7 @@ fn app_router(
     addr: SocketAddr,
     options: Options,
     connections: Connections,
+    metrics: &Metrics,
 ) -> Router {
     let allowed_origins = if options.origins.is_empty() {
         origins_for(addr)
@@ -657,8 +725,10 @@ fn app_router(
         options.origins.clone()
     };
     let scope = Scope::Single(options.app_name.clone());
+    let schedules = Schedules::single(app, &options.app_name, Arc::clone(metrics.sources()));
+    metrics.report_sources(schedules.clone());
     let shared = Arc::new(Shared {
-        schedules: Schedules::single(app, &options.app_name),
+        schedules,
         scope,
         allowed_origins,
         options,
@@ -680,9 +750,10 @@ fn app_router(
 ///
 /// The difference from [`serve_on_with`] is entirely about being one of several: the app
 /// listener serves the same four endpoints, and the second listener answers the two questions
-/// a supervisor asks — `/healthz` and `/readyz`. See [`lifecycle`] for why the drain is a
-/// sequence, why liveness stays green while readiness goes red, and why the probes outlive
-/// the app listener rather than dying with the signal that started the drain.
+/// a supervisor asks — `/healthz` and `/readyz` — and gives a Prometheus its page, `/metrics`.
+/// See [`lifecycle`] for why the drain is a sequence, why liveness stays green while readiness
+/// goes red, and why the probes outlive the app listener rather than dying with the signal that
+/// started the drain; and [`metrics`] for what is on the page.
 ///
 /// Returns when both listeners have closed and every socket has — or [`CLOSE_GRACE`] after the
 /// app listener closed, whichever is first.
@@ -694,40 +765,118 @@ pub async fn serve_replica(
     lifecycle: Arc<Lifecycle>,
 ) -> std::io::Result<()> {
     let addr = listener.local_addr()?;
-    let connections = Connections::new();
-    let router = app_router(app, addr, options, connections.clone());
-    let probe_deadline = connections.clone();
-
-    let serving = {
-        let shutdown = Arc::clone(&lifecycle);
-        let done = Arc::clone(&lifecycle);
-        async move {
-            let stopping = connections.clone();
-            let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
-                shutdown.on_signal().await;
-                // After the drain, not with the signal: through the drain a viewer is still
-                // being served, by design. The listener closes now, and so do they.
-                stopping.go_away();
-            });
-            // Whatever happened to the app listener, it is no longer accepting — so say so,
-            // which is also what lets the probe listener stop.
-            connections
-                .serve(serving.into_future(), || done.stopped())
-                .await
-        }
-    };
-
-    let probing = probe_deadline.probe(
-        axum::serve(admin, lifecycle::admin_router(Arc::clone(&lifecycle)))
-            .with_graceful_shutdown(async move { lifecycle.until_stopped().await })
-            .into_future(),
-    );
+    let metrics = lifecycle.metrics();
+    let connections = Connections::new(metrics);
+    let router = app_router(app, addr, options, connections.clone(), metrics);
 
     // `try_join!` and not `join!`: if the probe listener dies, this replica can no longer tell
     // a supervisor anything, and a replica a balancer cannot health-check is one it should
     // stop routing to. Failing out takes the app listener with it, which is the outcome worth
     // having — the alternative is a process serving traffic that nothing can drain.
+    let probing = replica_probes(admin, &connections, &lifecycle);
+    let serving = replica_app(listener, router, &connections, &lifecycle);
     tokio::try_join!(serving, probing).map(|_| ())
+}
+
+/// A replica's app listener, from its first connection to the close of its last.
+async fn replica_app(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    connections: &Connections,
+    lifecycle: &Arc<Lifecycle>,
+) -> std::io::Result<()> {
+    let shutdown = Arc::clone(lifecycle);
+    let stopping = connections.clone();
+    let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
+        shutdown.on_signal().await;
+        // After the drain, not with the signal: through the drain a viewer is still
+        // being served, by design. The listener closes now, and so do they.
+        stopping.go_away();
+    });
+    // Whatever happened to the app listener, it is no longer accepting — so say so,
+    // which is also what lets the probe listener stop.
+    connections
+        .serve(serving.into_future(), || lifecycle.stopped())
+        .await
+}
+
+/// A replica's probe listener, which outlasts its app listener.
+async fn replica_probes(
+    admin: tokio::net::TcpListener,
+    connections: &Connections,
+    lifecycle: &Arc<Lifecycle>,
+) -> std::io::Result<()> {
+    let stopped = Arc::clone(lifecycle);
+    let probing = axum::serve(admin, lifecycle::admin_router(Arc::clone(lifecycle)))
+        .with_graceful_shutdown(async move { stopped.until_stopped().await });
+    connections.probe(probing.into_future()).await
+}
+
+/// How many connections may wait to be accepted: what a listener bound by address has.
+const BACKLOG: u32 = 1024;
+
+/// [`serve_replica`], for an app that is not ready to be served yet: one whose sources somebody
+/// else has to publish first.
+///
+/// `lifecycle` is one made by [`Lifecycle::starting`]. The probes answer from the start —
+/// `/healthz` with `200`, because a process that is waiting is alive, and `/readyz` with `503` and
+/// what it is waiting for ([`Lifecycle::waiting_for`]) — and a stop signal is listened for before
+/// anything else is done, so that a replica told to go before it was ready goes at once: nobody was
+/// ever sent to it, and there is nothing to drain.
+///
+/// `app` is polled meanwhile, and says what the app is once there is one. `port` is the app's
+/// address, bound and not listening: a port in use is an error before the wait and not after it,
+/// and a client that comes early is refused, rather than let in to hang. It listens once the app is
+/// there, and `listening` is told, for whoever prints the address.
+///
+/// # Errors
+///
+/// What `app` failed with, or why a listener could not be.
+pub async fn serve_replica_when(
+    app: impl Future<Output = Result<(Arc<App>, Identity), String>>,
+    port: tokio::net::TcpSocket,
+    admin: tokio::net::TcpListener,
+    options: Options,
+    lifecycle: Arc<Lifecycle>,
+    listening: impl FnOnce(SocketAddr),
+) -> Result<(), String> {
+    let connections = Connections::new(lifecycle.metrics());
+    let starting = async {
+        let (app, identity) = tokio::select! {
+            biased;
+            () = lifecycle.requested() => {
+                say!("dagpane: asked to stop before the app was ready; nobody was viewing it");
+                lifecycle.stopped();
+                connections.go_away();
+                return Ok(());
+            }
+            ready = app => ready?,
+        };
+        let listener = port.listen(BACKLOG).map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let metrics = lifecycle.metrics();
+        let router = app_router(app, addr, options, connections.clone(), metrics);
+        listening(addr);
+        lifecycle.serving(identity);
+        replica_app(listener, router, &connections, &lifecycle)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let probing = async {
+        replica_probes(admin, &connections, &lifecycle)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let running = async { tokio::try_join!(starting, probing).map(|_| ()) };
+    tokio::pin!(running);
+    // First and on its own, for as long as the process runs. A signal handler that comes and goes
+    // loses a signal that arrives between, and a process that is PID 1 is not even stopped by it.
+    tokio::select! {
+        biased;
+        () = lifecycle::stop_signal() => lifecycle.request_stop(),
+        ended = &mut running => return ended,
+    }
+    running.await
 }
 
 /// What the page needs to know before it has a token.
@@ -776,7 +925,7 @@ fn admit(
     // Boxed: an axum `Response` is large, and this is the cold half of a `Result` whose hot
     // half is a `Viewer` on every accepted connection.
     let refuse = |e: AuthError| -> Box<Response> {
-        eprintln!("dagpane: refused a connection to {app_name:?}: {e}");
+        warn!("dagpane: refused a connection to {app_name:?}: {e}");
         let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::UNAUTHORIZED);
         Box::new((status, e.public()).into_response())
     };
@@ -859,10 +1008,131 @@ struct HostState {
     /// the domain the name was under — see [`refusal_key`] — and never more than
     /// [`REFUSALS_LOGGED`] of them.
     refused: Mutex<HashSet<String>>,
+    /// What was last said of each app that cannot be opened until a source of it is published, so
+    /// that a page asking every few seconds is not a line every few seconds. An app is in it until
+    /// it opens, and there are only as many as the host's source routes to.
+    unpublished: Mutex<HashMap<AppId, String>>,
+    /// The compiles under way, each with what it comes to. See [`HostState::open`].
+    opening: Mutex<HashMap<AppKey, Outcome>>,
+    /// Held by each compile: see [`compiles_at_once`].
+    compiles: Arc<tokio::sync::Semaphore>,
     /// The sockets this router has upgraded, so that stopping can close them.
     connections: Connections,
     /// Who is viewing what, when a hosted plane meters it: see [`serve_host_metered`].
     usage: Option<Arc<Usage>>,
+}
+
+/// What a compile came to, for everybody waiting on it. `None` while it runs.
+type Outcome = tokio::sync::watch::Receiver<Option<Result<Arc<AppSlot>, HostError>>>;
+
+/// How many apps are compiled at once, at most.
+///
+/// As many as there are cores, which is as many as there could be when a compile ran on the thread
+/// that serves the request, and never fewer than four: a compile waits on a disk or a network as
+/// well as computing. What it bounds is memory. An app's sources count against the budget once it
+/// is admitted, and are held from the moment they are read.
+fn compiles_at_once() -> usize {
+    std::thread::available_parallelism().map_or(4, |cores| cores.get().max(4))
+}
+
+impl HostState {
+    /// The app `name` routes to. Every open goes through here, so that the one that compiles an
+    /// app is the one that puts what the compile read on the record — a page, which opens an app
+    /// and starts no schedule for it, as much as a socket.
+    ///
+    /// An app that is resident is opened where the request is. **One that is not is compiled off
+    /// the async workers**: a compile reads every source the app has, and one waiting thirty
+    /// seconds for a server to answer would otherwise stop as many viewers of other apps as share
+    /// its thread. And it is compiled **once for everybody who is asking**: a hundred viewers
+    /// reconnecting to one app are one read of its sources and one copy of its rows, and if that
+    /// comes to an error it is every one's answer, rather than each finding it out in turn.
+    ///
+    /// Whoever asks after it has ended starts again, so an answer is never older than the request
+    /// it answers. Asked for by key and not by name for the same reason: a manifest edited while
+    /// the last one compiles is another key, and its viewers do not join the wrong one.
+    async fn open(self: &Arc<Self>, name: &str) -> Result<Arc<AppSlot>, HostError> {
+        let key = self.host.resolve(name)?;
+        if let Some(slot) = self.host.open_resident(&key) {
+            return Ok(slot);
+        }
+        let mut outcome = {
+            let mut opening = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+            match opening.get(&key) {
+                Some(outcome) => outcome.clone(),
+                None => {
+                    let (tell, outcome) = tokio::sync::watch::channel(None);
+                    opening.insert(key.clone(), outcome.clone());
+                    // Its own task, so that a viewer who leaves does not take it with them: there
+                    // may be others waiting, and what it has read is worth keeping.
+                    tokio::spawn(Arc::clone(self).compile(key.clone(), tell));
+                    outcome
+                }
+            }
+        };
+        let told = match outcome.wait_for(Option::is_some).await {
+            Ok(told) => told.clone(),
+            Err(_) => None,
+        };
+        told.unwrap_or_else(|| Err(stopped_compiling(&key)))
+    }
+
+    /// Compile `key`'s app and tell everybody waiting on it.
+    async fn compile(
+        self: Arc<Self>,
+        key: AppKey,
+        tell: tokio::sync::watch::Sender<Option<Result<Arc<AppSlot>, HostError>>>,
+    ) {
+        // Never closed, so never an error; and a compile without a permit is still a compile.
+        let permit = Arc::clone(&self.compiles).acquire_owned().await.ok();
+        let (state, wanted) = (Arc::clone(&self), key.clone());
+        let opened = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let opened = state.host.open_key(&wanted)?;
+            if opened.compiled {
+                state.schedules.compiled(&opened.slot);
+            }
+            Ok(opened.slot)
+        })
+        .await
+        .unwrap_or_else(|_| Err(stopped_compiling(&key)));
+        // Out of the map before it is told, so that nobody who comes after hears it.
+        self.opening
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        if opened.is_ok() {
+            self.unpublished
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key.app_id);
+        }
+        tell.send_replace(Some(opened));
+    }
+
+    /// Count a request refused for `why`, on its way to being answered.
+    fn refused(&self, why: Refused, answer: Box<Response>) -> Box<Response> {
+        self.connections.metrics().refused(why);
+        answer
+    }
+}
+
+/// The answer for an app whose compile panicked: this process's fault, and still an answer.
+fn stopped_compiling(key: &AppKey) -> HostError {
+    HostError::Manifest {
+        key: key.clone(),
+        reason: "the compile stopped unexpectedly; the lines above say where".to_string(),
+    }
+}
+
+/// Which of the front door's two refusals `answer` is: a token that is not there or does not
+/// hold, or one that does and is somebody else's. Read off the answer, which is the one place the
+/// two are told apart for everybody — see [`AuthError::status`].
+fn at_the_door(answer: &Response) -> Refused {
+    if answer.status() == StatusCode::FORBIDDEN {
+        Refused::Forbidden
+    } else {
+        Refused::Unauthenticated
+    }
 }
 
 /// How many distinct refused domains a hosting process logs before it stops logging them.
@@ -887,8 +1157,16 @@ pub async fn serve_host_on_with(
     listener: tokio::net::TcpListener,
     auth: Option<Arc<Auth>>,
 ) -> std::io::Result<()> {
-    let connections = Connections::new();
-    let router = host_router(host, auth, Liveness::default(), connections.clone(), None);
+    let metrics = unread(Role::Host);
+    let connections = Connections::new(&metrics);
+    let router = host_router(
+        host,
+        auth,
+        Liveness::default(),
+        connections.clone(),
+        None,
+        &metrics,
+    );
     let stopping = connections.clone();
     let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
         lifecycle::stop_signal().await;
@@ -906,17 +1184,27 @@ fn host_router(
     liveness: Liveness,
     connections: Connections,
     usage: Option<Arc<Usage>>,
+    metrics: &Metrics,
 ) -> Router {
+    let schedules = Schedules::hosted(Arc::clone(&host), Arc::clone(metrics.sources()));
+    metrics.report_sources(schedules.clone());
+    metrics.report(host.clone());
+    if host.unpublished().is_some() {
+        metrics.serving().reads_snapshots();
+    }
     Router::new()
         .route("/", get(host_page))
         .route("/auth", get(host_auth_config))
         .route("/ws", get(host_socket))
         .with_state(Arc::new(HostState {
-            schedules: Schedules::hosted(Arc::clone(&host)),
+            schedules,
             host,
             auth,
             liveness,
             refused: Mutex::new(HashSet::new()),
+            unpublished: Mutex::default(),
+            opening: Mutex::default(),
+            compiles: Arc::new(tokio::sync::Semaphore::new(compiles_at_once())),
             connections,
             usage,
         }))
@@ -931,13 +1219,15 @@ pub async fn serve_host_metered(
     auth: Option<Arc<Auth>>,
     usage: Arc<Usage>,
 ) -> std::io::Result<()> {
-    let connections = Connections::new();
+    let metrics = unread(Role::Host);
+    let connections = Connections::new(&metrics);
     let router = host_router(
         host,
         auth,
         Liveness::default(),
         connections.clone(),
         Some(usage),
+        &metrics,
     );
     let stopping = connections.clone();
     let serving = axum::serve(listener, router).with_graceful_shutdown(async move {
@@ -971,8 +1261,9 @@ pub async fn serve_host_replica(
     liveness: Liveness,
     lifecycle: Arc<Lifecycle>,
 ) -> std::io::Result<()> {
-    let connections = Connections::new();
-    let router = host_router(host, auth, liveness, connections.clone(), None);
+    let metrics = lifecycle.metrics();
+    let connections = Connections::new(metrics);
+    let router = host_router(host, auth, liveness, connections.clone(), None, metrics);
     let probe_deadline = connections.clone();
 
     let serving = {
@@ -1004,18 +1295,46 @@ pub async fn serve_host_replica(
 /// The host's own log is in memory and bounded, so without this an app disappearing is invisible
 /// from outside except as a slower next request.
 pub fn print_eviction(gone: &Eviction) {
-    use std::io::Write as _;
     // `AppKey`'s Display is `sales@1f4a…`: the app and enough of the manifest digest to tell two
-    // deployments of it apart in a log line. Not `println!`, which panics when stdout is closed:
-    // the budget evicts while answering a viewer, and a lost log line must not cost them the page.
-    let _ = writeln!(
-        std::io::stdout(),
+    // deployments of it apart in a log line.
+    say!(
         "dagpane: evicted {} — {:?} after {} s idle, {} byte(s) freed",
         gone.key,
         gone.reason,
         gone.idle_ms / 1000,
         gone.bytes
     );
+}
+
+/// One line on stdout, as the server writes its own: lost when nobody can read it, and waited for
+/// no longer than a moment when nobody does. For what a command says once it is serving.
+pub fn print_line(line: &str) {
+    say!("{line}");
+}
+
+/// One line on stderr, as [`print_line`] writes one on stdout: lost when nobody can read it, and
+/// waited for no longer than a moment when nobody does. For what a program built on this crate has
+/// to say while it serves, so that no thread of its own waits on whoever reads its log.
+pub fn warn_line(line: &str) {
+    warn!("{line}");
+}
+
+/// [`warn_line`], for a line that is itself the record of something done, such as who changed what.
+///
+/// While nobody reads stderr 1,024 lines are kept for it, and whoever can have the program say one
+/// can have it say that many. A record has room for as many again that no other line can take, so
+/// it is lost only once that is full too, when stderr cannot be written, or when the process ends
+/// before it is read.
+pub fn record_line(line: &str) {
+    log::record(format_args!("{line}"));
+}
+
+/// [`warn_line`], for the last line of a process that serves, such as why it could not go on.
+///
+/// It is waited for longer, five seconds, since nothing writes it once the process has gone. It has
+/// the room that a record has, and is lost only where a [`record_line`] would be.
+pub fn last_line(line: &str) {
+    log::last(format_args!("{line}"));
 }
 
 /// Drop apps nobody has opened, on a timer, until the process stops.
@@ -1164,7 +1483,7 @@ async fn host_page(
 ) -> Response {
     let name = requested_host(&headers);
     let Some(token) = embed_query(query.as_deref()) else {
-        return match state.host.open(&name) {
+        return match state.open(&name).await {
             // A page opened without an embed token is not meant to be inside anybody else's: it
             // may be framed by its own origin and by no other.
             Ok(_) => (
@@ -1181,12 +1500,19 @@ async fn host_page(
     // The token, and where the page is being framed, before the app is opened: as at the
     // socket, a request that cannot be let in spends no compile and learns nothing of which
     // apps exist. The locks need the app, so they come after.
+    let refused = |answer| state.refused(Refused::Embed, answer);
     let admitted = embed_admit(state.auth.as_deref(), &name, token)
         .and_then(|embedded| framed_from(&embedded, &headers).map(|()| embedded))
-        .and_then(|embedded| match state.host.open(&name) {
-            Ok(app) => locks_of(&app, &name, &embedded).map(|_| embedded),
+        .map_err(refused);
+    let admitted = match admitted {
+        Ok(embedded) => match state.open(&name).await {
+            Ok(slot) => locks_of(&slot.app, &name, &embedded)
+                .map(|_| embedded)
+                .map_err(refused),
             Err(e) => Err(Box::new(host_error(&state, &name, &e))),
-        });
+        },
+        Err(refusal) => Err(refusal),
+    };
     match admitted {
         // Framed by the token's origin and no other; the token in this page's address is not
         // handed on to anything it loads; and the page, which answers one token, is not kept.
@@ -1230,7 +1556,7 @@ fn embed_admit(
     token: &str,
 ) -> Result<Embedded, Box<Response>> {
     let Some(embed) = auth.and_then(|auth| auth.embed.as_ref()) else {
-        eprintln!("dagpane: refused an embed of {app_name:?}: this host takes no embed tokens");
+        warn!("dagpane: refused an embed of {app_name:?}: this host takes no embed tokens");
         return Err(Box::new(
             (StatusCode::UNAUTHORIZED, "this app takes no embed tokens").into_response(),
         ));
@@ -1239,7 +1565,7 @@ fn embed_admit(
         .policy
         .admit(&embed.jwks, token, app_name, SystemTime::now())
         .map_err(|e| {
-            eprintln!("dagpane: refused an embed of {app_name:?}: {e}");
+            warn!("dagpane: refused an embed of {app_name:?}: {e}");
             let status = StatusCode::from_u16(e.status()).unwrap_or(StatusCode::UNAUTHORIZED);
             Box::new((status, e.public()).into_response())
         })
@@ -1254,7 +1580,7 @@ fn embed_admit(
 fn framed_from(embedded: &Embedded, headers: &HeaderMap) -> Result<(), Box<Response>> {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let refuse = |why: String| {
-        eprintln!("dagpane: refused an embed of {:?}: {why}", embedded.app);
+        warn!("dagpane: refused an embed of {:?}: {why}", embedded.app);
         Box::new(
             (
                 StatusCode::FORBIDDEN,
@@ -1300,7 +1626,7 @@ fn locks_of(
     embedded: &Embedded,
 ) -> Result<BTreeMap<String, dagpane_core::Value>, Box<Response>> {
     let refuse = |lock: &str, why: &str| {
-        eprintln!("dagpane: refused an embed of {app_name:?}: its lock on `{lock}` {why}");
+        warn!("dagpane: refused an embed of {app_name:?}: its lock on `{lock}` {why}");
         Box::new(
             (
                 StatusCode::FORBIDDEN,
@@ -1338,6 +1664,9 @@ fn locks_of(
     Ok(locks)
 }
 
+/// Seconds until a page whose app waits for a source to be published asks again.
+const UNPUBLISHED_RETRY: &str = "5";
+
 /// Why a request could not be served, in terms a person reading a browser tab can act on.
 ///
 /// Deliberately terse about the ones that are the operator's problem rather than the
@@ -1345,6 +1674,14 @@ fn locks_of(
 /// app's byte footprint is nobody's business at the front door. Both are logged in full and
 /// summarised here.
 fn host_error(state: &HostState, name: &str, e: &HostError) -> Response {
+    state.connections.metrics().refused(match e {
+        HostError::UnknownHost(_) | HostError::NotFound(_) => Refused::UnknownApp,
+        HostError::OutsideDomains(_) => Refused::OutsideDomains,
+        HostError::Manifest { .. } => Refused::CompileFailed,
+        HostError::Unpublished { .. } => Refused::Unpublished,
+        HostError::DigestMismatch { .. } => Refused::DigestMismatch,
+        HostError::OverBudget { .. } => Refused::OverBudget,
+    });
     match e {
         HostError::UnknownHost(_) | HostError::NotFound(_) => {
             (StatusCode::NOT_FOUND, format!("no app is served at {name}")).into_response()
@@ -1362,15 +1699,39 @@ fn host_error(state: &HostState, name: &str, e: &HostError) -> Response {
                 .into_response()
         }
         HostError::Manifest { key, reason } => {
-            eprintln!("dagpane: {key} did not compile: {reason}");
+            warn!("dagpane: {key} did not compile: {reason}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("the app at {name} did not compile; the server log says why"),
             )
                 .into_response()
         }
+        // Which source it is stays in the log, as the name of a cell does: this page is given to
+        // whoever asks for it. It asks again by itself, because whoever is looking at it is
+        // waiting for something that will happen without them.
+        HostError::Unpublished { key, .. } => {
+            let line = format!("dagpane: {e}");
+            let mut said = state.unpublished.lock().unwrap_or_else(|e| e.into_inner());
+            if said.get(&key.app_id) != Some(&line) {
+                warn!("{line}");
+                said.insert(key.app_id.clone(), line);
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [
+                    (RETRY_AFTER, UNPUBLISHED_RETRY),
+                    (HeaderName::from_static("refresh"), UNPUBLISHED_RETRY),
+                ],
+                format!(
+                    "the app at {name} cannot be shown yet: a source it reads has not been \
+                     published. This page tries again by itself; the server log says which source \
+                     and why"
+                ),
+            )
+                .into_response()
+        }
         HostError::DigestMismatch { key, found } => {
-            eprintln!("dagpane: {key} was asked for, the source returned {found:?}");
+            warn!("dagpane: {key} was asked for, the source returned {found:?}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("the app at {name} changed while it was being loaded; try again"),
@@ -1378,7 +1739,7 @@ fn host_error(state: &HostState, name: &str, e: &HostError) -> Response {
                 .into_response()
         }
         HostError::OverBudget { key, bytes, budget } => {
-            eprintln!("dagpane: {key} holds {bytes} bytes and the budget is {budget}");
+            warn!("dagpane: {key} holds {bytes} bytes and the budget is {budget}");
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("the app at {name} is too large for this server"),
@@ -1409,6 +1770,7 @@ async fn host_socket(
         None => {}
         Some(origin) if origin_matches(origin, raw_host(&headers), &name) => {}
         Some(origin) => {
+            state.connections.metrics().refused(Refused::Origin);
             return (
                 StatusCode::FORBIDDEN,
                 format!(
@@ -1416,7 +1778,7 @@ async fn host_socket(
                      open it at its own address"
                 ),
             )
-                .into_response()
+                .into_response();
         }
     }
 
@@ -1437,11 +1799,11 @@ async fn host_socket(
     let (viewer, embed) = match embedded(protocols) {
         Some(token) => match embed_admit(state.auth.as_deref(), &name, token) {
             Ok(embedded) => (Some(embedded.viewer()), Some(embedded)),
-            Err(refusal) => return *refusal,
+            Err(refusal) => return *state.refused(Refused::Embed, refusal),
         },
         None => match admit(state.auth.as_deref(), &app_name, &headers) {
             Ok(viewer) => (viewer, None),
-            Err(refusal) => return *refusal,
+            Err(refusal) => return *state.refused(at_the_door(&refusal), refusal),
         },
     };
     // Whom the connection is counted as, when this process meters viewing: an embed by its
@@ -1455,19 +1817,24 @@ async fn host_socket(
     // A lease with the app: the host hands the session out and cannot see it afterwards, so
     // this is how it learns the session exists and what it holds. It lives exactly as long as
     // the connection does.
-    let (app, lease) = match state.host.open_session(&name) {
-        Ok(opened) => opened,
+    let slot = match state.open(&name).await {
+        Ok(slot) => slot,
         Err(e) => return host_error(&state, &name, &e),
     };
+    let lease = state.host.lease(&slot);
+    let app = Arc::clone(&slot.app);
     let locks = match &embed {
         Some(embedded) => match locks_of(&app, &name, embedded) {
             Ok(locks) => locks,
-            Err(refusal) => return *refusal,
+            Err(refusal) => return *state.refused(Refused::Embed, refusal),
         },
         None => BTreeMap::new(),
     };
     let scope = Scope::Admission(lease.key().clone(), lease.admission());
-    let feed = state.schedules.subscribe(scope.clone(), &app, viewer).await;
+    let feed = state
+        .schedules
+        .subscribe(scope.clone(), &app, slot.loaded_at, viewer)
+        .await;
     let (values, unreadable) = parse_resume(query.as_deref());
     let ws = if state.auth.is_some() {
         ws.protocols([SUBPROTOCOL])
@@ -1482,7 +1849,8 @@ async fn host_socket(
         // Counted from the upgrade, not the request: a handshake that never completes views
         // nothing. Dropped when the connection ends, with everything else it held.
         let _watch = usage.map(|usage| usage.watch(&viewing, who));
-        connection(
+        let connected = member.connected();
+        let ended = connection(
             socket,
             app,
             Starting {
@@ -1496,8 +1864,9 @@ async fn host_socket(
             Some(lease),
             feed,
         )
-        .await
-        .report(&scope);
+        .await;
+        connected.ended(ended.how());
+        ended.report(&scope);
     })
 }
 
@@ -1600,16 +1969,16 @@ fn log_refusal(state: &HostState, name: &str) {
     let shown: String = name.chars().take(Domain::MAX_LEN).collect();
     let name = shown.as_str();
     match (key.as_str(), deepest_under(&state.host.domains(), &key)) {
-        ("<too long>", _) => eprintln!(
+        ("<too long>", _) => warn!(
             "dagpane: refused Host {:?}…: longer than any DNS name, so this gets 404 (logged \
              once)",
             name.chars().take(64).collect::<String>()
         ),
-        ("<ip>", _) => eprintln!(
+        ("<ip>", _) => warn!(
             "dagpane: refused Host {name:?}: an app is reached by name — <app>.localhost or \
              <app>.<a --domain> — never by address, so this gets 404 (logged once)"
         ),
-        ("<bare>", _) => eprintln!(
+        ("<bare>", _) => warn!(
             "dagpane: refused Host {name:?}: an app is reached as <app>.localhost or \
              <app>.<a --domain>, never by a bare name, so this gets 404 (logged once)"
         ),
@@ -1619,7 +1988,7 @@ fn log_refusal(state: &HostState, name: &str) {
         // for the source `dagpane host` builds.
         (domain, under) if is_localhost(under.unwrap_or(domain)) => {
             let under = under.unwrap_or("localhost");
-            eprintln!(
+            warn!(
                 "dagpane: refused Host {name:?}: an app is one label in front of {under} — \
                  <app>.{under} — and nothing below that is answered, so this gets 404 (logged \
                  once per domain)"
@@ -1629,7 +1998,7 @@ fn log_refusal(state: &HostState, name: &str) {
         // that IS answered — or a zone of its own nobody declared, which only the operator can
         // tell apart. So the line says the first and offers the second, conditionally; a
         // `--domain` that is one app's whole name is warned about at start-up in any case.
-        (domain, Some(under)) => eprintln!(
+        (domain, Some(under)) => warn!(
             "dagpane: refused Host {name:?}: an app is one label in front of {under} — \
              <app>.{under} — and nothing below that is answered, so every name under {domain:?} \
              gets 404 (logged once per domain). If {domain} is a zone of its own that you \
@@ -1644,7 +2013,7 @@ fn log_refusal(state: &HostState, name: &str) {
             } else {
                 String::new()
             };
-            eprintln!(
+            warn!(
                 "dagpane: refused Host {name:?}: no domain this host answers under contains \
                  it, so every name under {domain:?} gets 404 (logged once per domain).{hint}"
             );
@@ -1721,6 +2090,7 @@ async fn socket(
         None => {}
         Some(origin) if shared.allowed_origins.iter().any(|a| a == origin) => {}
         Some(origin) => {
+            shared.connections.metrics().refused(Refused::Origin);
             return (
                 StatusCode::FORBIDDEN,
                 format!(
@@ -1728,7 +2098,7 @@ async fn socket(
                      open it at its own address"
                 ),
             )
-                .into_response()
+                .into_response();
         }
     }
     let viewer = match admit(
@@ -1737,7 +2107,10 @@ async fn socket(
         &headers,
     ) {
         Ok(viewer) => viewer,
-        Err(refusal) => return *refusal,
+        Err(refusal) => {
+            shared.connections.metrics().refused(at_the_door(&refusal));
+            return *refusal;
+        }
     };
 
     let (values, unreadable) = parse_resume(query.as_deref());
@@ -1751,11 +2124,14 @@ async fn socket(
     let scope = shared.scope.clone();
     let feed = shared
         .schedules
-        .subscribe(scope.clone(), &app, viewer)
+        // When the app was loaded is asked only of an app the schedule has not met, and it has
+        // held this one since the router was made.
+        .subscribe(scope.clone(), &app, Instant::now(), viewer)
         .await;
     let member = shared.connections.join();
     ws.on_upgrade(move |socket| async move {
-        connection(
+        let connected = member.connected();
+        let ended = connection(
             socket,
             app,
             Starting {
@@ -1772,8 +2148,9 @@ async fn socket(
             None,
             feed,
         )
-        .await
-        .report(&scope);
+        .await;
+        connected.ended(ended.how());
+        ended.report(&scope);
     })
 }
 
@@ -1828,6 +2205,7 @@ async fn connection(
         deadline: liveness.write_timeout,
         written: 0,
         embedded,
+        metrics: Arc::clone(member.connections.metrics()),
     };
     let started = Instant::now();
     // Open on the newest rows the app has — unless they arrived after the token this
@@ -1850,7 +2228,7 @@ async fn connection(
             Opening::Expired(subject) => {
                 return close_expired(&mut wire, &subject, &feed.scope)
                     .await
-                    .map_or_else(Lost::ended, |()| Ended::Done);
+                    .map_or_else(Lost::ended, |()| Ended::Expired);
             }
         }
     }
@@ -1870,13 +2248,14 @@ async fn connection(
     let (mut session, first, mut dropped) = match AppSession::resume_locked(app, &values, &locks) {
         Ok(opened) => opened,
         Err(why) => {
-            eprintln!("dagpane: closed an embedded connection: a lock was refused: {why}");
+            warn!("dagpane: closed an embedded connection: a lock was refused: {why}");
             return wire
                 .close(LOCK_REFUSED, "a lock was refused")
                 .await
-                .map_or_else(Lost::ended, |()| Ended::Done);
+                .map_or_else(Lost::ended, |()| Ended::LockRefused);
         }
     };
+    wire.metrics.passed(Pass::Open, started.elapsed(), &first);
     // After the first pass, which is when a session first holds anything of its own.
     if let Some(lease) = &lease {
         lease.record(session.session());
@@ -2012,12 +2391,18 @@ async fn connection(
                 if let Some(feed) = feed.as_ref().filter(|_| new_rows) {
                     if let Some(viewer) = feed.expired(SystemTime::now()) {
                         let closed = close_expired(&mut wire, &viewer.subject, &feed.scope);
-                        return closed.await.map_or_else(Lost::ended, |()| Ended::Done);
+                        return closed.await.map_or_else(Lost::ended, |()| Ended::Expired);
                     }
                 }
                 // What this page is shown of where the sources stand: see `as_shown`.
                 let standing = as_shown(&generation.standing, embedded);
-                let frame = reloaded(&mut session, &generation, &standing, lease.as_mut());
+                let frame = reloaded(
+                    &mut session,
+                    &generation,
+                    &standing,
+                    lease.as_mut(),
+                    &wire.metrics,
+                );
                 // Whose age the `reloaded` frame carries, so it is not said twice.
                 let carried: Vec<String> = match &frame {
                     Some(ServerMessage::Reloaded { freshness, .. }) => {
@@ -2064,10 +2449,15 @@ async fn connection(
             Event::GoingAway => return going_away(&mut wire).await,
         };
 
-        let Some(Ok(message)) = incoming else { break };
+        let message = match incoming {
+            Some(Ok(message)) => message,
+            // A socket that ended without a close did not end because anybody closed it.
+            Some(Err(_)) => return Ended::Lost,
+            None => return Ended::Closed,
+        };
         let text = match message {
             Message::Text(t) => t,
-            Message::Close(_) => break,
+            Message::Close(_) => return Ended::Closed,
             // How far the client has read: see `Pings`.
             Message::Pong(payload) => {
                 if pings.answered(&payload) {
@@ -2083,6 +2473,7 @@ async fn connection(
         let incoming: ClientMessage = match serde_json::from_str(&text) {
             Ok(m) => m,
             Err(e) => {
+                wire.metrics.rejected();
                 let rejected = ServerMessage::Rejected {
                     seq: 0,
                     message: format!("could not read that message: {e}"),
@@ -2096,7 +2487,7 @@ async fn connection(
 
         let reply = match incoming {
             ClientMessage::Set { seq, values } => {
-                let reply = apply(&mut session, seq, &values);
+                let reply = apply(&mut session, seq, &values, &wire.metrics);
                 // Only a pass changes what the session holds. A rejected batch staged nothing,
                 // so there is nothing new to weigh.
                 if let (Some(lease), ServerMessage::Patch { .. }) = (&lease, &reply) {
@@ -2104,6 +2495,19 @@ async fn connection(
                 }
                 reply
             }
+            // Nothing ran and nothing is held that was not, so there is no pass to count or weigh.
+            ClientMessage::Browse { seq, pane, how } => match session.browse(&pane, how) {
+                Ok(panes) => ServerMessage::Patch {
+                    seq,
+                    panes,
+                    frontier: Vec::new(),
+                    stats: PassStats::idle(session.session()),
+                },
+                Err(message) => {
+                    wire.metrics.rejected();
+                    ServerMessage::Rejected { seq, message }
+                }
+            },
             ClientMessage::Refresh { seq } => {
                 // A refresh runs no pass: it re-renders what the session already holds. The
                 // stats therefore carry no counts, and reporting zeroes beside "panes sent 7"
@@ -2111,11 +2515,7 @@ async fn connection(
                 // and the rest stay at zero because that is true — nothing was visited — and
                 // the client is told this is a refresh so it can say so rather than imply it.
                 let panes = session.full_views();
-                let stats = PassStats {
-                    epoch: session.session().epoch(),
-                    total_cells: session.app().graph.len(),
-                    ..PassStats::default()
-                };
+                let stats = PassStats::idle(session.session());
                 ServerMessage::Refreshed { seq, panes, stats }
             }
         };
@@ -2124,15 +2524,21 @@ async fn connection(
             return lost.ended();
         }
     }
-    Ended::Done
 }
 
-/// How a connection ended, as far as an operator needs telling.
+/// How a connection ended.
 #[must_use]
 enum Ended {
-    /// The ordinary ways: the page closed, the socket failed, or a token ran out — which says
-    /// so where it happens.
-    Done,
+    /// The page closed it.
+    Closed,
+    /// The socket failed, with no close.
+    Lost,
+    /// Its token ran out before new rows arrived for it, which is said where it happens.
+    Expired,
+    /// The app refused an embed's lock as the session opened, which is said there too.
+    LockRefused,
+    /// The server is stopping.
+    GoingAway,
     /// A frame was not written within its allowance: its client had stopped reading, or fallen
     /// too far behind what it was sent, and the connection was dropped.
     Shed(Duration),
@@ -2142,16 +2548,33 @@ enum Ended {
 }
 
 impl Ended {
-    /// Say so, when there is something to say. Called by whoever knows which app it was.
+    /// What it is counted as.
+    fn how(&self) -> Closed {
+        match self {
+            Ended::Closed => Closed::Client,
+            Ended::Lost => Closed::Lost,
+            Ended::Expired => Closed::TokenExpired,
+            Ended::LockRefused => Closed::LockRefused,
+            Ended::GoingAway => Closed::GoingAway,
+            Ended::Shed(_) => Closed::WriteTimeout,
+            Ended::Unanswered(_) => Closed::PingTimeout,
+        }
+    }
+
+    /// Say so, when there is something left to say. Called by whoever knows which app it was.
     fn report(self, scope: &Scope) {
         match self {
-            Ended::Done => {}
-            Ended::Shed(after) => eprintln!(
+            Ended::Closed
+            | Ended::Lost
+            | Ended::Expired
+            | Ended::LockRefused
+            | Ended::GoingAway => {}
+            Ended::Shed(after) => warn!(
                 "dagpane: dropped a connection to {scope}: a frame waited {:.1}s to be \
                  written, so its client had stopped reading or fallen behind",
                 after.as_secs_f64()
             ),
-            Ended::Unanswered(after) => eprintln!(
+            Ended::Unanswered(after) => warn!(
                 "dagpane: dropped a connection to {scope}: a ping went {:.1}s unanswered, so \
                  its client had stopped reading or gone",
                 after.as_secs_f64()
@@ -2171,7 +2594,7 @@ enum Lost {
 impl Lost {
     fn ended(self) -> Ended {
         match self {
-            Lost::Socket => Ended::Done,
+            Lost::Socket => Ended::Lost,
             Lost::Stalled(after) => Ended::Shed(after),
         }
     }
@@ -2191,6 +2614,8 @@ struct Wire {
     /// see [`ServerMessage::strip_metric_numbers`]. Done here, where every frame passes, so no
     /// path that builds a frame can forget it.
     embedded: bool,
+    /// Where what this connection does is counted, with every other's.
+    metrics: Arc<Serving>,
 }
 
 impl Wire {
@@ -2211,6 +2636,10 @@ impl Wire {
             }
         }
         self.written = self.written.saturating_add(bytes);
+        // A message has bytes and a ping has none worth counting: see `data_len`.
+        if bytes > 0 {
+            self.metrics.sent(bytes);
+        }
         Ok(())
     }
 
@@ -2289,7 +2718,7 @@ enum Event {
 async fn going_away(wire: &mut Wire) -> Ended {
     wire.close(GOING_AWAY, "the server is stopping")
         .await
-        .map_or_else(Lost::ended, |()| Ended::Done)
+        .map_or_else(Lost::ended, |()| Ended::GoingAway)
 }
 
 /// The next heartbeat at `at`, or never for a connection that sends none.
@@ -2349,7 +2778,7 @@ async fn next_generation(feed: &mut Option<Feed>) -> Option<Arc<Generation>> {
 /// `Err` when even the Close frame could not be written within its allowance: the client had
 /// stopped reading as well, and the connection is dropped and reported like any other.
 async fn close_expired(wire: &mut Wire, subject: &str, scope: &Scope) -> Result<(), Lost> {
-    eprintln!(
+    warn!(
         "dagpane: closed {subject}'s connection to {scope}: their token expired before new rows \
          arrived, so they were not sent them"
     );
@@ -2367,6 +2796,7 @@ fn reloaded(
     generation: &Generation,
     standing: &[SourceFreshness],
     lease: Option<&mut SessionLease>,
+    metrics: &Serving,
 ) -> Option<ServerMessage> {
     if Arc::ptr_eq(&generation.app, session.app()) {
         return None;
@@ -2376,8 +2806,14 @@ fn reloaded(
     // Unreachable for a generation of the schedule this connection subscribed to, which is
     // always this app over new rows; and a viewer left on the rows they have is the safe way
     // for it to be wrong.
+    let had = Arc::clone(session.app());
     let (trace, panes) = session.rebase(Arc::clone(&generation.app)).ok()?;
-    let micros = started.elapsed().as_micros() as u64;
+    let options = session.options_moved_since(&had);
+    let took = started.elapsed();
+    // Before the way out below: a pass that moved none of this viewer's panes was run all the
+    // same.
+    metrics.passed(Pass::Refresh, took, &trace);
+    let micros = took.as_micros() as u64;
     if let Some(lease) = lease {
         // The baseline first: weighed against the rows it left, the session would be billed
         // for the new ones as though they were its own.
@@ -2387,7 +2823,7 @@ fn reloaded(
         lease.record(session.session());
     }
     let frontier = dagpane_app::BoundaryValue::of(&session.frontier(epoch));
-    if panes.is_empty() && frontier.is_empty() {
+    if panes.is_empty() && frontier.is_empty() && options.is_empty() {
         return None;
     }
     let stats = PassStats::from_trace(&trace).with_micros(micros);
@@ -2402,6 +2838,7 @@ fn reloaded(
         frontier,
         stats,
         freshness,
+        options,
     })
 }
 
@@ -2467,8 +2904,10 @@ fn apply(
     session: &mut AppSession,
     seq: u64,
     values: &BTreeMap<String, dagpane_core::Value>,
+    metrics: &Serving,
 ) -> ServerMessage {
     if let Err(message) = session.set(values) {
+        metrics.rejected();
         // A rejected batch is not an error state for the app: nothing was staged, the page
         // is still correct, and the client is told which control it got wrong.
         return ServerMessage::Rejected { seq, message };
@@ -2478,7 +2917,9 @@ fn apply(
     let started = Instant::now();
     let epoch = session.session().epoch() + 1;
     let (trace, panes) = session.commit();
-    let micros = started.elapsed().as_micros() as u64;
+    let took = started.elapsed();
+    metrics.passed(Pass::Input, took, &trace);
+    let micros = took.as_micros() as u64;
     // Only what moved on the frontier. Empty for an unsplit app — so a patch on an app that
     // declared no placement is byte-identical to the one it sent before cuts existed — and
     // empty today for a placed one too, because the session above is undivided. Written here
@@ -2735,6 +3176,9 @@ mod tests {
                 "http://",
                 "http.server`,",
                 "https:",
+                // The kinds of address a table's cell may be a link to, for a person to press.
+                "https:",
+                "http:",
                 "http://www.w3.org/2000/svg"
             ],
             "the client gained a URL it did not have"
@@ -2765,6 +3209,67 @@ mod tests {
                 "import(new URL(path, document.baseURI"
             ],
             "the client gained an import it did not have"
+        );
+    }
+
+    #[test]
+    fn the_client_is_one_script_that_connects_last() {
+        // It is kept in several files and sent as one. A second `<script>` would run after the
+        // first had connected, and `dagpane export` puts its configuration before the only one.
+        assert_eq!(CLIENT.matches("<script").count(), 1);
+        assert_eq!(CLIENT.matches("</script").count(), 1);
+        let at = |what: &str| {
+            CLIENT
+                .find(what)
+                .unwrap_or_else(|| panic!("the page has {what}"))
+        };
+        assert!(
+            at("CHARTS.line =") < at("frontDoor().then("),
+            "a page connects once it can draw what it is sent"
+        );
+    }
+
+    #[test]
+    fn no_two_files_of_the_page_give_one_name_to_two_things() {
+        // The files are joined into one script, where a second function of a name is not an error:
+        // it takes the place of the first, and whatever called that one calls the other.
+        let mut names = std::collections::BTreeSet::new();
+        for line in KEPT.lines() {
+            let line = line.strip_prefix("async ").unwrap_or(line);
+            let Some(rest) = ["function ", "const ", "let "]
+                .iter()
+                .find_map(|word| line.strip_prefix(word))
+            else {
+                continue;
+            };
+            let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_');
+            let name = &rest[..end.unwrap_or(rest.len())];
+            assert!(name.is_empty() || names.insert(name), "two of `{name}`");
+        }
+        assert!(names.len() > 300, "{} names", names.len());
+    }
+
+    #[test]
+    fn the_charts_stay_small() {
+        // Every viewer of every app is sent them, whether or not the app has a chart.
+        let charts = [
+            include_str!("charts/frame.js"),
+            include_str!("charts/plot.js"),
+            include_str!("charts/spread.js"),
+            include_str!("charts/arcs.js"),
+            include_str!("charts/cells.js"),
+            include_str!("charts/shapes.js"),
+            include_str!("charts/motion.js"),
+        ];
+        let bytes: usize = charts.iter().map(|file| page::sent_len(file)).sum();
+        // 33 KB are the frame of a chart, 31 what stands on a pair of axes, 6 the entrance and the
+        // brush, and 46 the kinds that lay themselves out in a way of their own. All twenty charts
+        // are drawn by that, so what comes on top of it is a new thing, and is paid for here.
+        let most = 120 * 1024;
+        assert!(
+            bytes < most,
+            "the chart files are {bytes} bytes together as they are sent, and {most} is the most \
+             they may be"
         );
     }
 

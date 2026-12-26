@@ -25,8 +25,9 @@ pub struct Config {
     /// The manifest, as text.
     pub manifest: String,
     /// One entry per `[[source]]`, keyed by the source's **name** — `"sales"`, not
-    /// `"sales.csv"`. A source the map does not carry is an error naming it, because a host
-    /// with no filesystem has no second place to look.
+    /// `"sales.csv"` — holding its text, decompressed, in the format the manifest gives the
+    /// source: CSV or JSON. Parquet is not text, and is refused. A source the map does not carry
+    /// is an error naming it, because a host with no filesystem has no second place to look.
     #[serde(default)]
     pub sources: BTreeMap<String, String>,
     /// One entry per `[app] renderers` script, keyed by the path the manifest declared —
@@ -106,26 +107,14 @@ impl Engine {
             let Some(text) = config.sources.get(&spec.name) else {
                 continue; // `compile_with` reports this, with the message it already has.
             };
-            // Named for the path the manifest gave it, so an unparseable CSV in a browser
-            // names the same file a server would have named.
-            let named = spec
-                .csv
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| format!("{}.csv", spec.name));
-            // Told what the server's reader was told: a column declared `text` is read as
-            // written here too, or a page would refuse the CSV the server accepted.
-            bound.insert(
-                spec.name.clone(),
-                Arc::new(
-                    dagpane_app::BytesSource::new(
-                        named,
-                        dagpane_app::FileFormat::Csv,
-                        text.as_str(),
-                    )
-                    .with_text_columns(manifest::declared_text(&spec.column)),
-                ),
-            );
+            // Read as the server reads it — the same format, `records`, limits and declared
+            // columns, and folded here too when the text is a feed of changes — or a page would
+            // refuse, or misread, the data the server accepted.
+            let source = manifest::read_source(spec, |spec| {
+                Ok(Arc::new(manifest::text_source(spec, text)?))
+            })
+            .map_err(|e| e.to_string())?;
+            bound.insert(spec.name.clone(), source);
         }
 
         let app = Arc::new(
@@ -204,6 +193,15 @@ impl Engine {
                     },
                 }
             }
+            ClientMessage::Browse { seq, pane, how } => match self.session.browse(&pane, how) {
+                Err(message) => ServerMessage::Rejected { seq, message },
+                Ok(panes) => ServerMessage::Patch {
+                    seq,
+                    panes,
+                    frontier: Vec::new(),
+                    stats: PassStats::idle(self.session.session()),
+                },
+            },
             ClientMessage::Set { seq, values } => match self.session.set(&values) {
                 Err(message) => ServerMessage::Rejected { seq, message },
                 Ok(()) => {
@@ -444,6 +442,29 @@ metric = { label = "Orders" }
     }
 
     #[test]
+    fn a_table_is_looked_through_here_as_it_is_over_the_socket() {
+        let mut c = config();
+        c.manifest += "\n[[pane]]\nid = \"rows\"\ncell = \"sales\"\ntable = { max_rows = 1, browse = true }\n";
+        let (mut e, _) = Engine::open(&c).unwrap();
+        let reply = e
+            .handle(r#"{"type":"browse","seq":9,"pane":"rows","sort":"amount","descending":true}"#);
+        let ServerMessage::Patch { seq, panes, .. } = serde_json::from_str(&reply).unwrap() else {
+            panic!("expected a patch, got {reply}")
+        };
+        assert_eq!((seq, panes.len()), (9, 1), "{reply}");
+        let dagpane_app::View::Table {
+            rows, total_rows, ..
+        } = &panes[0].view
+        else {
+            panic!("expected a table, got {reply}")
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(*total_rows > 1);
+        let refused = e.handle(r#"{"type":"browse","seq":10,"pane":"nope"}"#);
+        assert!(refused.contains(r#""type":"rejected""#), "{refused}");
+    }
+
+    #[test]
     fn a_control_that_moves_to_the_same_answer_sends_nothing() {
         let mut e = open();
         e.handle(r#"{"type":"set","seq":1,"values":{"floor":{"kind":"float","v":1.0}}}"#);
@@ -458,6 +479,34 @@ metric = { label = "Orders" }
             "no row sits between 1 and 2, so nothing on the page can have moved: {panes:?}"
         );
         assert!(stats.evaluated > 0, "the cells did run — they just agreed");
+    }
+
+    #[test]
+    fn a_source_is_read_as_the_format_its_manifest_gives_it_and_never_as_csv_instead() {
+        let over = |file: &str, text: &str| {
+            let mut c = config();
+            c.manifest = APP.replace("csv = \"sales.csv\"", &format!("file = {{ {file} }}"));
+            assert_ne!(c.manifest, APP);
+            c.sources.insert("sales".to_string(), text.to_string());
+            Engine::open(&c).map(|(_, init)| match init {
+                ServerMessage::Init { views, .. } => metric(&views, "total"),
+                other => panic!("expected an init frame, got {other:?}"),
+            })
+        };
+        let rows = r#"{"region":"a","amount":10}{"region":"b","amount":35}"#;
+        assert_eq!(over(r#"path = "sales.ndjson""#, rows).unwrap(), "45");
+        let page = format!(r#"{{"data":[{}]}}"#, rows.replace("}{", "},{"));
+        let at = r#"path = "sales", format = "json", records = "data""#;
+        assert_eq!(over(at, &page).unwrap(), "45");
+        // The page was handed text, whatever the file it came from was compressed with.
+        assert_eq!(over(r#"path = "sales.csv.gz""#, SALES).unwrap(), "45");
+        // Refused by name: a source that is not text, and text that is not what it says.
+        let e = over(r#"path = "sales.parquet""#, "PAR1").unwrap_err();
+        assert!(e.contains("sales") && e.contains("Parquet"), "{e}");
+        let e = over(r#"path = "sales.json""#, SALES).unwrap_err();
+        assert!(e.contains("sales.json") && e.contains("not JSON"), "{e}");
+        let e = over(r#"path = "sales.csv", max_rows = 1"#, SALES).unwrap_err();
+        assert!(e.contains("more than 1 rows"), "{e}");
     }
 
     #[test]
@@ -614,5 +663,27 @@ metric = { label = "Orders" }
                 .is_some(),
             "the forged frontier replaced the app's own rows"
         );
+    }
+
+    /// An export ships a source's file as it is, so a feed of changes is folded in the page.
+    #[test]
+    fn a_feed_of_changes_is_folded_in_the_page_too() {
+        let mut config = config();
+        config.manifest = APP.replace(
+            "csv = \"sales.csv\"",
+            "csv = \"sales.csv\"\nchanges = { preset = \"debezium-postgres\", key = [\"id\"] }",
+        );
+        config.sources.insert(
+            "sales".to_string(),
+            "op,source.lsn,before.id,after.id,after.region,after.amount\n\
+             c,1,,1,north,10\nc,2,,2,north,30\nu,3,,1,south,5\nd,4,2,,,\n"
+                .to_string(),
+        );
+        let (_, init) = Engine::open(&config).expect("compiles");
+        let ServerMessage::Init { views, .. } = init else {
+            panic!("expected an init frame")
+        };
+        assert_eq!(metric(&views, "n"), "1");
+        assert_eq!(metric(&views, "total"), "5");
     }
 }

@@ -5,12 +5,13 @@ here was read out of the manifest compiler, the CLI and the embedded client in t
 repository, and every command shown was run against the binary built from it.
 
 **The short version.** A dashboard is one TOML file. A viewer moves the controls its author
-declared and can send the result to somebody as a link; an author starts from a CSV with
-`dagpane new`, edits the file under `dagpane run --watch`, and sees each save in the open page.
-The author sets the page's theme and each pane's width, height and accent
-(§5c); a viewer can then rearrange, resize, hide and recolour the page for themselves, in
-their own browser, without changing anything for anybody else. Fonts, branding and number
-formatting beyond a metric's own options are not configurable in this version.
+declared and can send the result to somebody as a link; an author starts from a data file with
+`dagpane new`, edits the manifest under `dagpane run --watch`, and sees each save in the open
+page. The author draws a cell as any of twenty charts ([Charts](CHARTS.md)), and sets the page's
+theme and each pane's width, height and accent (§5c); a viewer
+can then rearrange, resize, hide and recolour the page for themselves, in their own browser,
+without changing anything for anybody else. Fonts, branding and number formatting beyond a
+metric's and a chart's own options are not configurable in this version.
 
 ---
 
@@ -113,7 +114,9 @@ hundred vectors of values over one allocation per source — the *source*, measu
 a cell computes are per viewer and are not free.
 
 **Start from the data.** `dagpane new <dir> --from data.csv` writes `<dir>/app.toml`, chosen
-from the CSV's columns:
+from the file's columns. It reads what a `file` source reads (§3a): CSV, JSON and Parquet, the
+first two compressed as well. For JSON whose rows are further in, `--records data.items` says
+where. It writes:
 
 * a dropdown for the first text column with 2 to 20 values, and a "minimum" slider for the
   first decimal column (a whole-number one only if there is none; a column named like an id,
@@ -123,23 +126,23 @@ from the CSV's columns:
 * 25 rows of the data — the largest first, when there is a measure to sort by;
 * in three sections, with each pane's width set, and the source re-read every 5 minutes.
 
-It is compiled against the CSV before it is written, so what it leaves behind always works, and
-it never overwrites an existing manifest. The CSV is **referenced, not copied** — relative to
-the manifest where they share a parent directory, absolute where they share nothing but the
-root — and by the path you gave, so a `current.csv` symlink a pipeline repoints each morning
-stays `current.csv`, and the dashboard shows that morning's file. If the dropdown's column has
-a value `all`, "everything" is spelled another way so both stay selectable, and a column whose
-name would repeat one of the starter's own (`data`, `total`, `min_amount`…) gets a suffix.
-Everything it writes is ordinary TOML, commented, meant to be edited.
+It is compiled against the file before it is written, so what it leaves behind always works, and
+it never overwrites an existing manifest. The file is **referenced, not copied** — relative to
+the manifest where they share a parent directory, absolute where they share nothing but the root
+— and by the path you gave, so a `current.csv` symlink a pipeline repoints each morning stays
+`current.csv`, and the dashboard shows that morning's file. If the dropdown's column has a value
+`all`, "everything" is spelled another way so both stay selectable, and a column whose name
+would repeat one of the starter's own (`data`, `total`, `min_amount`…) gets a suffix. Everything
+it writes is ordinary TOML, commented, meant to be edited.
 
 **Edit with the page open.** `dagpane run app.toml --watch` reloads on save: the manifest, the
-renderer scripts it names, and the local files its sources read. A save that compiles reaches
-every open page within about a second — it is the reconnect a page already makes when a
-server restarts, so the page keeps its filters and its viewer's layout, including through a
-rename of the app. A save that does **not** compile is printed with its line and the last
-version that compiled keeps serving; the next save tries again. So does a save that compiles
-but cannot read a source the open pages are showing — a database that blinks mid-save does not
-empty a pane. A changed **renderer script** reaches open pages too: a page imports its
+renderer scripts it names, and the local files its sources read, a `ca_file` among them. A save
+that compiles reaches every open page within about a second — it is the reconnect a page already
+makes when a server restarts, so the page keeps its filters and its viewer's layout, including
+through a rename of the app. A save that does **not** compile is printed with its line and the
+last version that compiled keeps serving; the next save tries again. So does a save that
+compiles but cannot read a source the open pages are showing — a database that blinks mid-save
+does not empty a pane. A changed **renderer script** reaches open pages too: a page imports its
 renderers again when it reconnects. Without `--watch`, a change to the manifest needs a restart.
 
 ```console
@@ -170,12 +173,12 @@ time and never a setting that silently does nothing.
 `Host` header, and recompiles an app when its file changes — so in that mode editing a
 manifest is the deploy.
 
-`dagpane export` writes the same page with the engine compiled into it and the rows inlined:
-a folder for any static host, with the same controls and the same counts. It has to be
-**served over `http://`** — a browser refuses to load modules and WebAssembly from a
-`file://` origin, and the page tells you so if you try. `python3 -m http.server` in the folder
-is enough. What it does not have is what a server was doing — no sign-in, no scheduled
-refresh, no HTTP or SQL sources — and it is as big as its data, which the command prints.
+`dagpane export` writes the same page with the engine compiled into it and the rows inlined: a
+folder for any static host, with the same controls and the same counts. It has to be **served
+over `http://`** — a browser refuses to load modules and WebAssembly from a `file://` origin,
+and the page tells you so if you try. `python3 -m http.server` in the folder is enough. What it
+does not have is what a server was doing — no sign-in, no scheduled refresh, no source that is
+not a CSV or JSON file (§3k) — and it is as big as its data, which the command prints.
 
 The engine is not inside the `dagpane` binary, which is why the `cargo build` comes first —
 from the same source as the binary, because the page's glue comes from the binary and the
@@ -196,13 +199,15 @@ subtitle = "26 weeks, four regions, three segments"   # optional
 
 ## 2. The controls
 
-Five kinds. Each sets a cell of the same name; `label` is what the viewer reads.
+Seven kinds. Each sets a cell of the same name; `label` is what the viewer reads.
 
 | kind | options | notes |
 |---|---|---|
 | `slider` | `min`, `max`, `step`, `default` | all four required |
 | `number` | `default`, optional `min`, `max` | a typed box rather than a track |
-| `select` | `options`, `default` | `default` must be one of `options` |
+| `select` | `options` or `options_from`, `default` | a dropdown; `default` must be one of the choices |
+| `multi_select` | `options` or `options_from`, optional `default = [...]` | several at once; pairs with the `in` filter (§4). Up to 50 may be picked |
+| `date_range` | optional `default = ["2026-01-01", "2026-03-31"]` | two days, both included; pairs with the `between` filter. A day left empty is open on that side: `["2026-01-01", ""]` |
 | `checkbox` | `default` | sets a boolean cell |
 | `text` | `default`, `placeholder` | free text; pairs with the `contains` filter |
 
@@ -218,6 +223,30 @@ label = "Minimum order value"
 slider = { min = 0.0, max = 800.0, step = 25.0, default = 0.0 }
 ```
 
+**Choices read from the data.** `options_from` takes them from a column of a source, so a region that
+appears tomorrow is in the list tomorrow:
+
+```toml
+[[input]]
+name = "regions"
+label = "Regions"
+multi_select = { options_from = { source = "sales", column = "region" } }
+
+[[input]]
+name = "region"
+label = "Region"
+select = { options_from = { source = "sales", column = "region" }, options = ["all"], default = "all" }
+```
+
+They are the column's different values in order, after any `options` you write. They are read when the
+app starts and at each refresh, and an open page gets the new list without a reload. A column of more
+than 1,000 different values is refused: that is a `text` control. A value somebody picked stays picked
+when it leaves the data, and its panes show that there is nothing for it.
+
+These lists are of the whole source, whatever the other controls are set to. So **an embed with a locked
+value is not sent them**: a page locked to one customer would otherwise list the others. Write the
+choices in `options` there.
+
 ## 3. Where the data comes from
 
 ```toml
@@ -226,23 +255,84 @@ name = "sales"
 csv = "sales.csv"              # short form of file = { path = "sales.csv", format = "csv" }
 ```
 
+This section is the reference: every key, what it is when you leave it out, and what it refuses.
+[Connecting your data](DATA-SOURCES.md) is the guide. It starts from how your data arrives today
+and gives a whole block to copy.
+
 Paths are relative to the manifest's own directory, never to the directory you started the
-process from, so an app behaves the same wherever it is launched. Six forms:
+process from, so an app behaves the same wherever it is launched. A source is exactly one of
+these:
 
-| form | needs |
+| kind | reads | |
+|---|---|---|
+| `csv = "…"`, `file = { … }` | a file: CSV, JSON or Parquet | §3a |
+| `http = { … }` | a URL that answers with one | §3b |
+| `sql = { … }` | a query on Postgres, MySQL or MariaDB | §3e |
+| `bucket = { … }` | the objects under a prefix of a bucket: S3 and what speaks its protocol, Google Cloud Storage, Azure Blob | §3f |
+| `push = { … }` | nothing: a program that embeds dagpane appends to it | §3j |
+
+`http`, `sql` and `bucket` are features of the build. From 0.5.0 the published container image
+has all three. A binary you build has the ones you ask for, as in
+`cargo install --locked --path crates/cli --features http,sql,bucket` (Rust 1.88 for `sql` and
+`bucket`, 1.85 for the rest), and one without them says so when it compiles the app:
+
+```console
+$ dagpane check http.toml
+dagpane: http.toml: source `s`: this build cannot read a URL: it was compiled without the `http` feature (`cargo build --features http`)
+```
+
+Any source may carry these as well:
+
+| key | |
 |---|---|
-| `csv = "…"` or `file = { path, format, max_rows, max_bytes, columns }` | nothing; `format` is `csv` or `parquet`, defaulting to the extension (Parquet needs the `parquet` feature, on in a released binary); `max_rows` and `max_bytes` bound a Parquet file, and `columns` names the ones it reads (see below) |
-| `http = { url = "…", format = "…", bearer_env = "…", max_rows, max_bytes, columns }` | a binary built with the `http` feature; `format` is `csv` (the default) or `parquet`; `bearer_env` is optional; `max_bytes` caps the body, `max_rows` and `columns` a Parquet body |
-| `sql = { dsn, query, watch }` | a binary built with the `sql` feature |
-| `bucket = { uri = "s3://…/prefix/", select, match, ready, … }` | a binary built with the `bucket` feature; the objects under a prefix of an S3-compatible store (see below) |
-| `push = { window, max_rows, coalesce }` | a program that embeds dagpane to append batches to it, and a `[[source.column]]` declaration; rows an application sends rather than rows read from somewhere, held for a `window` of 7 days at most (see below) |
-| `refresh_secs = N` on any source | nothing: a running `run`, `serve` or `host` re-reads it every N seconds while anybody is viewing the app, puts the rows in the shape the app holds (a column added upstream is dropped and named, a reorder absorbed) and refuses rows that lost or retyped a column it holds; the page labels each pane with the age of what it shows, and says when a refresh is failing (see below). `dagpane refresh` re-reads regardless |
-| `[[source.column]]` entries on any source | nothing: the columns it declares, which every read is held to (see below) |
-| `order_by = ["…", …]` on any source but `push` | nothing: every read is sorted by these columns, ascending, nulls last, before anything weighs it, so the same rows exported in another order are the same data and nothing reruns. Opt-in, since it is a sort per read (one pass over the key when the rows already arrive in order). On a declared source it names declared columns. `dagpane check` warns when the key leaves rows tied, since those keep the file's order |
+| `refresh_secs = N` | a running `run`, `serve` or `host` re-reads it every N seconds while anybody is viewing the app, 0 counting as 1. For an `http`, `sql` or `bucket` source `dagpane worker` can do that instead, viewers or none, once for every replica ([OPERATIONS](../OPERATIONS.md#pulling-each-source-once-dagpane-worker)). It puts the rows in the shape the app holds (a column added upstream is dropped and named, a reorder absorbed) and refuses rows that lost or retyped a column it holds; the page labels each pane with the age of what it shows, and says when a refresh is failing (§3i). Left out, the source is read once, at start-up. `dagpane refresh` re-reads regardless |
+| `[[source.column]]` entries | the columns it declares, which every read is held to (§3h) |
+| `order_by = ["…", …]` | every read is sorted by these columns, ascending, nulls last, before anything weighs it, so the same rows exported in another order are the same data and nothing reruns. Opt-in, since it is a sort per read (one pass over the key when the rows already arrive in order). On a declared source it names declared columns. `dagpane check` warns when the key leaves rows tied, since those keep the file's order. Not for `push` |
+| `[source.changes]` | the rows are a feed of changes, and the app sees the table they leave (§3g). Not for `push` |
 
-A server that wants a token gets one from the environment, never from the manifest or the URL.
-`bearer_env` names the variable; each request reads it and sends `Authorization: Bearer <value>`,
-so a rotated token is picked up by the next refresh:
+### 3a. A file
+
+`file = { path = "…", … }`:
+
+| key | left out | |
+|---|---|---|
+| `path` | | one file. A directory or a pattern is not read |
+| `format` | the extension | `csv`, `json` or `parquet`; `ndjson` and `jsonl` are other names for `json`. The extensions are `.csv`, `.json`, `.ndjson`, `.jsonl` and `.parquet`, with `.gz`, `.gzip`, `.zst` or `.zstd` allowed after a text one (`orders.csv.gz`). Any other needs `format` |
+| `records` | each document is a row, or an array of them | JSON only: the path to the rows, `"data.items"` (§3c) |
+| `columns` | every column | Parquet only: the columns to read, in the order the app should see them (§3d) |
+| `max_rows` | 1,000,000, but for the CSV below | refuse more rows than this |
+| `max_bytes` | 256 MiB, but for the CSV below | refuse more bytes than this, as an integer: `max_bytes = 536_870_912` for 512 MiB |
+
+A CSV or JSON file may be compressed with gzip or zstd, one stream or several end to end. The
+first bytes say so, whatever the name, and there is nothing to set. `max_bytes` then holds the
+text **once decompressed**: a small file that unpacks to more is refused as it passes the limit.
+`max_bytes` also holds what the rows take in memory. A CSV that is not compressed is the one
+format with no default: it is read however long it is, until you name a limit, and a `max_bytes`
+you name holds its text alone. `max_rows = 0` and `max_bytes = 0` are refused, since they would
+refuse every read.
+
+A refresh looks at the file's modification time and length, and reads it when either moved.
+
+### 3b. A URL
+
+`http = { url = "…", … }`:
+
+| key | left out | |
+|---|---|---|
+| `url` | | `http://` or `https://` |
+| `format` | `csv` | `csv`, `json` or `parquet`. Never guessed from the URL or the answer: one endpoint may answer all of them at one path. Left out, an answer that is JSON objects or arrays, one or several, or whose first line is, is refused; every other is read as CSV, a bare `42` or `"text"` included |
+| `records`, `columns`, `max_rows` | as a file's | `columns` still fetches the whole body |
+| `max_bytes` | 256 MiB, a CSV included | caps the body, and the text it decompresses to |
+| `timeout_secs` | 30 | for the whole exchange, or for each page of one with `pages` |
+| `pages` | one answer | how to find the next page of a JSON API (below) |
+| `bearer_env` | no token | the **name** of the environment variable holding a token, sent as `Authorization: Bearer <value>` |
+| `header_env` | no header | `{ name = "X-Api-Key", env = "API_KEY" }`: one header, and the **name** of the variable holding its value. Sent beside `bearer_env`, unless it is `Authorization` itself. A header that says how the request is sent, such as `Host`, is refused |
+| `oauth` | no token | `{ token_url = "…", client_id = "…", client_secret_env = "NAME" }`, and `scope`, `audience` and `send` where the API wants them: a token fetched with a client's credentials, and renewed ([how](DATA-SOURCES.md#one-that-gives-a-program-a-token-oauth)) |
+| `body` | a `GET` | a table or a JSON string, sent as JSON in a `POST` ([how](DATA-SOURCES.md#one-that-is-asked-with-a-post)) |
+| `separator`, `decimal` | `,` and `.` | how a CSV answer is written (§3c) |
+
+A server that wants a token gets one from the environment, never from the manifest or the URL. A
+process keeps the environment it was started with, so a new token needs a restart:
 
 ```toml
 [[source]]
@@ -254,16 +344,88 @@ http = { url = "https://data.example.com/v1/export?path=/marts/revenue.parquet&f
 $ DATA_TOKEN=… dagpane run app.toml
 ```
 
-An unset variable is an error that names it, and nothing is sent in its place. A bearer token
-is sent over `https://`, or over `http://` only to this machine (`localhost`, `127.0.0.1`,
-`[::1]`); `http://` to anywhere else is refused when the app compiles. Such a request also
-ignores `HTTP_PROXY` and `ALL_PROXY`, which would otherwise carry the token in clear text to the
-proxy; over `https://` a proxy only tunnels encrypted bytes and is still used. A redirect never
-carries the token on.
+An unset or empty variable is an error that names it, and nothing is sent in its place. A token
+or a header is sent over `https://`, or over `http://` only to this machine (`localhost`,
+`127.0.0.1`, `[::1]`); `http://` to anywhere else is refused when the app compiles. Such a
+request also ignores `HTTP_PROXY` and `ALL_PROXY`, which would otherwise carry the token in
+clear text to the proxy; over `https://` a proxy only tunnels encrypted bytes and is still used.
+Up to five redirects are followed, and none carries the token on.
 
-A mart is usually Parquet, and dagpane reads it directly — from disk, or from an export
-endpoint that serves Parquet. `format` is named for a URL, never guessed: one endpoint answers
-both at one path.
+A refresh sends a `HEAD`, and reads the body when the `ETag` moved, or where there is none the
+`Last-Modified`. A server that gives neither, or answers a `HEAD` with 405 or 501, has its body
+read at every tick. Any other error to the `HEAD` is the source's error, and no `GET` is tried: a
+URL pre-signed for `GET` answers 403 and cannot be read. An answer of 429 or 5xx, or none, is
+tried again at the next tick; any answer but a success leaves the app the rows it had. A source with a
+`body` is a `POST` at every refresh and never a `HEAD`.
+
+**`pages`** reads an API that answers a page at a time, all of it, as one table. Say it the way the
+API's own documentation does:
+
+| | the next page is |
+|---|---|
+| `pages = { next = "links.next" }` | at the address in this field of the answer |
+| `pages = { cursor = "meta.next_cursor", param = "cursor" }` | at the same address, with the token in this field sent back in this parameter |
+| `pages = { link = true }` | at the address the `Link` header gives as `rel="next"` |
+| `pages = { number = "page" }` | the next number in this parameter, from 1, or from `from = 0` |
+| `pages = { offset = "offset" }` | past the rows so far, their number in this parameter |
+
+```toml
+[source.http]
+url = "https://api.example.com/v2/tickets?per_page=100"
+format = "json"
+records = "data"
+bearer_env = "TICKETS_TOKEN"
+pages = { cursor = "meta.next_cursor", param = "cursor" }
+```
+
+The first three end when the field or the header is missing, null or empty. The last two end at a page
+with no rows, so they ask once more than there are pages. An `offset` already in `url` is where the
+rows start. Ask for the most rows a page the API allows.
+
+- **All of them or none.** A page that fails, a `Link` header that cannot be read, or a page 101,
+  refuses the whole read, and the app keeps the rows it had: some of the pages would look like all of
+  them. `max = 500` in `pages` raises the hundred. `max_rows` and `max_bytes` hold all the pages
+  together.
+- **An address in an answer chooses a path and a query, and never a host.** Every page is asked of the
+  scheme and host in `url`, since the token goes with each.
+- **Every refresh reads every page.** Nothing says cheaply that none of them changed. When there are
+  many, a longer `refresh_secs` and a [`dagpane worker`](../OPERATIONS.md#pulling-each-source-once-dagpane-worker)
+  keep you inside the API's rate limit.
+- A row that moves from one page to another while they are read may be in both or in neither. If the API
+  can sort by something that does not change, such as when a row was created, ask it to.
+
+### 3c. CSV and JSON
+
+**CSV** has a header row, commas, `"` around a field that needs it (`""` for a quote inside one)
+and UTF-8 text. An empty field is a missing value. Another separator is said, with `separator =
+";"` or `"tab"`, and so is a comma in place of a decimal point, with `decimal = ","`; a `.tsv` has
+tabs without being told. A quoted field that runs
+over a line's end, a line with more or fewer fields than the header and UTF-16 are refused, with
+the line where there is one. Types are decided over every row: `int` when every value is a whole
+number, else `float`, else `bool` for `true` and `false`, else `text`.
+
+**JSON** is an array of objects, one object per line, objects one after another with nothing
+between them, or one object, which is one row. `format = "json"` reads all of them.
+
+- **`records`** names where the rows are, with a dot between names: `records = "data.items"`
+  reads the array at `items` inside `data`, in each document. An object there is one row, and
+  `null` none. A path that is not there is refused with the names that are. One object that
+  holds an array of objects is refused without `records`, with the path it probably wants.
+- **A nested object** becomes columns named by path: `{"team": {"name": …}}` is `team.name`. A
+  nested array is kept as its JSON text.
+- **A missing key** is a missing value, and so is `null`. An empty string is an empty string.
+- **Types** are decided over every row, as for a CSV, but by what was written: `"7"` is text.
+  Whole numbers and fractions together are `float`, a whole number too long for 64 bits makes
+  the column `text`, and so does any other mix. A time is text.
+- **Refused**, naming the field: an object and a plain value under one name (declare it `text`
+  to keep both as written), one key twice in an object, more than 1,000 columns, nesting past
+  128 levels, `NaN`, an array of anything but objects, an empty file. An empty array is refused
+  too, unless the source declares its columns: then it is a table of no rows.
+
+### 3d. Parquet
+
+A mart is usually Parquet, and dagpane reads it directly — from disk, from a bucket, or from an
+export endpoint that serves it. A build needs the `parquet` feature, on by default.
 
 ```toml
 [[source]]
@@ -283,15 +445,9 @@ What a Parquet source maps, and what it refuses (by the column's name, before re
 | floats, and decimals up to 128 bits (a stated precision trade-off) | `float` |
 | booleans | `bool` |
 | strings | `text`, kept dictionary-encoded where the file and the backend allow |
-| dates; timestamps | `text`: `2026-11-12`; `2026-11-12T12:00:00Z` (`Z` when UTC-adjusted), which a `line` pane's date axis plots |
+| dates; timestamps | `text`: `2026-11-12`; `2026-11-12T12:00:00Z` (`Z` when UTC-adjusted), which the date axis of a `chart` or a `line` pane plots |
 | nested columns, binary, times of day, durations, intervals | refused |
 | codecs other than Snappy, zstd or none; the `DELTA_BYTE_ARRAY` encoding | refused |
-
-A Parquet source is **bounded**: by default a million rows and 256 MiB, both for the file and
-for what reading it takes. A source sets its own with `max_rows` and `max_bytes` (bytes, as an
-integer: `max_bytes = 536_870_912` for 512 MiB). On a CSV `file` both are an error, because a
-CSV is read whole and nothing would keep them. On an `http` source `max_bytes` caps the body of
-either format, CSV included, and `max_rows` is for Parquet only.
 
 A file larger than `max_bytes` is refused before it is read, unless the source names its
 `columns` (below). Otherwise it is read once, whole,
@@ -316,16 +472,94 @@ name = "orders"
 file = { path = "marts/orders_daily.parquet", columns = ["day", "region", "revenue"] }
 ```
 
-The other columns are never read off disk, never decoded, never counted against `max_bytes`,
-and never a reason to refuse the file — a nested column, a codec dagpane does not take or a
-page too large for the limit only matter in a column that is read. A file refused for a column
-dagpane does not map says so and suggests `columns`. dagpane reads the file's footer, then only
-the named columns' bytes, and `max_bytes` holds those: a file far larger than `max_bytes`
-loads when the columns named are small. An `http` source still fetches the whole body, which
-`max_bytes` must hold. A name the file does not have is refused when the app compiles, with the
-closest name it does have; so is an empty list, a name given twice, and `columns` on a CSV,
+The other columns are never read off disk, never decoded, never counted against `max_bytes`, and
+never a reason to refuse the file — a nested column, a codec dagpane does not take or a page too
+large for the limit only matter in a column that is read. A file refused for a column dagpane
+does not map says so and suggests `columns`. dagpane reads the file's footer, then only the
+named columns' bytes, and `max_bytes` holds those: a file far larger than `max_bytes` loads when
+the columns named are small. An `http` source still fetches the whole body, which `max_bytes`
+must hold. A name the file does not have is refused when the app compiles, with the closest name
+it does have; so is an empty list, a name given twice, and `columns` on a CSV or a JSON file,
 which is parsed whole. A cell that reads a column the list leaves out fails the same way it
 would for any missing column, naming it.
+
+A table Lakeleto wrote carries its provenance in the footer (`lakeleto.provenance`: which table,
+created when, how many rows); `dagpane_connect::parquet::provenance_file` reads it without
+touching a row, and a load labels its panes from the footer it read (see *And which table it
+reads*, §3i).
+
+### 3e. A query on Postgres, MySQL or MariaDB
+
+```toml
+[[source]]
+name = "orders"
+refresh_secs = 300
+sql = { dsn_env = "ORDERS_DSN", query = "select region, revenue, changed from orders_daily", watch = "changed" }
+```
+
+| key | left out | |
+|---|---|---|
+| `dsn_env` | | the **name** of the environment variable holding the connection string, read at each connection |
+| `dsn` | | the connection string itself, for one that holds no secret. Exactly one of the two |
+| `query` | | one `select`, `with`, `table` or `values`. No `;` inside it and no `$1` |
+| `watch` | the row count alone | a column of the result whose greatest value moves with every change |
+| `ca_file` | the public authorities | a PEM file of certificate authorities to trust beside them, relative to the manifest. Refused on a connection that is not encrypted |
+| `timeout_secs` | 30 | how long the database may work on the query before it stops it. 0 is refused |
+| `max_rows` | no limit | refuse a larger result |
+
+`sslmode=require` in the connection string encrypts, and always verifies the server's
+certificate and its name; `verify-ca` and `verify-full` do the same. There is no mode that
+encrypts without verifying. With `prefer`, `disable` or none, the connection is plain text.
+`sslrootcert` is refused: that is `ca_file`. A password holding `@`, `/`, `?` or `%` is written
+percent-encoded.
+
+| in Postgres | in dagpane |
+|---|---|
+| `smallint`, `integer`, `bigint` | `int` |
+| `real`, `double precision` | `float` |
+| `boolean` | `bool` |
+| `text`, `varchar`, `char(n)`, `name`, `citext`, an enum, `uuid` | `text` |
+| `numeric` | `float`, the nearest to it. 2^53 or more is refused, since a float is not exact to the unit there: write `::float8` to have it rounded, or `::text` for every digit |
+| `numeric(12,0)` and any declared with no fraction | `int` |
+| `date`; `time`; `timestamp`; `timestamptz` | `text`: `2026-11-12`; `09:30:00`; `2026-11-12T09:30:00`; `2026-11-12T09:30:00Z`, in UTC |
+| a domain | what it is a domain over |
+| `json`, `interval`, arrays and the rest | refused by the column's name, with what to write |
+
+**MySQL and MariaDB** take the same keys, with a connection string that begins `mysql://` or
+`mariadb://`:
+
+```toml
+sql = { dsn_env = "SHOP_DSN", query = "select day, region, sum(amount) as revenue from orders group by day, region" }
+```
+
+```console
+$ export SHOP_DSN='mysql://dashboard:…@db.example.com:3306/shop?ssl-mode=REQUIRED'
+```
+
+`ssl-mode=REQUIRED`, `VERIFY_CA` and `VERIFY_IDENTITY` all encrypt and verify the certificate and the
+name, and `ca_file` is as above. With `PREFERRED`, `DISABLED` or none, the connection is plain text, and
+MySQL 8's own way of signing in then works only for a user who has signed in over an encrypted one since
+the server started; use an encrypted one.
+
+| in MySQL and MariaDB | in dagpane |
+|---|---|
+| every integer type, `year`, and a `decimal` with no fraction, such as `count(*)` | `int`. `boolean` is `tinyint(1)` there, so it is 0 or 1 |
+| `float`, `double` | `float` |
+| `date`, `datetime`, `timestamp`, `time`, `char`, `varchar`, `text`, `enum`, `set` | `text`. A `timestamp` is given in UTC |
+| `decimal(10,2)` and any with a fraction | `float`, the nearest to it. 2^53 or more is refused: write `price + 0e0` to have it rounded, or `cast(price as char)` |
+| `json`, `bit`, `binary`, `blob`, geometry | refused by the column's name, with what to write |
+
+Each read is one connection and one read-only transaction. Connecting takes 10 seconds at most
+for each host, unless the string sets `connect_timeout`. A refresh runs
+`select count(*), max(watch)` over the query, and runs the query again for the rows when either
+moved. So the database does the query's work at every tick, for each process that has a viewer, or
+once in all when a worker reads for them. Without a `watch` an `UPDATE` that
+changes values and not the count is never seen, and `dagpane check` warns of it. With one, an
+`UPDATE` that commits with a value no greater than one already read moves neither, unless its row
+alone held the greatest, and is not seen by itself: its rows are read when a later change moves
+the count or the greatest value, and until then the page shows the old ones.
+
+### 3f. A bucket
 
 A **bucket prefix** is many objects, and a source is one table, so it says which:
 
@@ -343,26 +577,125 @@ access_key_env = "LAKE_KEY_ID"
 secret_key_env = "LAKE_SECRET"
 ```
 
-| field | |
-|---|---|
-| `select` | `newest` (the default): the newest object matching `match`. `all`: every one, in key order, concatenated — of one format and one set of columns and types, or refused naming the object and the column. `key`: the one object the URI names |
-| `match` | objects by the last part of their key, `*` any run and `?` any one character. Omitted: every object whose name does not start with `_` or `.` |
-| `ready` | a marker beside the prefix that must be present and no older than what is read. Until it is, the prefix is mid-publish: the app does not compile against it, and a refresh keeps the rows it has and looks again next time. It is only as good as the publisher's half of it: remove the marker before changing the prefix, write it after the objects |
-| `access_key_env`, `secret_key_env`, `session_token_env` | the **names** of the environment variables holding the credentials, read at each request. Neither named: requests go unsigned, for a public bucket |
-| `region`, `endpoint` | the store's region (`us-east-1` by default), and an origin for a store other than AWS's (MinIO, R2), addressed path-style. Credentials never go over plain `http` to another machine |
-| `format`, `max_rows`, `max_bytes`, `columns` | as a file's. `max_bytes` holds what is read of every object selected; with `columns`, a Parquet object's footer and those columns' chunks are fetched by ranged requests |
+| key | left out | |
+|---|---|---|
+| `uri` | | `s3://bucket/prefix/`, or with `select = "key"` the one object. `gs://bucket/prefix/` for Google Cloud Storage; `abfss://container@account.dfs.core.windows.net/prefix/` or `https://account.blob.core.windows.net/container/prefix/` for Azure ([more](DATA-SOURCES.md#google-cloud-storage-and-azure-blob)) |
+| `select` | `newest` | `newest`: the matching object written last, and only that one, so not for a run that writes several. `all`: every one, in key order, as one table. `key`: the object the URI names |
+| `last` | every object | with `select = "all"`, only the N objects written last, still read in key order. It counts objects, not days or partitions. 0 is refused |
+| `match` | names that do not start with `_` or `.` | objects by the last part of their key, `*` any run and `?` any one character |
+| `ready` | no marker | a marker beside the prefix that must be present and no older than what is read. Until it is, the prefix is mid-publish: the app does not compile against it, and a refresh keeps the rows it has and looks again next time. It is only as good as the publisher's half of it: remove the marker before changing the prefix, write it after the objects. Neither this nor `match` goes with `select = "key"` |
+| `partitions` | no such columns | `["dt", "region"]`: the `dt=…` and `region=…` directories in an object's key, as columns after its own (below) |
+| `format` | each object's extension | as a file's. The objects of one source are of one format |
+| `region` | `us-east-1` | an S3 bucket's region. It is not taken from the environment, and is refused for the other two |
+| `endpoint` | the cloud's own | an origin for another store (MinIO, R2, an emulator), `https://host:port`, addressed path-style |
+| `credentials` | | `"ambient"`: the credentials of wherever dagpane runs (below) |
+| `access_key_env`, `secret_key_env`, `session_token_env` | | the **names** of the environment variables holding the credentials, read at each request. The first two go together, and none goes with `credentials`. An Azure account's key is `secret_key_env` alone. With no credentials of either kind, requests go unsigned, for a public bucket |
+| `records`, `columns` | as a file's | with `columns`, a Parquet object's footer and those columns' chunks are fetched by ranged requests |
+| `max_rows`, `max_bytes` | as a file's, but 256 MiB for a CSV too | hold every object selected, together |
+| `timeout_secs` | 30 | for each request |
 
-A poll costs one listing: the source's version is the digest of the objects it selects and
-the marker, so a prefix that publishes daily moves its bytes once a day however often it is
-checked. Every read names the ETag the listing gave (`If-Match`), so an object replaced while
-it is read is refused and read again at the next refresh, never read half old and half new. A
-store that gives an object no ETag has it read whole, in one response; reading it by its
-`columns` would take ranges no ETag pins to one version, and is refused.
+**Under `all`, one table is made of every object.** CSV and JSON objects may have different
+columns: the table has the columns of all of them, a type is decided over all of them, and a row
+is missing what its object had no column for. Parquet objects have one shape, and one that
+differs is refused by its key and the column.
 
-**A bucket source reads files, not tables.** It has no Iceberg reader, so it does not apply an
-Iceberg table's row deletes, and the data files under such a table's prefix are not the table.
-Read an Iceberg table that has deletes through an export that applies them (for example
-Lakeleto's `/v1/export`, as an `http` source), not as raw files.
+**Directories that start with `_` or `.` are never read**, `match` or not: `_temporary/` under a
+write in progress, `_delta_log/`. A `_day=1/` is a partition and is read. A `uri` that names
+such a directory itself is taken at its word.
+
+**A partition's value** is the directory's, `%2F` and the like undone, and
+`__HIVE_DEFAULT_PARTITION__` or nothing at all is a missing value. The column's type is decided
+over every matching object, as a CSV column's is, but stays `text` when a value would not print
+back as it was written: `01`. A type you declare wins. Refused: a name no directory of an object
+has, one directory name twice in a key with two values, and a name the objects already have as a
+column. Declare the partitions and nothing else, to count rows by day, and all that is read of a
+Parquet object is how many rows its footer says it has.
+
+**Ambient credentials** are the first of these that is set up: `AWS_ACCESS_KEY_ID` and
+`AWS_SECRET_ACCESS_KEY` in the environment; a web identity token, as an EKS service account with
+a role has; the container endpoint of ECS or EKS Pod Identity; the EC2 instance's role. If that
+one fails the source says so, and the next is not tried. They are looked up once for the process.
+The last three are renewed before they expire; keys in the environment are not. Shared config
+files and profiles are not read. Credentials of either kind never go over plain `http` to another
+machine.
+
+A poll costs one listing, a request per thousand objects under the prefix: the source's version
+is the digest of the objects it selects and the marker, so a prefix that publishes daily moves
+its bytes once a day however often it is checked. Under `all`, a poll that finds one object more
+fetches that one: the others are kept as they were fetched, up to `max_bytes` of them, beside
+the table. It lists a prefix of more than one page once more before it uses them. A prefix that
+lists more than 100,000 objects is refused. Every read names the ETag
+the listing gave (`If-Match`), so an object replaced while it is read is refused and read again
+at the next refresh, never read half old and half new. A store that gives an object no ETag has
+it read whole, in one response; reading it by its `columns` would take ranges no ETag pins to
+one version, and is refused.
+
+**A bucket source reads files, not tables.** It has no Iceberg or Delta reader, so it does not
+apply such a table's row deletes, and the data files under its prefix are not the table.
+`select = "all"` over one is refused by name. One read through `newest`, or by a `uri` inside
+its data directory, is not recognised. Publish the rows you want as plain files, or read the
+table through an export that applies its deletes (for example Lakeleto's `/v1/export`, as an
+`http` source).
+
+### 3g. A feed of changes
+
+A tool that follows a database writes what happened to a row, not the row. With `changes`, a
+source of any kind but `push` reads such a feed, and the app sees the table it leaves: for each
+key, the row of its latest change, unless that was a delete.
+
+```toml
+[[source]]
+name = "customers"
+file = { path = "customers-changes.ndjson" }
+
+[source.changes]
+key = ["id"]
+order_by = ["version"]
+op = "kind"
+delete = ["removed"]
+```
+
+| key | left out | |
+|---|---|---|
+| `key` | | the columns that identify a row, by their names in the result. Required |
+| `preset` | | `debezium-postgres`, `debezium-mysql` or `dms`: the rest of this table, filled in for that tool. A key set beside it wins |
+| `order_by` | the order the feed is read in | the feed's columns that say which change is later, the first weighing most. On a tie, the one read later. `dms` requires it |
+| `op` | | the feed's column that names the operation |
+| `insert`, `update`, `delete`, `skip` | | the values of `op` that mean each. List at least one. With `insert` or `update` given, an empty list too, a value no list has is refused; without either, it is taken for the row as it now is |
+| `deleted` | | instead of `op`: a column that marks a deleted row. Empty, `0`, `false`, `f`, `no`, `n` and `null` mean it is not one; anything else that it is |
+| `row` | the whole record | the part of a record that is the row: `after`, for the columns under `after.` |
+| `key_from` | | the part a delete's key is in when `row` has none: `before` |
+
+With neither `op` nor `deleted`, the result is the latest row of each key, and nothing is
+deleted. The columns `op` or `deleted` name are not in the result. Everything else said of the
+source — `[[source.column]]`, the source's own `order_by` — is about the result, and `key` must
+be among the columns it declares.
+
+| preset | operation | row, and a delete's key | order |
+|---|---|---|---|
+| `debezium-postgres` | `op`: `c`, `u`, `d`; `r` is the snapshot; `m` is passed over | `after`, `before` | `source.lsn` |
+| `debezium-mysql` | the same | the same | `source.file`, `source.pos`, `source.row` |
+| `dms` | `Op`: `I`, `U`, `D`; none is the full load | the record | yours to name |
+
+A row of the snapshot or the full load is older than every change, whatever its own time or
+position says. In an `order_by` column whose every value is a whole number, a Postgres log
+position or a time in UTC, text is compared as what it says and not by its letters.
+
+Refused, naming the row and the column: a change with no value in a `key` or an `order_by`
+column, an operation no list has, Debezium's truncate (`t`), a number too long to be told from
+its neighbour (declare it `text`). So are two operations listed apart that the feed's reader
+makes one number of, as `01` and `1`: declare the source's columns and they are read as written.
+A refused feed leaves the app the rows it had.
+
+**The feed is all there is.** It is read whole and folded afresh, so it has to hold every row's
+first record and every change since: `last`, `newest` or an expired object loses rows. The
+limits hold the feed, not the result. A change carries the whole row; a part of one is not
+merged into the row before it, and Debezium's `__debezium_unavailable_value` is shown as it
+stands. Nothing is compacted.
+[Connecting your data](DATA-SOURCES.md#6-a-change-feed-from-debezium-or-aws-dms) has the
+settings of Debezium and DMS that matter.
+
+### 3h. Columns a source declares
 
 A source can **declare its columns**, and every read of it is then held to the declaration:
 
@@ -389,7 +722,7 @@ ones a cell can name. Each read is held to them, both when the app compiles and 
 | has a column the declaration does not name | read without it; `dagpane check` and the refresh say which were dropped. A Parquet source that names no `columns` reads only the declared ones, so an undeclared column is never read at all, one dagpane does not map (a nested one, say) included |
 | has the declared columns in another order | read, in the declared order |
 | has `int` where `float` is declared, or a column with no value in any row | read as the declared type. A CSV column of whole numbers is inferred as `int`, and an empty one as `text`, whatever the column means |
-| has a column of numbers, or of `true`/`false`, where `text` is declared | from a CSV, read as written: the reader is told before it parses, so a zip code keeps its leading zero. From a source whose types are its own (Parquet, SQL), refused |
+| has a column of numbers, or of `true`/`false`, where `text` is declared | from CSV or JSON, read as written: the reader is told before it parses, so a zip code keeps its leading zero. From a source whose types are its own (Parquet, SQL), refused |
 
 ```console
 $ dagpane check app.toml
@@ -405,14 +738,16 @@ dagpane: app.toml: source `orders`: what it read is not what it declares: column
 
 `type` is `int`, `float`, `text` or `bool`. A declaration is checked on the rows, after the
 reader, so it works the same on every kind of source once the reader has taken them. It also
-tells the reader two things first: a CSV reads its `text` columns as written, and a Parquet
-source that names no `columns` reads only the declared columns. One that names `columns` must
-name every declared column, and may name more, which are read and dropped. What a reader refuses
-first is still refused: a Parquet column dagpane does not map that `columns` names, and, for a
-bucket with `select = "all"`, any object whose columns as read differ from the first object's —
-every column of a CSV object, the declared ones of a Parquet object. Without a declaration a
-source is read as it is, and a refresh refuses any change to its columns, an added one included:
-a producer that adds columns is the reason to declare.
+tells the reader two things first: CSV and JSON read the `text` columns as written, and a
+Parquet source that names no `columns` reads only the declared columns. One that names `columns`
+must name every declared column, and may name more, which are read and dropped. What a reader
+refuses first is still refused: a Parquet column dagpane does not map that `columns` names, and,
+for a bucket with `select = "all"`, a Parquet object whose columns as read — the declared ones —
+are not the others'. Without a declaration a source is read as it is. A refresh then leaves out
+a column that was added, and refuses rows that lost one or changed its type: say which columns
+you need, and the producer may change the rest.
+
+### 3i. How old the page's numbers are
 
 **A page says how old its numbers are.** Under `run`, `serve` and `host`, in an app with a
 `refresh_secs` on any source, each pane over a source is labelled with the age of the rows it
@@ -428,6 +763,11 @@ on failing for the same reason, however many ticks that is. A failing pane reads
 What the page is told is a code — *could not be reached*, *its answer could not be read*,
 *sent rows missing a column this page reads, or with one changed* — never the error itself, which names hosts, paths and queries;
 the whole error goes to the server's log, as it always has.
+
+**Behind a worker the age is the source's own**, and not the time the copy was picked up: when the
+worker read the rows, and what went wrong when it last tried. *Could not be reached* also means, there,
+that no worker has looked for too long, or that the store does not answer. The server's log says
+which.
 
 **And which table it reads, when the rows say.** A source whose rows say what they are labels
 its panes with the table, its version and when it was made, under the age: *marts/revenue ·
@@ -458,7 +798,11 @@ loaded · could not be reached · retrying every 60 s* — no value and no zero 
 read succeeds. `dagpane check` and `dagpane export` still fail on it, naming the source: a
 check is the one place that has to read every source, and a bundle has no schedule to read it
 later. A source with no declaration, or no schedule to read it again,
-fails the compile as before, and so does one configured in a way no retry can fix.
+fails the compile as before, and so does one configured in a way no retry can fix. A replica
+started with `--snapshots` waits for such a source to be published, and starts without one that has
+both.
+
+### 3j. Rows an application pushes
 
 **A `push` source is written to, not read.** It is a window an application appends batches of
 rows to, and the app reads it like any other source:
@@ -505,22 +849,11 @@ type = "float"
   lands a batch. The hosted ingest API — a key, a data contract, a `POST` per batch — is not part of
   this repository.
 
-A table Lakeleto wrote carries its provenance in the footer (`lakeleto.provenance`: which
-table, created when, how many rows); `dagpane_connect::parquet::provenance_file` reads it
-without touching a row, and a load labels its panes from the footer it read (see *And which
-table it reads*, above).
+### 3k. In a page with no server
 
-The browser build (`dagpane export`'s static page, `dagpane-wasm`) reads CSV: it is handed
-text, and Parquet is binary.
-
-The published container image is built without `http`, `sql` and `bucket`, and says so rather
-than failing at run time:
-
-```console
-$ dagpane check http.toml
-dagpane: http.toml: source `s`: this build cannot read https://example.com/a.csv:
-         it was compiled without the `http` feature (`cargo build --features http`)
-```
+The browser build (`dagpane export`'s static page, `dagpane-wasm`) reads CSV and JSON. It is
+handed text, so `export` writes a compressed file into the page decompressed, and refuses a
+source that is Parquet or is not a file, by name.
 
 ## 4. What the data does
 
@@ -529,19 +862,52 @@ A cell starts `from` a source or another cell and applies steps **in the order w
 
 | step | what it does |
 |---|---|
-| `filter` | keep rows where `column op (value \| param)` holds |
+| `filter` | keep rows where `column op (value \| param)` holds, or where a condition in quotes is true |
 | `derive` | add a column computed per row: `{ name, expr }` |
 | `join` | join another cell's table: `{ with, on \| left_on + right_on, how, suffix }` |
 | `select` | keep these columns, in this order |
 | `sort` | `{ column, descending }` |
 | `limit` | keep the first n rows |
-| `group_by` | `{ by = [...], agg = [...] }` — `count`, `sum`, `mean`, `min`, `max` |
+| `group_by` | `{ by = [...], agg = [...] }` — `count`, `sum`, `mean`, `min`, `max`, and `list`: a column's numbers in the order of the rows, as the text `12,15,9`, for a [trend line](#5a-tables) in a table. At most 1,000 in one group |
 | `scalar` | pull one value out: `{ column, row }`. Ends the pipeline |
 | `count` | the row count as a number. Also ends the pipeline |
 
-Filter operators are `eq`, `ne`, `lt`, `le`, `gt`, `ge` and `contains` (substring, text
-columns only, case-sensitive). A null is equal to nothing, itself included, so no comparison
-keeps a null row.
+Filter operators are `eq`, `ne`, `lt`, `le`, `gt`, `ge`, `contains` (substring, text
+columns only, case-sensitive), `in` (any of a list) and `between` (both ends included). A null is
+equal to nothing, itself included, so no comparison keeps a null row.
+
+```toml
+[[cell]]
+name = "view"
+from = "sales"
+
+[[cell.step]]
+filter = { column = "region", op = "in", param = "regions", skip_when = [] }   # a multi_select
+
+[[cell.step]]
+filter = { column = "day", op = "between", param = "period" }                  # a date_range
+```
+
+`skip_when = []` keeps every row while nothing is picked; without it, nothing picked is no rows, and
+`dagpane check` says so of a page that opens that way. A `between` needs none: an empty end is an open
+one. A day compares with a date or a time in ISO-8601 text: `2026-03-31` as the last day keeps
+`2026-03-31T18:20:00Z`. Either operator takes a list you write as well: `value = ["north", "south"]`.
+
+**A condition in quotes** says what one comparison cannot: `and`, `or`, `not`, brackets, two columns,
+or anything else a `derive` could compute that comes out true or false.
+
+```toml
+[[cell.step]]
+filter = "region == 'north' or (amount >= $min_amount and refunds < amount / 10)"
+```
+
+`$name` is a control, as in a `derive`. A row passes when the condition is true. A missing value makes
+a comparison neither true nor false, and `and`, `or` and `not` treat that as SQL does: a row with no
+region still passes on its amount. `is_null(region)` asks for it by name. A condition reads a value,
+so a `multi_select` or a `date_range` stays with `op = "in"` and `op = "between"`, and so does
+`skip_when`; write those as steps of their own, since steps already combine as `and`. A single
+comparison is best left as one: it reruns less when the data changes, because only the rows it keeps
+are compared.
 
 **Three of these write edges, and only these three** ([ADR-0001](adr/0001-declared-edges.md)). A filter's `param`, an expression's
 `$control` reference and a join's `with` are where a dependency is declared, which is why a
@@ -593,8 +959,9 @@ Panes appear **in the order they are written**. Every pane names a `cell` and ma
 | pane | options |
 |---|---|
 | `metric` | `label`, `decimals`, `prefix`, `suffix`, `format`, `better`, `change`, `target` — see below |
-| `table` | `max_rows` (50 by default — a wire cap; a truncated table says so) |
+| `table` | `max_rows` (50 by default — a wire cap; a truncated table says so), `browse`, and `columns`: colours, bars, trend lines and links — [Tables](#5a-tables) |
 | `bar` | `label_column`, `value_column` |
+| `chart` | `kind`, `x`, `y` and the rest of [CHARTS.md](CHARTS.md) — twenty charts, from a line to a sankey, with several series, axes, a legend and colours you choose |
 | `line` | `x_column`, `y_column` — the `sort` step decides the line's direction. `x_column` is numeric, or text holding ISO-8601 dates (`2026-11-09`, `2026-11`, `2026-11-09T12:00:00Z`), spaced by time so a missing month is a gap |
 | `text` | none |
 | `custom` | `renderer`, `columns`, `max_rows` (500), `options` — see below |
@@ -608,7 +975,43 @@ metric = { label = "Revenue in view", prefix = "$", decimals = 0 }
 cell = "per_week"
 title = "Revenue by week"
 line = { x_column = "week", y_column = "revenue" }
+
+[[pane]]
+cell = "per_week_and_region"
+title = "Revenue by week and region"
+chart = { kind = "line", x = "week", y = "revenue", by = "region", prefix = "$" }
 ```
+
+**`on_click` makes a pane set a control.** Clicking a bar, a slice or a point sets it to what was
+clicked, and every pane that follows the control follows:
+
+```toml
+[[pane]]
+cell = "by_region"
+title = "Revenue by region, click one"
+on_click = "regions"
+chart = { kind = "bar", x = "region", y = "revenue" }
+```
+
+The control is a `select`, a `multi_select`, a `date_range` or a `text`, and the pane a `bar` or a
+`chart` whose marks each stand for one `x`; `dagpane check` names the kinds that do not. In a
+`multi_select` a click adds the value, and clicking it again takes it out; in the others clicking again
+sets the control back to where it started. In a `date_range` a click picks the day it stands for, or
+the whole month where `x` is one, as in `2026-03`; a mark for a week picks the day it is written as. The arrow keys
+and Enter do what a mouse does. Leave the pane's own cell out of the filter, as `by_region` is here, and
+the other bars stay to be clicked, with those not picked drawn faint.
+
+**A pane that shows rows has a CSV button**, which appears when it is pointed at or reached with the
+keyboard: tables, bars, lines and charts. It saves the rows the page
+was sent, under the filters as they are, and a table that was cut at `max_rows` says so in the file's
+name. A chart's numbers are the ones it was drawn from, rounded as [Charts](CHARTS.md) says.
+`[app] download = false` takes the buttons away. An embed has none unless the app says
+`download = true`. The button is a convenience and not a permission: whoever can see the page has been
+sent the rows.
+
+**For a new chart, use `chart`.** It has a page of its own, [Charts](CHARTS.md), with every kind, key
+and colour. `bar` and `line` are the two drawings dagpane had before it: one series, no axis, nothing
+to set. They stay, and a manifest that uses them needs no change.
 
 **How a metric writes its number, and what it says moved.** `format` is `"grouped"` (the
 default: `15,418,974` — digits grouped once there are five before the point, so a year stays
@@ -650,10 +1053,69 @@ Tables and bar charts group digits by the same rule, except in a column named li
 (`id`, `order_id`, `customerId`), where `10234` is a name rather than a quantity. A decimal
 column with any fraction in it writes every value to two places, so its values line up.
 
+### 5a. Tables
+
+**What a column looks like** is one line for each, under the pane:
+
+```toml
+[[pane]]
+cell = "accounts"
+title = "Accounts"
+
+[pane.table]
+max_rows = 25
+browse = true
+
+[pane.table.columns]
+name = { link = "https://crm.example.com/accounts/{account_id}" }
+account_id = { hide = true }
+status = { color = { late = "orange", lost = "bad", paid = "good" } }
+margin = { bar = true, color = { "< 0" = "bad" } }
+uptime = { bar = { max = 100 } }
+weekly = { trend = true }
+```
+
+| key | what it does |
+|---|---|
+| `color` | fills the cell by its value. A text column names its words. A number column compares: `"< 0"`, `"<= 5"`, `"> 100"`, `">= 1000"`, or `"0"` for the number itself. Where two hold, the nearer number wins: with `"< 0"` and `"< 50"`, -3 takes the first and 20 the second. A true-or-false column names `yes` and `no`. The colours are those of a [chart](CHARTS.md) |
+| `bar` | a bar behind the number. `true` measures it against the largest in the column, from zero, with a number below zero drawn the other way; `{ max = 100 }` against a number you give |
+| `trend` | draws a text column of numbers separated by commas as a small line, each on a scale of its own. A missing number is a gap |
+| `link` | `true` where the value is a whole address, or an address with column names in braces. Each value is written into it as one part, so a `/` or a `?` in the data cannot change where it leads. It opens in a new tab, and there is no link where a value it needs is missing |
+| `hide` | leaves the column out of the table and out of the file the CSV button saves. **It is still sent to the page**, for a link to read: to keep a column from a viewer, leave it out of the cell with `select` |
+
+The numbers of a trend come from `agg = "list"`, in the order the rows are in, so sort first:
+
+```toml
+[[cell.step]]
+sort = { column = "week" }
+[[cell.step]]
+group_by = { by = ["region"], agg = [
+  { column = "revenue", agg = "sum", as = "revenue" },
+  { column = "revenue", agg = "list", as = "weekly" },
+] }
+```
+
+`dagpane check` refuses a column that is not there, a bar on a column of words, a colour that could
+never be reached for the kind of column it is on, and a link that is not to a page or a message.
+
+**`browse = true` lets a viewer look through the table**: press a header to sort by it, again to turn the
+order round and once more to go back; type in the search box, which finds the rows that have every word
+somewhere in them, in capitals or not; and turn the pages, `max_rows` at a time. The server
+answers over every row the cell holds, so the largest is the largest there is and not the largest of the
+rows on the screen. No cell runs for it, and one viewer's order is nobody else's. A control that moves
+keeps the order and the search and goes back to the first page.
+
+It is off unless you say so, because it changes what a table gives away: without it a viewer is sent
+`max_rows` rows and has no way to the rest, and with it they can page to every row of the cell. In an embed
+too. The CSV button saves the page that is on the screen, and a link that is shared does not carry the order
+or the search. A click sorts the rows afresh, so for a cell of a million of them, group first.
+
 ### 5b. A drawing the runtime does not have
 
-Those five are the ones the runtime knows about. Anything else — a heatmap, a treemap, a
-sankey, a map — is a `custom` pane and a JavaScript file, and **no Rust and no rebuilt binary**.
+Every other pane is one the runtime draws, so look first at the kinds a `chart` has
+([CHARTS.md](CHARTS.md#which-one)). Anything else — a map, a seating plan, a diagram of your own
+process — is a `custom` pane and a JavaScript file, and **no Rust and no rebuilt binary**. The
+example is a heatmap, because it is short. A `chart` has had one of its own since.
 
 ```toml
 [app]
@@ -663,8 +1125,11 @@ renderers = ["renderers/heatmap.js"]      # relative to this manifest
 [[pane]]
 cell = "latency_by_hour"
 title = "p99 by hour"
-custom = { renderer = "heatmap", columns = ["day", "hour", "p99"],
-           options = { low = "#f7f4ea", high = "#2f6f4f" } }
+
+[pane.custom]
+renderer = "heatmap"
+columns = ["day", "hour", "p99"]
+options = { low = "#f7f4ea", high = "#2f6f4f" }
 ```
 
 ```js
@@ -715,7 +1180,8 @@ the plain and the styled example visits, runs and sends exactly the same things.
 [app.theme]
 scheme  = "dark"        # "auto" (the default: follow the viewer's system), "light", "dark"
 density = "compact"     # "comfortable" (the default) or "compact"
-accent  = "#b4532a"     # bars, lines, emphasis and the repaint flash
+accent  = "#b4532a"     # bars, lines, a chart with one series, emphasis and the repaint flash
+palette = ["violet", "aqua", "orange"]   # the first colours of a chart with several series
 
 [[pane]]
 cell   = "revenue"
@@ -734,11 +1200,13 @@ layout = { columns = 8, height = 320 }
 | `[app.theme] scheme` | `auto`, `light`, `dark` | `auto` |
 | `[app.theme] density` | `comfortable`, `compact` | `comfortable` |
 | `[app.theme] accent` | `#rgb` or `#rrggbb` | the page's own green, chosen to read in both schemes |
-| `layout.columns` | 1 to 12, of a twelve-column grid | 12 for a table, line or custom pane (a renderer may opt out with `options.wide = false`); 4 for the rest |
-| `layout.height` | 80 to 2000, in pixels; taller content scrolls inside the pane | as tall as its content |
-| `layout.accent` | `#rgb` or `#rrggbb`; marks the pane's top edge too | the theme's |
+| `[app.theme] palette` | one to eight colours of a [chart](CHARTS.md#colours): `blue` to `red`, or hex | the page's own eight |
+| `layout.columns` | 1 to 12, of a twelve-column grid | 12 for a table, line or custom pane (a renderer may opt out with `options.wide = false`); for a `chart`, 12, 6 or 4 by its [kind](CHARTS.md#every-key); 4 for the rest |
+| `layout.height` | 80 to 2000, in pixels; a `chart` is drawn to fit it, and other content that is taller scrolls inside the pane | as tall as its content |
+| `layout.accent` | `#rgb` or `#rrggbb`; marks the pane's top edge too, and colours a `chart` with one series | the theme's |
 
-**Colours are hex and nothing else.** A colour lands in a CSS custom property, and a property
+**A colour of the page is hex and nothing else.** (Inside a `chart` there are
+[names](CHARTS.md#colours) as well, from a closed list.) A colour lands in a CSS custom property, and a property
 that took any string would take `url(https://…)` — a page that loads from wherever the string
 pointed. So `red`, `rgb(…)` and `var(…)` are refused at `check` time with the line number, the
 server refuses them in a frame, and the page refuses them in a pasted layout. A colour picked
@@ -879,25 +1347,27 @@ in, or moving the controls — the controls column is a fixed 260px on the left.
 every pane is full width, whatever its `columns` say, and the controls fold into one line above
 the panes.
 
-**Fonts and branding.** A theme is a scheme, a density and one accent colour, and a pane may
-have its own accent; that is the whole vocabulary. There is no font setting, no logo and no
+**Fonts and branding.** A theme is a scheme, a density, one accent colour and the colours of
+its charts, and a pane may have its own accent; that is the whole vocabulary. There is no font setting, no logo and no
 stylesheet to override — on purpose, because an arbitrary stylesheet value is a way to make
 the page load something (§5c). Beyond the theme, changing the look still means editing
-`crates/serve/src/client.html` and rebuilding — or a `custom` pane, whose renderer owns its
+`crates/serve/src/client.html`, or a chart's drawing in `crates/serve/src/charts/`, and
+rebuilding — or a `custom` pane, whose renderer owns its
 own appearance and can inject a stylesheet for itself, which is what
 `examples/renderers/heatmap.js` does.
 
-**Number formatting beyond a metric's own options.** A `metric` takes `decimals`, `prefix`,
-`suffix` and `format` (§5); nothing else does. Tables and bar charts print non-integers to two
-decimal places and group large numbers with commas — there is no per-column format, no other
-separator for other locales, and no percentage or currency type a column can be declared as.
+**Number formatting beyond a metric's and a chart's own options.** A `metric` (§5) and a `chart`
+take `decimals`, `prefix`, `suffix` and `format`; nothing else does. Tables and `bar` panes print
+non-integers to two decimal places and group large numbers with commas — there is no per-column
+format, no other separator for other locales, and no percentage or currency type a column can be
+declared as.
 
-**Charts, out of the box.** The five built-in panes take no series colours, axis titles,
-stacked or multi-series options, and there is no pie chart. What there *is* instead of a
-growing list of options is §5b: a `custom` pane hands the drawing to a script you write, so a
-stacked bar with your own palette is a file rather than a feature request. That is a real
-answer and not a deflection — but it is JavaScript, and if what you wanted was one more TOML
-key then this version does not have it.
+**Charts, past the ones it draws.** A `chart` pane is one of eighteen kinds, and each takes its own
+words ([CHARTS.md](CHARTS.md#what-each-kind-takes)). There is no key for the thickness of a line, the
+angle of a label or the number of ticks: the page decides those from the space it has. There is no
+second y axis, on purpose: use two panes. There are no maps. For anything else, §5b hands the drawing to a script you write. That is JavaScript
+and not one more TOML key, and [ADR-0017](adr/0017-twenty-charts-and-no-chart-language.md) says where
+the line between them is.
 
 **Per-viewer state on the server.** A viewer's saved views and layout live in their browser and
 do not follow their sign-in. Sign-in, where an operator has configured it, decides *whether*
@@ -931,9 +1401,10 @@ Both of these produce the same TOML, so everything above still applies.
   plain rows, declares a `Panel`, and writes one CSV per source plus an `app.toml`. It proves
   an interaction is cheap with `.explain()` before anyone opens a browser, and after that the
   kernel is not in the loop.
-* **From object storage.** `examples/bucket/` follows a bucket: sync, compile, and swap the
-  snapshot only if it changed *and* it compiles. A half-finished upload never reaches a
-  viewer, and an unchanged bucket causes no restart.
+* **From object storage.** `examples/bucket/` follows a bucket that holds the manifest as well
+  as the data: sync, compile, and swap the snapshot only if it changed *and* it compiles. A
+  half-finished upload never reaches a viewer, and an unchanged bucket causes no restart. When
+  only the data is in the bucket, a `bucket` source (§3f) needs none of that.
 
-Nineteen worked apps live in [`examples/`](../examples/README.md), grouped by who asks the
+Twenty-three worked apps live in [`examples/`](../examples/README.md), grouped by who asks the
 question, and `examples/tools/verify.py` runs one real interaction on every one of them.

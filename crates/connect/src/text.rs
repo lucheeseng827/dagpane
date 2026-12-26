@@ -5,15 +5,17 @@
 use std::borrow::Cow;
 
 /// The most characters of a name an error shows.
-#[cfg_attr(not(feature = "parquet"), allow(dead_code))]
 pub(crate) const SHOWN_NAME: usize = 64;
 
 /// The most characters of a message from elsewhere — a store's own error text — an error shows.
+#[cfg_attr(
+    not(any(feature = "parquet", feature = "bucket", feature = "sql")),
+    allow(dead_code)
+)]
 pub(crate) const SHOWN_MESSAGE: usize = 200;
 
 /// A name as an error shows it: whole when it is short and printable, else its first
 /// [`SHOWN_NAME`] characters, with control characters replaced.
-#[cfg_attr(not(feature = "parquet"), allow(dead_code))]
 pub(crate) fn shown(name: &str) -> Cow<'_, str> {
     capped(name, SHOWN_NAME)
 }
@@ -34,6 +36,32 @@ pub(crate) fn capped(text: &str, max: usize) -> Cow<'_, str> {
         out.push('…');
     }
     Cow::Owned(out)
+}
+
+/// `text` with its `%XX` escapes undone. A `%` that begins none is itself, and what does not come
+/// out as UTF-8 was not written as escapes: it is left as it was.
+#[cfg(any(feature = "bucket", feature = "sql", feature = "snapshots"))]
+pub(crate) fn unescaped(text: &str) -> Cow<'_, str> {
+    if !text.contains('%') {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let hex = |at: usize| bytes.get(at).and_then(|b| char::from(*b).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        match (byte, hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            _ => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 #[cfg(test)]

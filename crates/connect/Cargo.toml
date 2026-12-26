@@ -1,40 +1,68 @@
 # Explicit fields, no `workspace = true` inheritance — same reason as the other crates.
 [package]
 name = "dagpane-connect"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"
+# What everything but `sql` and `bucket` builds on. Those two need 1.88, because `sha2` 0.11 does
+# (`quick-xml` 0.42 is past 1.85 too, and so is what `hmac` 0.13 brings), and Cargo has one number
+# for a package, whatever its features: with an older Rust it stops before compiling and names
+# the ones that need a newer.
 rust-version = "1.85"
 description = "Where a dagpane source's rows come from: a file, a URL, or a read-only SQL query, behind one trait with a cheap staleness check."
 
-# The ONLY crate in the tree permitted a network client, and both are off by default.
+# The ONLY crate in the tree permitted a network client, and all three features that bring one,
+# `http`, `sql` and `bucket`, are off by default.
 #
 # The invariant this replaces was "no HTTP client anywhere in the build", and it was worth
 # more than the convenience it cost: a data-app runtime that can phone home is not one
 # anybody self-hosts. What makes weakening it acceptable is that the client is still not in
 # any DEFAULT build — `cargo build` of this workspace links no HTTP stack and no database
-# driver — and the CI invariant now names this file as the one place either may appear.
+# driver — and the CI invariant now names this file as the one place any may appear.
 # Anywhere else is still a build failure.
 [features]
 default = []
-# A URL returning CSV. `ureq` rather than `reqwest`: blocking, so nothing below `serve` needs
+# A URL returning CSV, JSON or Parquet. `ureq` rather than `reqwest`: blocking, so nothing below `serve` needs
 # an async runtime, and `crates/core`'s "no tokio below serve" rule survives a source that
 # reads a network.
-http = ["dep:ureq"]
-# Read-only Postgres. `postgres` (the synchronous rust-postgres client) for the same reason.
-sql = ["dep:postgres"]
+http = ["dep:ureq", "dep:base64"]
+# Read-only Postgres, MySQL and MariaDB, over TLS when the connection string asks for it. For
+# Postgres the async rust-postgres client on a runtime of its own, one per read and gone with it: the
+# synchronous `postgres` crate is that same runtime with no way to bound a server that accepts a
+# connection and never answers. For the other two `sql/mysql.rs`, on the same runtime and no crate
+# that Postgres did not bring.
+sql = ["dep:tokio-postgres", "dep:tokio", "dep:tokio-rustls", "dep:webpki-roots", "dep:futures-util", "dep:sha2", "dep:ring"]
 # Parquet files and Parquet bodies, Snappy and zstd only (decision D2 in the repository's
 # docs/data-to-decision-D2-dagpane-parquet.md). Not a network client, so it is not under the
 # rule above — but still off here and turned on by the binaries that ship it, so a library
 # user who wants CSV alone does not compile arrow and two codecs.
-parquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:bytes", "dep:serde_json"]
-# An S3-compatible bucket prefix: `newest`, `all` or one `key`, versioned by its listing. A
+parquet = ["dep:parquet", "dep:arrow-array", "dep:arrow-schema", "dep:bytes"]
+# CSV and JSON that arrive compressed, gzip or zstd, told by their first bytes. Two codecs and no
+# network client, so not under the rule above; off here and on in the binaries that ship it, since
+# zstd is C and the browser build must not carry it. A build without it refuses a compressed text
+# by name.
+compressed = ["dep:flate2", "dep:zstd"]
+# A prefix of a bucket — S3 and what speaks its protocol, Google Cloud Storage, Azure Blob — `newest`, `all` or one `key`, versioned by its listing. A
 # network client, so off like `http`, which it builds on. Parquet objects need `parquet` too.
-bucket = ["http", "dep:hmac", "dep:sha2", "dep:quick-xml"]
+bucket = ["http", "dep:hmac", "dep:sha2", "dep:quick-xml", "dep:ring"]
+# What `dagpane worker` publishes and `--snapshots` reads: a source's rows as one Parquet file in a
+# shared directory, and beside it a small JSON status. Not a network client either: a store on
+# S3 needs `bucket` as well, and without it an `s3://` store is refused by name. Off here and on in
+# the binaries that ship it; the browser build has no store to read and must not carry one.
+snapshots = ["parquet", "dep:serde", "dep:ring"]
 
 [dependencies]
-dagpane-core = { path = "../core", version = "0.4.1" }
+dagpane-core = { path = "../core", version = "0.5.0" }
+
+# The JSON reader, the `lakeleto.provenance` entry of a Parquet footer, and the credentials a
+# container's endpoint or an instance's metadata service gives. Not behind a feature:
+# every build of the crate above this one links serde_json already, so a feature would save
+# nothing and give a manifest one more way not to be read. `raw_value` hands each document over as
+# the text it was written as, which is what keeps `12345678901234567890` its digits, parses a
+# number exactly as the CSV reader does and leaves an object's fields in the order written:
+# `serde_json::Map` sorts them.
+serde_json = { version = "1", features = ["raw_value"] }
 
 # rustls, no native-tls: one TLS story, no system OpenSSL to find at build time or at run
 # time in a `scratch` image. `json` is off — a source hands back rows, and parsing them is
@@ -43,7 +71,21 @@ dagpane-core = { path = "../core", version = "0.4.1" }
 # ureq does not hold to semver, so a minor release may change it. A downstream lock may take a
 # patch release and nothing newer until this crate has been built against it.
 ureq = { version = "~3.4", default-features = false, features = ["rustls"], optional = true }
-postgres = { version = "0.19", optional = true }
+# How a client's id and secret are written in the header that asks for a token. ureq links it already.
+base64 = { version = "0.23", optional = true }
+tokio-postgres = { version = "0.7", optional = true }
+# What `tokio-postgres` already runs on, named because `sql.rs` starts the runtime and reads the
+# row stream, and `sql/tls.rs` implements its stream traits.
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "time"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+# The one package `sql` adds to what `http` already links. The driver has no TLS of its own and
+# asks for a stream to be wrapped; this wraps one in the same rustls `ureq` uses, is kept by the
+# rustls project, and depends on rustls and tokio and nothing else. The crates that join it to the
+# driver bring an X.509 parser for one hash, so that joint is written here instead (`sql/tls.rs`).
+# `ring` and no default features, so there is one crypto provider in the tree and no C toolchain
+# beyond the one ring needs. The roots are the ones `ureq` trusts.
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 # The arrow line dagpane-frame-arrow is on (58), so one Parquet/Arrow version in the tree.
 # `arrow` for the record-batch reader; `snap` and `zstd` because those are the codecs the
@@ -53,14 +95,27 @@ parquet = { version = "58", default-features = false, features = ["arrow", "snap
 arrow-array = { version = "58", optional = true }
 arrow-schema = { version = "58", optional = true }
 bytes = { version = "1", optional = true }
-# Only to read Lakeleto's `lakeleto.provenance` footer entry, which is a JSON object.
-serde_json = { version = "1", optional = true }
+# The codecs of a compressed text (`compressed`). Both are in every lockfile that reads Parquet:
+# `zstd` is the one `parquet` decodes with, and `flate2` is taken with its pure-Rust backend, so
+# this adds no C that was not there. No other codec: these two are what S3 deliveries, database
+# exports and cron jobs write.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
+zstd = { version = "0.13", default-features = false, optional = true }
 # A bucket prefix (USER-JOURNEY B5) is S3's API over the same blocking client as `http`: requests
 # signed here with SigV4 (HMAC-SHA256, nothing more), and a listing parsed as XML. No SDK and no
-# async runtime: three request shapes — list, HEAD, ranged GET — do not need one.
+# async runtime: five request shapes — list, HEAD, GET, PUT, DELETE — do not need one, and
+# neither do the few more that find the credentials of the pod or instance it runs on.
 hmac = { version = "0.13", optional = true }
 sha2 = { version = "0.11", optional = true }
 quick-xml = { version = "0.42", optional = true }
+# A snapshot's status is JSON that two releases may read and write at once, so its fields are named
+# once, by a derive. In every build of the crate above this one already.
+serde = { version = "1", features = ["derive"], optional = true }
+# The SHA-256 a source's place in a store is named by (`snapshot/path.rs`). `ring` and not the
+# `sha2` above: `snapshots` is in a default `dagpane`, which builds on rustc 1.85, and `sha2` 0.11
+# does not. `ring` is in that binary already, under `dagpane-auth`. `sql` takes it for SHA-1, which
+# is how a MySQL password of the older kind is proven, and has it under rustls either way.
+ring = { version = "0.17", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -71,5 +126,7 @@ tempfile = "3"
 parquet = { version = "58", default-features = false, features = ["arrow", "snap", "zstd", "flate2", "flate2-rust_backened"] }
 arrow-array = "58"
 arrow-schema = "58"
+# `tests/sql.rs` seeds its tables with the synchronous client, never with the source under test.
+postgres = "0.19"
 # The Arrow backend, to measure what a load actually holds.
-dagpane-frame-arrow = { path = "../frame-arrow", version = "0.4.1" }
+dagpane-frame-arrow = { path = "../frame-arrow", version = "0.5.0" }

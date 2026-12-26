@@ -120,24 +120,29 @@ pub fn write(
     let manifest = std::fs::read_to_string(manifest_path)
         .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
 
-    // The rows, as the bytes they were read from. Read again rather than re-encoded out of
+    // The rows, as the text they were read from. Read again rather than re-encoded out of
     // the compiled frame: a CSV round-tripped through the engine's own types would differ
     // from the file in quoting, in trailing newlines and in how a null prints, and the
     // exported app would then be computing from something subtly other than the app that was
-    // checked. The same file, byte for byte, is the only version of this that is honest.
+    // checked. The same text is the only version of this that is honest — decompressed, when
+    // the file is compressed, because the module in the page has no decompressor.
     //
-    // The paths come from the manifest and are resolved the way `compile` resolves them —
-    // against the manifest's own directory. Recovering them from a `Source`'s `describe()`
-    // would be parsing a sentence written for a log line, which is a different thing that
-    // happens to look the same.
+    // The files are the manifest's, found the way `compile` finds them. Recovering them from a
+    // `Source`'s `describe()` would be parsing a sentence written for a log line, which is a
+    // different thing that happens to look the same.
     let base = manifest_path.parent().unwrap_or(Path::new("."));
     let parsed = dagpane_app::manifest::parse(&manifest).map_err(|e| e.to_string())?;
     let mut sources = serde_json::Map::new();
     for spec in &parsed.source {
-        let path = spec
-            .csv
-            .clone()
-            .or_else(|| spec.file.as_ref().map(|f| f.path.clone()))
+        if spec.file.as_ref().is_some_and(|f| f.select.is_some()) {
+            return Err(format!(
+                "source `{}` reads a folder, and an exported page carries one text for each \
+                 source. Export from one file of the same rows.",
+                spec.name
+            ));
+        }
+        let file = dagpane_app::manifest::file_source(spec, base)
+            .map_err(|e| e.to_string())?
             .ok_or_else(|| {
                 format!(
                     "source `{}` does not come from a file, and an export has no server to \
@@ -145,9 +150,16 @@ pub fn write(
                     spec.name
                 )
             })?;
-        let full = base.join(&path);
-        let text = std::fs::read_to_string(&full)
-            .map_err(|e| format!("source `{}`: {}: {e}", spec.name, full.display()))?;
+        if !file.format().is_text() {
+            return Err(format!(
+                "source `{}` reads Parquet, which is not text, and an exported page carries its \
+                 data as text. Export from a CSV or JSON file of the same rows.",
+                spec.name
+            ));
+        }
+        let text = file
+            .text()
+            .map_err(|e| format!("source `{}`: {e}", spec.name))?;
         sources.insert(spec.name.clone(), serde_json::Value::String(text));
     }
 

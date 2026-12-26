@@ -4,7 +4,7 @@
 # Explicit fields build the same everywhere.
 [package]
 name = "dagpane-core"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/lucheeseng827/dagpane"

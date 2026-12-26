@@ -1,0 +1,60 @@
+# Many apps, and every optional object at once: a shared volume, sign-in, an Ingress, scaling,
+# policies and monitoring.
+mode: host
+domains: [example.com, "*.Apps.example.org."]
+manifests:
+  sales.toml: &app |
+    [app]
+    title = "Sales"
+    [[source]]
+    name = "orders"
+    csv = "orders.csv"
+    [[cell]]
+    name = "orders_shown"
+    from = "orders"
+    [[cell.step]]
+    limit = 10
+    [[pane]]
+    cell = "orders_shown"
+    table = { max_rows = 10 }
+  stock-eu.toml: *app
+files:
+  orders.csv: "order_id,amount\n1,40.5\n"
+budgetMb: 600
+drainSeconds: 15
+extraArgs: ["--idle-minutes", "120"]
+auth:
+  jwks: '{"keys":[{"kty":"EC","crv":"P-256","alg":"ES256","use":"sig","kid":"k1","x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]}'
+  issuer: https://id.example.com/
+  audience: dagpane
+  appsClaim: dagpane_apps
+  authorizeUrl: https://id.example.com/authorize
+  tokenUrl: https://id.example.com/token
+  clientId: dagpane
+worker: { enabled: true }
+snapshots:
+  persistence: { enabled: true, storageClass: efs }
+service:
+  annotations: { cloud.google.com/backend-config: '{"default":"dagpane"}' }
+ingress:
+  enabled: true
+  className: nginx
+  tls: [{ secretName: apps-tls, hosts: ["*.example.com", "*.apps.example.org"] }]
+autoscaling: { enabled: true, minReplicas: 2, maxReplicas: 5 }
+podDisruptionBudget: { enabled: true }
+networkPolicy:
+  enabled: true
+  ingressFrom: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: ingress-nginx } } }]
+  adminFrom: [{ namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: monitoring } } }]
+metrics:
+  serviceMonitor: { enabled: true, labels: { release: kube-prometheus-stack } }
+  prometheusRule: { enabled: true }
+  dashboards: { enabled: true }
+extraVolumes: [{ name: renderers, configMap: { name: renderers } }]
+extraVolumeMounts: [{ name: renderers, mountPath: /etc/renderers, readOnly: true }]
+imagePullSecrets: [{ name: registry }]
+podLabels: { team: data }
+podAnnotations: { example.com/owner: data }
+nodeSelector: { kubernetes.io/arch: arm64 }
+tolerations: [{ key: arm64, operator: Exists }]
+priorityClassName: high

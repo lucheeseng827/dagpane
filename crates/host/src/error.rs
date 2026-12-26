@@ -54,6 +54,22 @@ pub enum HostError {
         reason: String,
     },
 
+    /// The manifest is fine, and a source of its is not there to be read: this host reads what a
+    /// worker publishes ([`Host::with_snapshots`](crate::Host::with_snapshots)), and either none has
+    /// published this one yet or the store it would be in cannot be reached now.
+    ///
+    /// Apart from [`HostError::Manifest`] because it mends itself: opening the app again in a
+    /// while is the thing to do, where a manifest that does not compile will not compile then
+    /// either.
+    Unpublished {
+        /// Which app.
+        key: AppKey,
+        /// The source, as the manifest names it.
+        source: String,
+        /// Which of the two it is, and what to do about it.
+        reason: String,
+    },
+
     /// This app alone is larger than the whole budget, so admitting it could only mean
     /// evicting everything else and still failing. Refused instead.
     OverBudget {
@@ -86,6 +102,9 @@ impl fmt::Display for HostError {
                 found.short()
             ),
             HostError::Manifest { key, reason } => write!(f, "{key} did not compile: {reason}"),
+            HostError::Unpublished { key, reason, .. } => {
+                write!(f, "{key} cannot be served yet: {reason}")
+            }
             HostError::OverBudget { key, bytes, budget } => write!(
                 f,
                 "{key} holds {bytes} bytes of sources and the whole budget is {budget}; \

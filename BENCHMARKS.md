@@ -113,6 +113,44 @@ representation of an app to keep in step with the first.
 Reproduce with `./crates/wasm/tests/run.sh`, which prints both figures before it runs the
 module.
 
+**It has grown since: 1.80 MiB raw, 490 KiB gzipped, on 2026-12-22** (rustc 1.97.0, the same
+command). The JSON reader and the fold of a change feed are part of it now, because a manifest that
+names them has to mean the same thing in both places; the readers of compressed text and Parquet
+are not, and neither is any network client. That is eighteen times smaller raw than DuckDB-Wasm
+and twelve times smaller gzipped than DataFusion, so the argument above holds with less room.
+
+**And again with the charts: 2.18 MiB raw, 583 KiB gzipped**, the same day, compiler and command. What a
+chart shows is worked out in the engine, so the browser has that too: which rows are drawn, the ranges
+of a histogram, the layout of a sankey, and the sentences of a refusal. Fifteen times smaller raw than
+DuckDB-Wasm and ten times smaller gzipped than DataFusion.
+
+Lists, ranges of days and choices read from the data brought it to **2.26 MiB raw, 600 KiB gzipped**, on
+2026-12-23, and conditions in a filter, `having` and tables that a viewer looks through to **2.42 MiB raw, 642 KiB
+gzipped**, a day later.
+
+### What the page weighs
+
+The page is one file, and every viewer of every app is sent it, whether the app has a chart or not. It is
+not compressed by dagpane: a proxy in front usually does that. Bytes as they are sent, and after
+`gzip -9`:
+
+| | raw | gzipped |
+|---|---:|---:|
+| 0.4.1 | 134,789 | 40,769 |
+| 0.5.0 | 256,984 | 73,155 |
+| of which the twenty charts | 120,455 | 37,695 |
+
+A third of the 0.4.1 page was comments, which are left out since. The charts are half of the page now, and
+a test holds them to 120 KiB (`the_charts_stay_small`, in `crates/serve/src/lib.rs`), so that they grow
+when somebody decides it and not a little at a time. What a chart is sent is small beside that: the first
+frame of the gallery, thirty charts and their data, is 23 KB.
+
+```sh
+dagpane run examples/apps/24-chart-gallery.toml &
+curl -sf --retry 20 --retry-delay 1 --retry-connrefused -o page.html http://127.0.0.1:8787/ &&
+  wc -c < page.html && gzip -9 < page.html | wc -c
+```
+
 ---
 
 ## Is an interaction's latency the wire, or the pass?
@@ -1118,12 +1156,11 @@ margin target, none of which are in this repository.
 - **Not all of the concurrency numbers.** `ROADMAP.md` §7 wants three things: resident
   memory per additional session over one shared `Arc<App>`, p99 interaction latency under N
   concurrent viewers, and apps-per-core against another runtime. The fleet section above
-  answers the third question's *memory* half and compares latency at small N; it does not
-  produce apps-per-core, and it varied apps rather than viewers-per-app, so the first item
-  is untouched. §7 stays open, and the rule it states still holds in its narrowed form: no
-  *general* performance claim in the README until those exist. A dated figure that names its
-  app, its machine and its command — everything in this file — was always allowed; a sentence
-  about how fast this runtime is, is not.
+  answers the third question's *memory* half and compares latency at small N; the sections on
+  one more viewer and on apps-per-core answer the first and the rest of the third, each for the
+  apps it was run on. The rule §7 states still holds: no *general* performance claim in the
+  README. A dated figure that names its app, its machine and its command — everything in this
+  file — was always allowed; a sentence about how fast this runtime is, is not.
 - **A comparison with another runtime, now — and only in the fleet section.** That section
   measures Streamlit and marimo directly, on this machine, from apps this repository
   contains and whose idiomatic-ness is arguable in the open. Everywhere else in this file

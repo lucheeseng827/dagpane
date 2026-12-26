@@ -78,3 +78,16 @@ largest part left.
 
 All three. This ADR is the decision, made from the measurement, inside the cut; the builds are
 ROADMAP item 8's "Appends, built" box, in the order above.
+
+## Amendment, 2026-12: one kind of append is no longer fetched whole
+
+None of the three options is built, and the table above still stands for a file. One source stopped
+paying part of the *read* by another route: a bucket source with `select = "all"` keeps the objects
+it fetched and finds each again by its key, ETag, size and time, so a new day that arrives as a new
+object is one `GET` beside the listing.
+
+It is not option 2. The objects that did not change are parsed again, and the frame is built whole,
+digested whole and passed over whole; what is saved is the network. It meets the rule section 1
+sets for a tail all the same: an object is taken from memory only when the listing says it is the
+one held, and anything else is fetched. `crates/connect/tests/bucket_refresh.rs` counts the
+requests.
